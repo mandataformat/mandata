@@ -24,21 +24,46 @@ Mandata formalizes all four as a small, dependency-light library.
 
 ## Quickstart
 
-Requires Python 3.10+. Use a virtualenv — system Pythons on macOS (Homebrew),
-Debian and Fedora refuse global `pip install` (PEP 668):
+Requires Python 3.10+. Always work in a virtualenv — system Pythons on macOS
+(Homebrew), Debian and Fedora refuse global `pip install` (PEP 668).
+
+**macOS**
 
 ```bash
-python3 -m venv .venv && source .venv/bin/activate
+python3 -m venv .venv
+source .venv/bin/activate
 pip install mandata
 ```
 
-To try the examples from a clone instead:
+**Linux**
 
 ```bash
-git clone https://github.com/mandataformat/mandata.git && cd mandata
-python3 -m venv .venv && source .venv/bin/activate
+python3 -m venv .venv        # Debian/Ubuntu: sudo apt install python3-venv first
+source .venv/bin/activate
+pip install mandata
+```
+
+**Windows** (PowerShell)
+
+```powershell
+py -m venv .venv             # or: python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install mandata
+```
+
+If PowerShell refuses to run the activation script, use cmd.exe and
+`.venv\Scripts\activate.bat`, or run
+`Set-ExecutionPolicy -Scope Process RemoteSigned` first. Once the venv is
+active, `python`/`pip` work identically on all platforms.
+
+To try the examples from a clone instead — create and activate a venv as
+above, then:
+
+```bash
+git clone https://github.com/mandataformat/mandata.git
+cd mandata
 pip install -e .
-python3 examples/basic_usage.py
+python examples/basic_usage.py
 ```
 
 ```python

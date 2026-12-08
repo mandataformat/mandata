@@ -10,7 +10,7 @@ instruction the gate stored — never the agent's own wording of the request:
     settle()   records that funds moved (SETTLED); void() releases the
                reservation when the rail confirms it did not execute (VOIDED)
 
-Run:  python3 examples/mock_rail.py
+Run:  python examples/mock_rail.py
 """
 
 from __future__ import annotations

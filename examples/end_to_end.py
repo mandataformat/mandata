@@ -1,6 +1,6 @@
 """Full loop: agent proposes -> gate decides -> rail executes only allowed txs -> audit.
 
-Run: python3 examples/end_to_end.py
+Run: python examples/end_to_end.py
 """
 
 from typing import ClassVar

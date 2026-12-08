@@ -5,7 +5,7 @@ signature it would wrap a @tool's func. In a real agent you wrap the tool
 before handing it to the agent; here a mock "rail" stands in for the tool so
 you can watch the gate decide.
 
-    python3 examples/langchain_guard.py
+    python examples/langchain_guard.py
 """
 
 from mandata import Bounds, EvidenceLog, Mandate, to_minor

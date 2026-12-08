@@ -1,0 +1,5 @@
+{
+  "dependencies": {
+    "@mandataformat/mandata": "^0.4.24"
+  }
+}

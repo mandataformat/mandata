@@ -16,7 +16,12 @@ Thanks for your interest in contributing. Mandata is young — the best way in i
 ```bash
 git clone https://github.com/mandataformat/mandata.git
 cd mandata
-python3 -m venv .venv && source .venv/bin/activate
+
+# macOS / Linux                        # Windows (PowerShell)
+python3 -m venv .venv                  # py -m venv .venv
+source .venv/bin/activate              # .venv\Scripts\Activate.ps1
+# (Debian/Ubuntu: sudo apt install python3-venv first)
+
 pip install -e ".[dev]"
 pytest
 ```

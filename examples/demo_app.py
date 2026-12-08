@@ -11,7 +11,7 @@ to a sub-agent, watches normal settlements, a compromise attempt, an injected
 prompt attack, a settlement retry, and a remote revocation — then audits the
 signed evidence chain.
 
-Run:  python3 examples/demo_app.py
+Run:  python examples/demo_app.py
 """
 
 from __future__ import annotations
