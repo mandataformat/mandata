@@ -12,7 +12,7 @@ pip install mandata mcp
 ## Run
 
 ```bash
-python integrations/mcp/server.py          # stdio transport
+python3 integrations/mcp/server.py          # stdio transport
 ```
 
 Client configuration:
@@ -21,7 +21,7 @@ Client configuration:
 {
   "mcpServers": {
     "mandata": {
-      "command": "python",
+      "command": "python3",
       "args": ["integrations/mcp/server.py"]
     }
   }

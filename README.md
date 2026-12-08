@@ -24,8 +24,21 @@ Mandata formalizes all four as a small, dependency-light library.
 
 ## Quickstart
 
+Requires Python 3.10+. Use a virtualenv — system Pythons on macOS (Homebrew),
+Debian and Fedora refuse global `pip install` (PEP 668):
+
 ```bash
+python3 -m venv .venv && source .venv/bin/activate
 pip install mandata
+```
+
+To try the examples from a clone instead:
+
+```bash
+git clone https://github.com/mandataformat/mandata.git && cd mandata
+python3 -m venv .venv && source .venv/bin/activate
+pip install -e .
+python3 examples/basic_usage.py
 ```
 
 ```python
@@ -134,7 +147,7 @@ Apache-2.0 — see [LICENSE](LICENSE).
 revocation-registry service, a mock payment rail, and an agent whose every
 proposed payment goes through the gate: signed credentials, sub-agent
 delegation, x402 intake, compromise attempts, remote revocation, then a full
-evidence-chain audit. `python examples/demo_app.py` — stdlib only.
+evidence-chain audit. `python3 examples/demo_app.py` — stdlib only.
 
 For a shorter single-process walkthrough see `examples/end_to_end.py`.
 

@@ -9,6 +9,9 @@ trail, `claim()`/`settle()`/`void()` cover the settlement lifecycle.
 
     npm install @mandataformat/mandata
 
+Requires Node.js 22.13+ (the package imports `node:sqlite` at load time;
+22.5–22.12 needs `--experimental-sqlite`, earlier versions are unsupported).
+
 ## Status
 
 **Conformance-verified port.** `npm test` runs every vector in

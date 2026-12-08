@@ -18,6 +18,9 @@ classifiers = [
 ]
 dependencies = ["pynacl>=1.5"]
 
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.5"]
+
 [project.urls]
 Homepage = "https://mandataformat.dev"
 Documentation = "https://mandataformat.dev"
