@@ -60,12 +60,19 @@ register_currency("KWD", 3)  # teach the gate a non-standard exponent
 
 ## 2. The gate: the transaction lifecycle
 
-### `enforce(mandate, payee, amount, currency=None, *, at=None, evidence_log=None, store=None, registry=None, hooks=(), credential=None, principal_key=None, tx_id=None) -> Decision`
+### `enforce(mandate, payee, amount, currency=None, *, at=None, evidence_log=None, store=None, registry=None, hooks=(), credential=None, principal_key=None, tx_id=None, merchant_category=None, merchant_geo=None, context_hash=None) -> Decision`
 
 The checkpoint. Evaluates the proposed transaction against the mandate (and
 its delegation chain) in spec order and returns a `Decision`. Call it before
 money moves. With `tx_id`, retries are idempotent: a repeated request replays
 the stored decision rather than re-evaluating.
+
+Draft additions (spec/drafts/mmf-intent-confirm-refund-proposal.md):
+`merchant_category`/`merchant_geo` carry the rail's merchant context for
+`merchant_categories`/`geo_scope` bounds — absent context fails closed
+(`SCOPE_UNVERIFIED`) or parks under `confirm_unscoped`. `context_hash`
+rides the evidence record's `reference` field, binding the decision to a
+digest of the instruction context without affecting the verdict.
 
 ```python
 d = enforce(mandate, "store.example", 4999, "GBP",
@@ -74,8 +81,10 @@ d = enforce(mandate, "store.example", 4999, "GBP",
 d.allowed    # bool
 d.check      # "WITHIN" or the denial check id ("CAP_EXCEEDED", "PAYEE",
              # "EXPIRED", "REVOKED", "VELOCITY", "BUDGET", "NON_POSITIVE",
-             # "REVOKED_REGISTRY", "REGISTRY", ...)
-d.status     # "AUTHORIZED" or "DENIED"
+             # "REVOKED_REGISTRY", "REGISTRY", ...; draft: "CATEGORY",
+             # "GEO", "SCOPE_UNVERIFIED", "REVALIDATION_REQUIRED",
+             # "CONFIRM")
+d.status     # "AUTHORIZED", "DENIED" or "PENDING_CONFIRM" (draft)
 d.replayed   # True if tx_id was previously decided — no new reservation
 ```
 
@@ -110,6 +119,42 @@ void(mandate, "order-1", cancellation="rail-cancel-ref-42")
 
 Illegal transitions (settle a denied tx, claim a claimed tx, settle an
 AUTHORIZED one, ...) raise `LifecycleError`.
+
+### `confirm(mandate, tx_id, *, evidence_log=None, store=None, at=None)` / `reject(...)` — draft
+
+Principal resolution of a `PENDING_CONFIRM` transaction: `confirm()`
+promotes it to AUTHORIZED (the reservation was held since the decision,
+so no re-evaluation); `reject()` releases the reservation and marks it
+DENIED. A window past `Bounds.confirm_ttl_seconds` (default 24h)
+auto-voids on the next touch.
+
+```python
+d = enforce(mandate, "new-vendor.example", 45_000, "USD",
+            merchant_category="7011", merchant_geo="US-OR", tx_id="req-2")
+d.status            # "PENDING_CONFIRM" — inside bounds, awaiting the human
+confirm(mandate, "req-2")   # or: reject(mandate, "req-2")
+```
+
+### `revalidate(mandate, *, evidence_log=None, at=None)` — draft
+
+Fresh principal signal. Required when `revalidate_after_days` is set and
+the last signal has aged out (`REVALIDATION_REQUIRED`); also resets the
+`decay_halflife_days` clock — decay halves the effective `confirm_above`
+once per period, so standing authority asks more as it ages.
+
+### `refund(mandate, tx_id, amount, reason="")` / `dispute(mandate, tx_id, reason="")` / `resolve_dispute(mandate, tx_id, outcome="")` — draft
+
+Post-settlement evidence bound to the original tx_id. `refund` requires
+SETTLED and cumulative refunds cannot exceed the settled amount;
+`dispute` opens a marker on a SETTLED or CLAIMED transaction and
+`resolve_dispute` closes it. The transaction stays SETTLED — the
+reversal appends, it does not erase.
+
+### `render_receipt(mandate, evidence_log=None, ledger=None) -> str` — draft
+
+Plain-language "what the agent was allowed to do and what it did" —
+bounds in words, transaction list with statuses, evidence summary. The
+trust artifact for principals who will never read a hash chain.
 
 ## 3. Delegation
 
