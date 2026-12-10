@@ -21,6 +21,8 @@ export const CLAIMED = "CLAIMED";
 export const SETTLED = "SETTLED";
 export const VOIDED = "VOIDED";
 export const DENIED = "DENIED";
+// MMF confirm draft: a confirm-scoped decision parked awaiting the principal.
+export const PENDING_CONFIRM = "PENDING_CONFIRM";
 
 export class TxRecord {
   /**
@@ -42,6 +44,12 @@ export class TxRecord {
     public requestedAmount: number | null = null,
     public effectiveAmount: number | null = null,
     public effectiveCap: number | null = null,
+    /** Gate decision time — drives the PENDING_CONFIRM TTL auto-void. */
+    public decidedAt = 0,
+    /** Cumulative refunded amount in minor units (MMF refund draft). */
+    public refundedAmount = 0,
+    /** "", "OPEN" or "RESOLVED" — dispute marker for a settled transaction. */
+    public disputeState = "",
   ) {}
 
   /** The amount the rail instruction must carry (effective when clamped). */
@@ -68,6 +76,12 @@ export interface StateStore {
   spend(mandateId: string, since: number): [number, number];
   getTx(txId: string): TxRecord | undefined;
   putTx(tx: TxRecord): void;
+  /** True when the ledger holds a prior allowed transaction from this
+   * mandate to this payee — feeds the confirm_new_payee rule. Stores that
+   * cannot answer conservatively report false. */
+  seenPayee?(mandateId: string, payee: string): boolean;
+  /** All ledger records for a mandate — feeds renderReceipt (optional). */
+  transactions?(mandateId: string): TxRecord[];
   /** Durable stores persist an evidence record inside the gate's commit (optional). */
   appendEvidence?(record: EvidenceRecord): void;
   /** Load persisted evidence records in chain order (optional). */
@@ -135,5 +149,20 @@ export class InMemoryStore implements StateStore {
 
   putTx(tx: TxRecord): void {
     this.txs.set(tx.txId, tx);
+  }
+
+  seenPayee(mandateId: string, payee: string): boolean {
+    for (const tx of this.txs.values()) {
+      if (tx.mandateId === mandateId && tx.payee === payee && tx.allowed) return true;
+    }
+    return false;
+  }
+
+  transactions(mandateId: string): TxRecord[] {
+    const out: TxRecord[] = [];
+    for (const tx of this.txs.values()) {
+      if (tx.mandateId === mandateId) out.push(tx);
+    }
+    return out;
   }
 }

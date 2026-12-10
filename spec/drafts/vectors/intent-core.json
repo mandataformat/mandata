@@ -1,0 +1,264 @@
+{
+  "version": "mmf-intent-confirm-refund-draft",
+  "status": "DRAFT, not normative. See spec/drafts/mmf-intent-confirm-refund-proposal.md",
+  "description": "Intent scope, CONFIRM verdict, confidence decay, revalidation and post-settlement vectors (lifecycle format). New bound keys: merchant_categories, geo_scope, confirm_above, confirm_new_payee, confirm_unscoped, confirm_ttl_seconds, decay_halflife_days, revalidate_after_days. New tx context keys: merchant_category, merchant_geo, context_hash. New step ops: confirm, reject, revalidate, refund, dispute, resolve_dispute. Amounts are integers in minor units.",
+  "vectors": [
+    {
+      "id": "G01",
+      "desc": "subdivision context outside a country scope entry denies GEO",
+      "mandate": {"mandate_id": "m1", "bounds": {"max_amount": 50000, "currency": "USD", "geo_scope": ["US-OR"]}},
+      "steps": [
+        {
+          "tx": {"tx_id": "t1", "payee": "hotel.example", "amount": 27500, "at": 1000, "currency": "USD", "merchant_geo": "US-ME"},
+          "expect": {"allowed": false, "check": "GEO", "status": "DENIED"}
+        }
+      ],
+      "events": ["DECISION"]
+    },
+    {
+      "id": "G02",
+      "desc": "subdivision context inside a country scope entry authorizes",
+      "mandate": {"mandate_id": "m1", "bounds": {"max_amount": 50000, "currency": "USD", "geo_scope": ["US"]}},
+      "steps": [
+        {
+          "tx": {"tx_id": "t1", "payee": "hotel.example", "amount": 27500, "at": 1000, "currency": "USD", "merchant_geo": "US-OR"},
+          "expect": {"allowed": true, "check": "WITHIN", "status": "AUTHORIZED"}
+        }
+      ],
+      "events": ["DECISION"]
+    },
+    {
+      "id": "G03",
+      "desc": "declared geo scope without merchant_geo context fails closed SCOPE_UNVERIFIED",
+      "mandate": {"mandate_id": "m1", "bounds": {"max_amount": 50000, "currency": "USD", "geo_scope": ["US"]}},
+      "steps": [
+        {
+          "tx": {"tx_id": "t1", "payee": "hotel.example", "amount": 27500, "at": 1000, "currency": "USD"},
+          "expect": {"allowed": false, "check": "SCOPE_UNVERIFIED", "status": "DENIED"}
+        }
+      ],
+      "events": ["DECISION"]
+    },
+    {
+      "id": "G04",
+      "desc": "confirm_unscoped parks a request omitting declared scope context instead of denying",
+      "mandate": {"mandate_id": "m1", "bounds": {"max_amount": 50000, "currency": "USD", "geo_scope": ["US"], "confirm_unscoped": true}},
+      "steps": [
+        {
+          "tx": {"tx_id": "t1", "payee": "hotel.example", "amount": 27500, "at": 1000, "currency": "USD"},
+          "expect": {"allowed": true, "check": "CONFIRM", "status": "PENDING_CONFIRM"}
+        },
+        {"confirm": "t1", "at": 1100, "expect": {"status": "AUTHORIZED"}}
+      ],
+      "events": ["DECISION", "CONFIRM"]
+    },
+    {
+      "id": "C01",
+      "desc": "merchant category outside the declared set denies CATEGORY",
+      "mandate": {"mandate_id": "m1", "bounds": {"max_amount": 50000, "currency": "GBP", "merchant_categories": ["5411"]}},
+      "steps": [
+        {
+          "tx": {"tx_id": "t1", "payee": "restaurant.example", "amount": 8000, "at": 1000, "currency": "GBP", "merchant_category": "5812"},
+          "expect": {"allowed": false, "check": "CATEGORY", "status": "DENIED"}
+        }
+      ],
+      "events": ["DECISION"]
+    },
+    {
+      "id": "C02",
+      "desc": "merchant category inside the declared set authorizes",
+      "mandate": {"mandate_id": "m1", "bounds": {"max_amount": 50000, "currency": "GBP", "merchant_categories": ["5411", "5812"]}},
+      "steps": [
+        {
+          "tx": {"tx_id": "t1", "payee": "grocer.example", "amount": 8000, "at": 1000, "currency": "GBP", "merchant_category": "5411"},
+          "expect": {"allowed": true, "check": "WITHIN", "status": "AUTHORIZED"}
+        }
+      ],
+      "events": ["DECISION"]
+    },
+    {
+      "id": "P01",
+      "desc": "amount above confirm_above parks PENDING_CONFIRM; confirm() grants dispatch authority",
+      "mandate": {"mandate_id": "m1", "bounds": {"max_amount": 100000, "currency": "GBP", "confirm_above": 40000}},
+      "steps": [
+        {
+          "tx": {"tx_id": "t1", "payee": "store.example", "amount": 50000, "at": 1000, "currency": "GBP"},
+          "expect": {"allowed": true, "check": "CONFIRM", "status": "PENDING_CONFIRM"}
+        },
+        {"claim": {"tx_id": "t1", "payee": "store.example", "amount": 50000, "currency": "GBP"}, "at": 1100, "expect": {"error": true, "check": "CLAIM:STATUS"}},
+        {"confirm": "t1", "at": 1200, "expect": {"status": "AUTHORIZED"}},
+        {"claim": {"tx_id": "t1", "payee": "store.example", "amount": 50000, "currency": "GBP"}, "at": 1300, "expect": {"status": "CLAIMED"}},
+        {"settle": "t1", "at": 1400, "expect": {"status": "SETTLED"}}
+      ],
+      "events": ["DECISION", "REJECTED", "CONFIRM", "CLAIM", "SETTLE"]
+    },
+    {
+      "id": "P02",
+      "desc": "reject() releases the reservation and marks the transaction DENIED; replay cannot resurrect the grant",
+      "mandate": {"mandate_id": "m1", "bounds": {"max_amount": 100000, "currency": "GBP", "confirm_above": 40000, "total_budget": 60000}},
+      "steps": [
+        {
+          "tx": {"tx_id": "t1", "payee": "store.example", "amount": 50000, "at": 1000, "currency": "GBP"},
+          "expect": {"allowed": true, "check": "CONFIRM", "status": "PENDING_CONFIRM"}
+        },
+        {"reject": "t1", "at": 1100, "expect": {"status": "DENIED"}},
+        {
+          "tx": {"tx_id": "t1", "payee": "store.example", "amount": 50000, "at": 1200, "currency": "GBP"},
+          "expect": {"allowed": false, "check": "CONFIRM", "status": "DENIED", "replayed": true}
+        },
+        {
+          "tx": {"tx_id": "t2", "payee": "store.example", "amount": 55000, "at": 1300, "currency": "GBP"},
+          "expect": {"allowed": true, "check": "CONFIRM", "status": "PENDING_CONFIRM"}
+        }
+      ],
+      "events": ["DECISION", "REJECTED", "REPLAY", "DECISION"]
+    },
+    {
+      "id": "P03",
+      "desc": "confirm after the TTL finds the transaction auto-voided",
+      "mandate": {"mandate_id": "m1", "bounds": {"max_amount": 100000, "currency": "GBP", "confirm_above": 40000, "confirm_ttl_seconds": 100}},
+      "steps": [
+        {
+          "tx": {"tx_id": "t1", "payee": "store.example", "amount": 50000, "at": 1000, "currency": "GBP"},
+          "expect": {"allowed": true, "check": "CONFIRM", "status": "PENDING_CONFIRM"}
+        },
+        {"confirm": "t1", "at": 1200, "expect": {"error": true, "check": "CONFIRM:EXPIRED"}}
+      ],
+      "events": ["DECISION", "VOID", "REJECTED"]
+    },
+    {
+      "id": "P04",
+      "desc": "lazy TTL: a same-request replay past the TTL voids the pending and replays VOIDED",
+      "mandate": {"mandate_id": "m1", "bounds": {"max_amount": 100000, "currency": "GBP", "confirm_above": 40000, "confirm_ttl_seconds": 100}},
+      "steps": [
+        {
+          "tx": {"tx_id": "t1", "payee": "store.example", "amount": 50000, "at": 1000, "currency": "GBP"},
+          "expect": {"allowed": true, "check": "CONFIRM", "status": "PENDING_CONFIRM"}
+        },
+        {
+          "tx": {"tx_id": "t1", "payee": "store.example", "amount": 50000, "at": 1200, "currency": "GBP"},
+          "expect": {"allowed": false, "check": "CONFIRM", "status": "VOIDED", "replayed": true}
+        }
+      ],
+      "events": ["DECISION", "VOID", "REPLAY"]
+    },
+    {
+      "id": "P05",
+      "desc": "confirm_new_payee parks the first payment to a payee; a confirmed payee then authorizes",
+      "mandate": {"mandate_id": "m1", "bounds": {"max_amount": 100000, "currency": "GBP", "confirm_new_payee": true}},
+      "steps": [
+        {
+          "tx": {"tx_id": "t1", "payee": "new.example", "amount": 5000, "at": 1000, "currency": "GBP"},
+          "expect": {"allowed": true, "check": "CONFIRM", "status": "PENDING_CONFIRM"}
+        },
+        {"confirm": "t1", "at": 1100, "expect": {"status": "AUTHORIZED"}},
+        {
+          "tx": {"tx_id": "t2", "payee": "new.example", "amount": 5000, "at": 1200, "currency": "GBP"},
+          "expect": {"allowed": true, "check": "WITHIN", "status": "AUTHORIZED"}
+        },
+        {
+          "tx": {"tx_id": "t3", "payee": "other.example", "amount": 5000, "at": 1300, "currency": "GBP"},
+          "expect": {"allowed": true, "check": "CONFIRM", "status": "PENDING_CONFIRM"}
+        }
+      ],
+      "events": ["DECISION", "CONFIRM", "DECISION", "DECISION"]
+    },
+    {
+      "id": "D01",
+      "desc": "confidence decay halves the confirm threshold per halflife; revalidate() restores it",
+      "mandate": {"mandate_id": "m1", "issued_at": 0, "bounds": {"max_amount": 100000, "currency": "GBP", "confirm_above": 40000, "decay_halflife_days": 10}},
+      "steps": [
+        {
+          "tx": {"tx_id": "t1", "payee": "store.example", "amount": 30000, "at": 432000, "currency": "GBP"},
+          "expect": {"allowed": true, "check": "WITHIN", "status": "AUTHORIZED"}
+        },
+        {
+          "tx": {"tx_id": "t2", "payee": "store.example", "amount": 30000, "at": 950400, "currency": "GBP"},
+          "expect": {"allowed": true, "check": "CONFIRM", "status": "PENDING_CONFIRM"}
+        },
+        {
+          "tx": {"tx_id": "t3", "payee": "store.example", "amount": 15000, "at": 1814400, "currency": "GBP"},
+          "expect": {"allowed": true, "check": "CONFIRM", "status": "PENDING_CONFIRM"}
+        },
+        {"revalidate": "m1", "at": 1814400, "expect": {"ok": true}},
+        {
+          "tx": {"tx_id": "t4", "payee": "store.example", "amount": 15000, "at": 1814401, "currency": "GBP"},
+          "expect": {"allowed": true, "check": "WITHIN", "status": "AUTHORIZED"}
+        }
+      ],
+      "events": ["DECISION", "DECISION", "DECISION", "REVALIDATED", "DECISION"]
+    },
+    {
+      "id": "R01",
+      "desc": "revalidate_after_days denies REVALIDATION_REQUIRED past the interval; renewal restores",
+      "mandate": {"mandate_id": "m1", "issued_at": 0, "bounds": {"max_amount": 100000, "currency": "GBP", "revalidate_after_days": 10}},
+      "steps": [
+        {
+          "tx": {"tx_id": "t1", "payee": "store.example", "amount": 5000, "at": 950400, "currency": "GBP"},
+          "expect": {"allowed": false, "check": "REVALIDATION_REQUIRED", "status": "DENIED"}
+        },
+        {"revalidate": "m1", "at": 950400, "expect": {"ok": true}},
+        {
+          "tx": {"tx_id": "t2", "payee": "store.example", "amount": 5000, "at": 950401, "currency": "GBP"},
+          "expect": {"allowed": true, "check": "WITHIN", "status": "AUTHORIZED"}
+        },
+        {
+          "tx": {"tx_id": "t3", "payee": "store.example", "amount": 5000, "at": 1814401, "currency": "GBP"},
+          "expect": {"allowed": false, "check": "REVALIDATION_REQUIRED", "status": "DENIED"}
+        }
+      ],
+      "events": ["DECISION", "REVALIDATED", "DECISION", "DECISION"]
+    },
+    {
+      "id": "F01",
+      "desc": "refunds append to a settled spend; cumulative refunds cannot exceed the authorized amount",
+      "mandate": {"mandate_id": "m1", "bounds": {"max_amount": 100000, "currency": "GBP"}},
+      "steps": [
+        {
+          "tx": {"tx_id": "t1", "payee": "store.example", "amount": 10000, "at": 1000, "currency": "GBP"},
+          "expect": {"allowed": true, "check": "WITHIN", "status": "AUTHORIZED"}
+        },
+        {"claim": {"tx_id": "t1", "payee": "store.example", "amount": 10000, "currency": "GBP"}, "at": 1100, "expect": {"status": "CLAIMED"}},
+        {"settle": "t1", "at": 1200, "expect": {"status": "SETTLED"}},
+        {"refund": {"tx_id": "t1", "amount": 6000}, "at": 1300, "expect": {"status": "SETTLED"}},
+        {"refund": {"tx_id": "t1", "amount": 5000}, "at": 1400, "expect": {"error": true, "check": "REFUND:AMOUNT"}},
+        {"refund": {"tx_id": "t1", "amount": 4000}, "at": 1500, "expect": {"status": "SETTLED"}}
+      ],
+      "events": ["DECISION", "CLAIM", "SETTLE", "REFUND", "REJECTED", "REFUND"]
+    },
+    {
+      "id": "F02",
+      "desc": "dispute opens once on a settled transaction and resolves exactly once",
+      "mandate": {"mandate_id": "m1", "bounds": {"max_amount": 100000, "currency": "GBP"}},
+      "steps": [
+        {
+          "tx": {"tx_id": "t1", "payee": "store.example", "amount": 10000, "at": 1000, "currency": "GBP"},
+          "expect": {"allowed": true, "check": "WITHIN", "status": "AUTHORIZED"}
+        },
+        {"claim": {"tx_id": "t1", "payee": "store.example", "amount": 10000, "currency": "GBP"}, "at": 1100, "expect": {"status": "CLAIMED"}},
+        {"settle": "t1", "at": 1200, "expect": {"status": "SETTLED"}},
+        {"dispute": "t1", "at": 1300, "expect": {"status": "SETTLED"}},
+        {"dispute": "t1", "at": 1400, "expect": {"error": true, "check": "DISPUTE:DISPUTE"}},
+        {"resolve_dispute": {"tx_id": "t1", "outcome": "refunded"}, "at": 1500, "expect": {"status": "SETTLED"}},
+        {"resolve_dispute": {"tx_id": "t1", "outcome": "duplicate"}, "at": 1600, "expect": {"error": true, "check": "DISPUTE:DISPUTE"}}
+      ],
+      "events": ["DECISION", "CLAIM", "SETTLE", "DISPUTE", "REJECTED", "DISPUTE", "REJECTED"]
+    },
+    {
+      "id": "X01",
+      "desc": "context_hash rides the evidence reference field without changing the decision",
+      "mandate": {"mandate_id": "m1", "bounds": {"max_amount": 100000, "currency": "GBP"}},
+      "steps": [
+        {
+          "tx": {"tx_id": "t1", "payee": "store.example", "amount": 5000, "at": 1000, "currency": "GBP", "context_hash": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"},
+          "expect": {"allowed": true, "check": "WITHIN", "status": "AUTHORIZED", "record": {"reference": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"}}
+        },
+        {
+          "tx": {"tx_id": "t2", "payee": "store.example", "amount": 5000, "at": 1100, "currency": "GBP"},
+          "expect": {"allowed": true, "check": "WITHIN", "status": "AUTHORIZED", "record": {"reference": ""}}
+        }
+      ],
+      "events": ["DECISION", "DECISION"]
+    }
+  ]
+}

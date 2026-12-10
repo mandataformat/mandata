@@ -39,6 +39,9 @@ export class SQLiteStore implements StateStore {
       ["requested_amount", "INTEGER"],
       ["effective_amount", "INTEGER"],
       ["effective_cap", "INTEGER"],
+      ["decided_at", "REAL NOT NULL DEFAULT 0"],
+      ["refunded_amount", "INTEGER NOT NULL DEFAULT 0"],
+      ["dispute_state", "TEXT NOT NULL DEFAULT ''"],
     ] as const) {  // migrate a pre-0.5 store
       if (!tcols.has(col)) this.conn.exec(`ALTER TABLE txs ADD COLUMN ${col} ${ddl}`);
     }
@@ -122,39 +125,50 @@ export class SQLiteStore implements StateStore {
     const r = this.conn
       .prepare(
         "SELECT tx_id, mandate_id, payee, amount, currency, allowed, check_id, " +
-          "status, clamped, requested_amount, effective_amount, effective_cap " +
+          "status, clamped, requested_amount, effective_amount, effective_cap, " +
+          "decided_at, refunded_amount, dispute_state " +
           "FROM txs WHERE tx_id = ?",
       )
       .get(txId) as Record<string, unknown> | undefined;
     if (r === undefined) return undefined;
-    return new TxRecord(
-      r.tx_id as string,
-      r.mandate_id as string,
-      r.payee as string,
-      (r.amount as number | null) ?? null,
-      (r.currency as string | null) ?? null,
-      Boolean(r.allowed),
-      r.check_id as string,
-      r.status as string,
-      Boolean(r.clamped),
-      (r.requested_amount as number | null) ?? null,
-      (r.effective_amount as number | null) ?? null,
-      (r.effective_cap as number | null) ?? null,
-    );
+    return rowToTx(r);
   }
 
   putTx(tx: TxRecord): void {
     this.conn
       .prepare(
         "INSERT OR REPLACE INTO txs (tx_id, mandate_id, payee, amount, currency, " +
-          "allowed, check_id, status, clamped, requested_amount, effective_amount, effective_cap) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "allowed, check_id, status, clamped, requested_amount, effective_amount, effective_cap, " +
+          "decided_at, refunded_amount, dispute_state) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         tx.txId, tx.mandateId, tx.payee, tx.amount, tx.currency,
         tx.allowed ? 1 : 0, tx.check, tx.status,
         tx.clamped ? 1 : 0, tx.requestedAmount, tx.effectiveAmount, tx.effectiveCap,
+        tx.decidedAt, tx.refundedAmount, tx.disputeState,
       );
+  }
+
+  seenPayee(mandateId: string, payee: string): boolean {
+    const r = this.conn
+      .prepare(
+        "SELECT 1 FROM txs WHERE mandate_id = ? AND payee = ? AND allowed = 1 LIMIT 1",
+      )
+      .get(mandateId, payee);
+    return r !== undefined;
+  }
+
+  transactions(mandateId: string): TxRecord[] {
+    const rows = this.conn
+      .prepare(
+        "SELECT tx_id, mandate_id, payee, amount, currency, allowed, check_id, " +
+          "status, clamped, requested_amount, effective_amount, effective_cap, " +
+          "decided_at, refunded_amount, dispute_state " +
+          "FROM txs WHERE mandate_id = ? ORDER BY rowid",
+      )
+      .all(mandateId) as unknown as Array<Record<string, unknown>>;
+    return rows.map(rowToTx);
   }
 
   /**
@@ -216,4 +230,24 @@ export class SQLiteStore implements StateStore {
         }),
     );
   }
+}
+
+function rowToTx(r: Record<string, unknown>): TxRecord {
+  return new TxRecord(
+    r.tx_id as string,
+    r.mandate_id as string,
+    r.payee as string,
+    (r.amount as number | null) ?? null,
+    (r.currency as string | null) ?? null,
+    Boolean(r.allowed),
+    r.check_id as string,
+    r.status as string,
+    Boolean(r.clamped),
+    (r.requested_amount as number | null) ?? null,
+    (r.effective_amount as number | null) ?? null,
+    (r.effective_cap as number | null) ?? null,
+    (r.decided_at as number) ?? 0,
+    (r.refunded_amount as number) ?? 0,
+    (r.dispute_state as string) ?? "",
+  );
 }

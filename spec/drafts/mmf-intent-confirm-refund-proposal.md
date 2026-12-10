@@ -195,23 +195,29 @@ set ⇒ verdict space stays binary). Post-settlement records extend the
 chain without changing prior-record hashes (append-only, same canonical
 rules).
 
-## 5. Open questions
+## 5. Resolved design decisions
 
-- Should `geo_scope` resolve at merchant *jurisdiction* (incorporation)
-  or *transaction* location (terminal)? Cards give the latter; AP2 the
-  former. Proposal: evaluate whichever the rail supplies, tagged in
-  evidence as `geo_source`.
-- CONFIRM TTL units: wall-clock seconds vs mandate-relative — prefer
-  absolute seconds (consistent with `issued_at` arithmetic).
-- Receipt format: single canonical text or caller-templated? Canonical
-  text keeps receipts comparable across deployments.
-- Real-time balance signals (field-observed: "respects an actual budget
-  vs reconstructs one from history") — deliberately deferred: an
-  `INSUFFICIENT_FUNDS` check would duplicate `total_budget` unless the
-  rail supplies live balance, and balance truth belongs to the account
-  layer, not the mandate layer. Revisit if AP2/x402 expose a signed
-  balance attestation.
-- `context_hash` provenance: what the digest covers is deployment-specific
-  (cart vs instruction vs plan state). Spec text should name a canonical
-  pre-image format or accept interop variance — current lean: mandate the
-  hash's *presence* in evidence, not its recipe.
+- **`geo_scope` semantics — resolved: transaction location.** The check
+  evaluates the merchant's transacting location as the rail reports it
+  (terminal country / cart `merchant_country`), not the entity's
+  jurisdiction of incorporation. Rationale: intent scope exists to catch
+  *where the purchase physically happens* — the Portland case is a
+  location error, not an incorporation error. Rails that only expose
+  jurisdiction should map it to the same field; the field's name
+  (`merchant_geo`) is deliberately semantics-agnostic.
+- **CONFIRM TTL — resolved: absolute seconds** from `decided_at`
+  (`confirm_ttl_seconds`, default 86400), consistent with `issued_at`
+  arithmetic used by expiry and revalidation.
+- **Receipt format — resolved: single canonical text.** Receipts are
+  comparable across deployments only if the format is fixed; caller
+  templating would fragment the trust artifact it exists to provide.
+- **Real-time balance signals — deferred.** An `INSUFFICIENT_FUNDS`
+  check would duplicate `total_budget` unless the rail supplies live
+  balance, and balance truth belongs to the account layer, not the
+  mandate layer. Revisit if AP2/x402 expose a signed balance attestation.
+- **`context_hash` provenance — resolved: presence, not recipe.** The
+  spec mandates that the digest, when supplied, is carried verbatim in
+  evidence `reference`; what it covers (cart, instruction, plan state)
+  is deployment-specific. Interop matters for the hash's *existence*,
+  not its pre-image — two verifiers never need the same artifact to
+  confirm a decision was bound to *some* declared context.

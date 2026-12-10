@@ -19,7 +19,16 @@ import { EvidenceLog } from "./evidence";
 import { Decision, isFiniteNumber, Mandate } from "./models";
 import { isMinorAmount, MAX_AMOUNT } from "./money";
 import type { RevocationRegistry } from "./revocation";
-import { AUTHORIZED, CLAIMED, DENIED, SETTLED, VOIDED, TxRecord, type StateStore } from "./state";
+import {
+  AUTHORIZED,
+  CLAIMED,
+  DENIED,
+  PENDING_CONFIRM,
+  SETTLED,
+  VOIDED,
+  TxRecord,
+  type StateStore,
+} from "./state";
 
 const DEFAULT_LOG = new EvidenceLog();
 
@@ -43,6 +52,14 @@ export interface EnforceOptions {
   clock?: () => number;
   /** Stable payment-attempt id (e.g. the rail's idempotency key) — required for retries to be recognized. */
   txId?: string;
+  /** MMF intent-scope draft: rail merchant context (MCC string, ISO 3166
+   * transacting location). Required when the mandate declares the matching
+   * scope; absent context fails closed or parks under confirmUnscoped. */
+  merchantCategory?: string | null;
+  merchantGeo?: string | null;
+  /** MMF context-binding draft: digest of the agent's instruction context,
+   * carried verbatim into the evidence record's `reference` field. */
+  contextHash?: string | null;
 }
 
 /**
@@ -86,7 +103,7 @@ export function enforce(
 
   // Single-threaded JS: the Python gate's lock + store.atomic() section is
   // the synchronous block below — check-and-record cannot interleave.
-  const prior = ledger.getTx(txId);
+  let prior = ledger.getTx(txId);
   if (prior === undefined) {
     // Authoritative resolution applies to NEW transactions only; re-resolve
     // and fail closed if the chain identity changed mid-evaluation.
@@ -95,6 +112,11 @@ export function enforce(
       chainError = chainError ?? err2 ?? "delegation chain mutated during evaluation";
       chain = chain2.length ? chain2 : [mandate];
     }
+  } else if (prior.status === PENDING_CONFIRM && confirmExpired(mandate, prior, at)) {
+    // Lazy TTL: a pending confirmation whose window closed is voided the
+    // first time any operation touches it (MMF confirm draft).
+    voidPending(mandate, chain, ledger, log, prior, at);
+    prior = ledger.getTx(txId);
   }
 
   let check: string, allowed: boolean, status: string, detail: string, event: string;
@@ -140,9 +162,13 @@ export function enforce(
     [allowed, check, detail, effAmount, effCap] = evaluate(
       mandate, chain, payee, amount, currency, at,
       opts.store, opts.registry, opts.credential, opts.principalKey,
+      opts.merchantCategory ?? null, opts.merchantGeo ?? null, ledger,
     );
     event = "DECISION";
-    status = allowed ? AUTHORIZED : DENIED;
+    // A confirm-scoped transaction passed every hard bound but parks
+    // awaiting the principal: allowed, yet not claimable until confirm()
+    // transitions it to AUTHORIZED.
+    status = check === "CONFIRM" ? PENDING_CONFIRM : allowed ? AUTHORIZED : DENIED;
     if (allowed) {
       for (const node of chain) {
         // The effective amount is reserved on every chain node — a clamped
@@ -159,7 +185,7 @@ export function enforce(
     ledger.putTx(
       new TxRecord(
         txId, mandate.mandateId, payee, storedAmount, currency, allowed, check, status,
-        recClamped, recRequested, recClamped ? recAmount : null, recCap,
+        recClamped, recRequested, recClamped ? recAmount : null, recCap, at,
       ),
     );
   }
@@ -175,6 +201,7 @@ export function enforce(
     detail,
     txId,
     event,
+    reference: opts.contextHash ?? "",
     currency: currency ?? "",
     status,
     clamped: recClamped,
@@ -220,6 +247,9 @@ function evaluate(
   registry: RevocationRegistry | undefined,
   credential: Credential | Record<string, Credential> | undefined,
   key: string | undefined,
+  merchantCategory: string | null,
+  merchantGeo: string | null,
+  ledger: StateStore,
 ): [boolean, string, string, number, number | null] {
   if (credential !== undefined || key !== undefined) {
     if (credential === undefined || key === undefined) {
@@ -256,6 +286,23 @@ function evaluate(
 
   for (const node of chain) {
     if (node.isExpired(at)) return [false, "EXPIRED", `${label(node, mandate)} expired`, amount, null];
+  }
+
+  for (const node of chain) {
+    const interval = node.bounds.revalidateAfterDays;
+    if (interval !== null) {
+      const signal = node.revalidatedAt ?? node.issuedAt;
+      if (at > signal + interval * 86400) {
+        return [
+          false,
+          "REVALIDATION_REQUIRED",
+          `${label(node, mandate)} has not been revalidated for ` +
+            `${interval}d — principal signal required`,
+          amount,
+          null,
+        ];
+      }
+    }
   }
 
   if (!isMinorAmount(amount)) {
@@ -296,6 +343,58 @@ function evaluate(
     }
   }
 
+  // Intent scope (MMF confirm draft): when a mandate declares the merchant
+  // envelope, the rail must supply it. Missing context fails closed as
+  // SCOPE_UNVERIFIED unless the leaf opts to park it for confirmation.
+  for (const node of chain) {
+    if (node.bounds.merchantCategories.length) {
+      if (merchantCategory === null) {
+        if (!mandate.bounds.confirmUnscoped) {
+          return [
+            false,
+            "SCOPE_UNVERIFIED",
+            `${label(node, mandate)} declares merchant_categories ` +
+              "but the request carries no merchant_category context",
+            amount,
+            null,
+          ];
+        }
+      } else if (!node.bounds.merchantCategories.includes(merchantCategory)) {
+        return [
+          false,
+          "CATEGORY",
+          `merchant category '${merchantCategory}' outside ${label(node, mandate)} scope`,
+          amount,
+          null,
+        ];
+      }
+    }
+  }
+  for (const node of chain) {
+    if (node.bounds.geoScope.length) {
+      if (merchantGeo === null) {
+        if (!mandate.bounds.confirmUnscoped) {
+          return [
+            false,
+            "SCOPE_UNVERIFIED",
+            `${label(node, mandate)} declares geo_scope ` +
+              "but the request carries no merchant_geo context",
+            amount,
+            null,
+          ];
+        }
+      } else if (!geoInScope(merchantGeo, node.bounds.geoScope)) {
+        return [
+          false,
+          "GEO",
+          `merchant location '${merchantGeo}' outside ${label(node, mandate)} geo_scope`,
+          amount,
+          null,
+        ];
+      }
+    }
+  }
+
   for (const node of chain) {
     const limit = node.bounds.velocityLimit;
     if (limit && spend(node, store, at, 1)[0] >= limit) {
@@ -315,10 +414,128 @@ function evaluate(
     }
   }
 
+  // Confirm scope (leaf governs, like clamp): every hard bound passed, so
+  // park for the principal when a soft threshold fires. Unscoped context
+  // reaches here only under confirmUnscoped — a hard denial already
+  // returned otherwise.
+  const b = mandate.bounds;
+  const unscoped =
+    b.confirmUnscoped &&
+    ((b.merchantCategories.length > 0 && merchantCategory === null) ||
+      (b.geoScope.length > 0 && merchantGeo === null));
+  if (unscoped) {
+    return [
+      true,
+      "CONFIRM",
+      "request omits declared scope context — parked for principal confirmation",
+      effAmount,
+      effCap,
+    ];
+  }
+  // Confidence decay (MMF decay draft): the effective confirm threshold
+  // halves once per halflife period since the last principal signal —
+  // integer shifts keep the rule deterministic. At zero every positive
+  // amount parks: authority degrades to "ask about everything".
+  let effConfirmAbove = b.confirmAbove;
+  let decayPeriods = 0;
+  if (b.decayHalflifeDays !== null && b.confirmAbove !== null) {
+    const signal = mandate.revalidatedAt ?? mandate.issuedAt;
+    decayPeriods = Math.max(
+      0,
+      Math.floor((at - signal) / (b.decayHalflifeDays * 86400)),
+    );
+    effConfirmAbove = b.confirmAbove >> decayPeriods;
+  }
+  if (effConfirmAbove !== null && effAmount > effConfirmAbove) {
+    const decayNote = decayPeriods
+      ? ` (decayed from ${b.confirmAbove} over ${decayPeriods} halflife${decayPeriods !== 1 ? "s" : ""})`
+      : "";
+    return [
+      true,
+      "CONFIRM",
+      `amount ${effAmount} exceeds confirm_above ${effConfirmAbove}` +
+        `${decayNote} — parked for principal confirmation`,
+      effAmount,
+      effCap,
+    ];
+  }
+  if (b.confirmNewPayee && !seenPayee(mandate, ledger, payee)) {
+    return [
+      true,
+      "CONFIRM",
+      `first payment to payee '${payee}' — parked for principal confirmation`,
+      effAmount,
+      effCap,
+    ];
+  }
+
   if (effCap !== null) {
     return [true, "CAP_EXCEEDED", `amount ${amount} exceeds cap ${effCap} — clamped to ${effAmount}`, effAmount, effCap];
   }
   return [true, "WITHIN", "within mandate", effAmount, null];
+}
+
+/** ISO 3166 match: a subdivision ("US-OR") matches a country scope entry
+ * ("US") and an exact entry ("US-OR"); a country-level context never
+ * satisfies a subdivision-level scope entry. */
+function geoInScope(merchantGeo: string, scope: readonly string[]): boolean {
+  for (const entry of scope) {
+    if (merchantGeo === entry) return true;
+    if (!entry.includes("-") && merchantGeo.startsWith(entry + "-")) return true;
+  }
+  return false;
+}
+
+/** Whether this mandate has an allowed transaction to `payee` on record.
+ * A ledger that cannot answer reports false — a new payee is the
+ * conservative answer, never the permissive one. */
+function seenPayee(mandate: Mandate, ledger: StateStore, payee: string): boolean {
+  try {
+    return Boolean(ledger.seenPayee?.(mandate.mandateId, payee));
+  } catch {
+    return false;
+  }
+}
+
+/** Whether a PENDING_CONFIRM transaction outlived its decision window. */
+function confirmExpired(mandate: Mandate, tx: TxRecord, at: number): boolean {
+  return at > tx.decidedAt + mandate.bounds.confirmTtlSeconds;
+}
+
+/** Auto-void a pending confirmation whose TTL expired: releases the
+ * reservation on every chain node and writes the VOID record that makes
+ * the lapse auditable. */
+function voidPending(
+  mandate: Mandate,
+  chain: Mandate[],
+  ledger: StateStore,
+  log: EvidenceLog,
+  tx: TxRecord,
+  at: number,
+): void {
+  const store = ledger === mandate.state ? undefined : ledger;
+  for (const node of chain) (store ?? node.state).release(node.mandateId, tx.txId);
+  ledger.putTx(
+    new TxRecord(
+      tx.txId, tx.mandateId, tx.payee, tx.amount, tx.currency, false, tx.check, VOIDED,
+      tx.clamped, tx.requestedAmount, tx.effectiveAmount, tx.effectiveCap,
+      tx.decidedAt, tx.refundedAmount, tx.disputeState,
+    ),
+  );
+  log.append({
+    mandateId: mandate.mandateId,
+    agent: mandate.agent,
+    payee: tx.payee,
+    amount: tx.authorizedAmount,
+    allowed: false,
+    check: "CONFIRM:EXPIRED",
+    timestamp: at,
+    detail: `${tx.txId} confirmation window expired — auto-voided`,
+    txId: tx.txId,
+    event: "VOID",
+    currency: tx.currency ?? "",
+    status: VOIDED,
+  });
 }
 
 function spend(node: Mandate, store: StateStore | undefined, at: number, windowDays: number | null): [number, number] {
@@ -371,7 +588,16 @@ export function claim(
   if (chainError !== null) throw new LifecycleError(chainError);
   const ledger = opts.store ?? mandate.state;
 
-  const tx = ledger.getTx(txId);
+  let tx = ledger.getTx(txId);
+  if (
+    tx !== undefined &&
+    tx.mandateId === mandate.mandateId &&
+    tx.status === PENDING_CONFIRM &&
+    confirmExpired(mandate, tx, at)
+  ) {
+    voidPending(mandate, chain, ledger, log, tx, at);
+    tx = ledger.getTx(txId);
+  }
   let err: string | null = null;
   let cause: string | null = null;
 
@@ -401,6 +627,19 @@ export function claim(
         if (node.isExpired(at)) {
           err = `${label(node, mandate)} expired — cannot dispatch`;
           cause = "EXPIRED";
+          break;
+        }
+      }
+    }
+    if (err === null) {
+      for (const node of chain) {
+        const interval = node.bounds.revalidateAfterDays;
+        if (
+          interval !== null &&
+          at > (node.revalidatedAt ?? node.issuedAt) + interval * 86400
+        ) {
+          err = `${label(node, mandate)} requires revalidation — cannot dispatch`;
+          cause = "REVALIDATION";
           break;
         }
       }
@@ -609,6 +848,320 @@ function transition(
       reference: opts.cancellation ?? "",
       currency: t.currency ?? "",
       status: target,
+    });
+  }
+  if (err !== null) throw new LifecycleError(err);
+  return out;
+}
+
+function replaceTx(tx: TxRecord, patch: Partial<TxRecord>): TxRecord {
+  const out = new TxRecord(
+    tx.txId, tx.mandateId, tx.payee, tx.amount, tx.currency, tx.allowed, tx.check, tx.status,
+    tx.clamped, tx.requestedAmount, tx.effectiveAmount, tx.effectiveCap,
+    tx.decidedAt, tx.refundedAmount, tx.disputeState,
+  );
+  return Object.assign(out, patch);
+}
+
+/**
+ * Principal acceptance of a PENDING_CONFIRM transaction (MMF confirm draft).
+ *
+ * Transitions the parked decision to AUTHORIZED; its reservation was held
+ * since the decision, so confirmation grants dispatch authority without
+ * re-evaluating bounds — the envelope was proven at decision time. A
+ * confirmation arriving after `confirmTtlSeconds` finds the transaction
+ * already voided and throws LifecycleError.
+ */
+export function confirm(
+  mandate: Mandate,
+  txId: string,
+  opts: LifecycleOptions = {},
+): TxRecord {
+  return confirmTransition(mandate, txId, AUTHORIZED, opts);
+}
+
+/**
+ * Principal refusal of a PENDING_CONFIRM transaction (MMF confirm draft).
+ *
+ * Releases the reservation on every chain node and marks the transaction
+ * DENIED — the tx_id stays consumed, so a rejected instruction cannot be
+ * resurrected by replaying the original request.
+ */
+export function reject(
+  mandate: Mandate,
+  txId: string,
+  opts: LifecycleOptions = {},
+): TxRecord {
+  return confirmTransition(mandate, txId, DENIED, opts);
+}
+
+function confirmTransition(
+  mandate: Mandate,
+  txId: string,
+  target: string,
+  opts: LifecycleOptions,
+): TxRecord {
+  const at = opts.at ?? (opts.clock ?? now)();
+  const log = opts.evidenceLog ?? DEFAULT_LOG;
+  assertScalars("tx_id", txId);
+  assertScalars("mandate_id", mandate.mandateId);
+  assertScalars("agent", mandate.agent);
+  const [chain, chainError] = mandate.resolveChain();
+  if (chainError !== null) throw new LifecycleError(chainError);
+  const ledger = opts.store ?? mandate.state;
+  const op = target === AUTHORIZED ? "CONFIRM" : "REJECT";
+
+  let tx = ledger.getTx(txId);
+  let err: string | null = null;
+  let cause: string | null = null;
+  if (tx === undefined || tx.mandateId !== mandate.mandateId) {
+    err = `unknown transaction ${txId} for mandate ${mandate.mandateId}`;
+    cause = "UNKNOWN_TX";
+  } else if (tx.status === PENDING_CONFIRM && confirmExpired(mandate, tx, at)) {
+    voidPending(mandate, chain, ledger, log, tx, at);
+    err =
+      `cannot ${op.toLowerCase()} ${txId}: confirmation window expired ` +
+      "— transaction auto-voided";
+    cause = "EXPIRED";
+  } else if (tx.status !== PENDING_CONFIRM) {
+    err = `cannot ${op.toLowerCase()} ${txId}: status is ${tx.status}, not PENDING_CONFIRM`;
+    cause = "STATUS";
+  }
+
+  let out = tx!;
+  if (err !== null) {
+    const own = tx !== undefined && tx.mandateId === mandate.mandateId ? tx : undefined;
+    log.append({
+      mandateId: mandate.mandateId,
+      agent: mandate.agent,
+      payee: own?.payee ?? "",
+      amount: own?.amount ?? null,
+      allowed: false,
+      check: `${op}:${cause}`,
+      timestamp: at,
+      detail: err,
+      txId,
+      event: "REJECTED",
+      currency: own?.currency ?? "",
+      status: "",
+    });
+  } else {
+    if (target === DENIED) {
+      for (const node of chain) (opts.store ?? node.state).release(node.mandateId, tx!.txId);
+    }
+    // A rejection voids the authorization itself: the stored decision
+    // flips to not-allowed so replays can never echo a live grant.
+    out = replaceTx(tx!, { status: target, allowed: target === AUTHORIZED });
+    ledger.putTx(out);
+    log.append({
+      mandateId: mandate.mandateId,
+      agent: mandate.agent,
+      payee: out.payee,
+      amount: out.authorizedAmount,
+      allowed: target === AUTHORIZED,
+      check: target === AUTHORIZED ? out.check : "CONFIRM:REJECTED",
+      timestamp: at,
+      detail:
+        target === AUTHORIZED
+          ? `${txId} confirmed by principal`
+          : `${txId} rejected by principal — reservation released`,
+      txId,
+      event: target === AUTHORIZED ? "CONFIRM" : "REJECTED",
+      currency: out.currency ?? "",
+      status: target,
+    });
+  }
+  if (err !== null) throw new LifecycleError(err);
+  return out;
+}
+
+/**
+ * Record a fresh principal signal on a mandate (MMF revalidation draft).
+ *
+ * A mandate whose bounds set `revalidateAfterDays` stops authorizing —
+ * and stops dispatching pending claims — once its last signal ages past
+ * the interval; `decayHalflifeDays` shares the same clock. `revalidate()`
+ * renews the signal and writes the REVALIDATED record that makes the
+ * renewal auditable. The signal is mandate-local state like `revoked`:
+ * persistence across restarts comes from the evidence chain, not the flag.
+ */
+export function revalidate(
+  mandate: Mandate,
+  opts: { evidenceLog?: EvidenceLog; at?: number; clock?: () => number } = {},
+): void {
+  const at = opts.at ?? (opts.clock ?? now)();
+  if (
+    mandate.bounds.revalidateAfterDays === null &&
+    mandate.bounds.decayHalflifeDays === null
+  ) {
+    throw new LifecycleError(
+      `mandate ${mandate.mandateId} declares neither ` +
+        "revalidate_after_days nor decay_halflife_days",
+    );
+  }
+  const log = opts.evidenceLog ?? DEFAULT_LOG;
+  mandate.revalidatedAt = at;
+  log.append({
+    mandateId: mandate.mandateId,
+    agent: mandate.agent,
+    payee: "",
+    amount: null,
+    allowed: true,
+    check: "REVALIDATED",
+    timestamp: at,
+    detail: `mandate ${mandate.mandateId} revalidated by principal`,
+    txId: "",
+    event: "REVALIDATED",
+    currency: "",
+    status: "",
+  });
+}
+
+export interface PostSettlementOptions extends LifecycleOptions {
+  /** REFUND only: the reversal amount in minor units. */
+  amount?: number;
+  /** Advisory reason (refund/dispute) or outcome (resolveDispute). */
+  detail?: string;
+  resolving?: boolean;
+}
+
+/**
+ * Record a post-settlement reversal against a SETTLED transaction.
+ *
+ * Refunds are rail facts (MMF §8) but the evidence chain is incomplete
+ * without them: a settled-and-refunded spend must audit differently from
+ * one that stood. Cumulative refunds cannot exceed the authorized amount;
+ * the transaction stays SETTLED (the reversal appends, it does not erase).
+ */
+export function refund(
+  mandate: Mandate,
+  txId: string,
+  amount: number,
+  reason = "",
+  opts: LifecycleOptions = {},
+): TxRecord {
+  return postSettlement(mandate, txId, "REFUND", { ...opts, amount, detail: reason });
+}
+
+/** Open a dispute on a SETTLED or CLAIMED transaction (MMF confirm draft). */
+export function dispute(
+  mandate: Mandate,
+  txId: string,
+  reason = "",
+  opts: LifecycleOptions = {},
+): TxRecord {
+  return postSettlement(mandate, txId, "DISPUTE", { ...opts, detail: reason });
+}
+
+/** Close an open dispute; `outcome` records how it was resolved. */
+export function resolveDispute(
+  mandate: Mandate,
+  txId: string,
+  outcome = "",
+  opts: LifecycleOptions = {},
+): TxRecord {
+  return postSettlement(mandate, txId, "DISPUTE", {
+    ...opts,
+    detail: outcome,
+    resolving: true,
+  });
+}
+
+function postSettlement(
+  mandate: Mandate,
+  txId: string,
+  op: string,
+  opts: PostSettlementOptions,
+): TxRecord {
+  const at = opts.at ?? (opts.clock ?? now)();
+  const log = opts.evidenceLog ?? DEFAULT_LOG;
+  const amount = opts.amount ?? null;
+  const detail = opts.detail ?? "";
+  const resolving = opts.resolving ?? false;
+  assertScalars("tx_id", txId);
+  assertScalars("detail", detail);
+  assertScalars("mandate_id", mandate.mandateId);
+  assertScalars("agent", mandate.agent);
+  const [chain, chainError] = mandate.resolveChain();
+  if (chainError !== null) throw new LifecycleError(chainError);
+  const ledger = opts.store ?? mandate.state;
+
+  const tx = ledger.getTx(txId);
+  const own = tx !== undefined && tx.mandateId === mandate.mandateId ? tx : undefined;
+  let err: string | null = null;
+  let cause: string | null = null;
+  if (own === undefined) {
+    err = `unknown transaction ${txId} for mandate ${mandate.mandateId}`;
+    cause = "UNKNOWN_TX";
+  } else if (op === "REFUND") {
+    if (own.status !== SETTLED) {
+      err = `cannot refund ${txId}: status is ${own.status}, not SETTLED`;
+      cause = "STATUS";
+    } else if (!isMinorAmount(amount)) {
+      err = `refund amount ${amount} is not a positive integer in minor units`;
+      cause = "AMOUNT";
+    } else {
+      const cap = own.authorizedAmount ?? 0;
+      if (own.refundedAmount + amount > cap) {
+        err =
+          `refund ${amount} would exceed settled amount ${cap} ` +
+          `(already refunded ${own.refundedAmount})`;
+        cause = "AMOUNT";
+      }
+    }
+  } else if (resolving) {
+    if (own.disputeState !== "OPEN") {
+      err = `cannot resolve dispute on ${txId}: no open dispute`;
+      cause = "DISPUTE";
+    }
+  } else {
+    if (own.status !== SETTLED && own.status !== CLAIMED) {
+      err = `cannot dispute ${txId}: status is ${own.status}`;
+      cause = "STATUS";
+    } else if (own.disputeState !== "") {
+      err = `cannot dispute ${txId}: dispute already ${own.disputeState.toLowerCase()}`;
+      cause = "DISPUTE";
+    }
+  }
+
+  let out = tx!;
+  if (err !== null) {
+    log.append({
+      mandateId: mandate.mandateId,
+      agent: mandate.agent,
+      payee: own?.payee ?? "",
+      amount: isMinorAmount(amount) ? amount : (own?.amount ?? null),
+      allowed: false,
+      check: `${op}:${cause}`,
+      timestamp: at,
+      detail: err,
+      txId,
+      event: "REJECTED",
+      currency: own?.currency ?? "",
+      status: "",
+    });
+  } else {
+    if (op === "REFUND") {
+      out = replaceTx(own!, { refundedAmount: own!.refundedAmount + (amount ?? 0) });
+    } else {
+      out = replaceTx(own!, { disputeState: resolving ? "RESOLVED" : "OPEN" });
+    }
+    ledger.putTx(out);
+    const check =
+      op === "REFUND" ? "REFUND" : resolving ? "DISPUTE:RESOLVED" : "DISPUTE:OPEN";
+    log.append({
+      mandateId: mandate.mandateId,
+      agent: mandate.agent,
+      payee: out.payee,
+      amount: op === "REFUND" ? amount : out.authorizedAmount,
+      allowed: true,
+      check,
+      timestamp: at,
+      detail: detail || `${txId} ${check.toLowerCase().replace(":", " ")}`,
+      txId,
+      event: op,
+      currency: out.currency ?? "",
+      status: out.status,
     });
   }
   if (err !== null) throw new LifecycleError(err);

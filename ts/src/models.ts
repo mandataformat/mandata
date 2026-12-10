@@ -19,20 +19,36 @@ export const CHECKS = [
   "REVOKED_REGISTRY",
   "REVOKED",
   "EXPIRED",
+  "REVALIDATION_REQUIRED",
   "NON_POSITIVE",
   "CAP_EXCEEDED",
   "CURRENCY",
   "PAYEE",
+  "CATEGORY",
+  "GEO",
+  "SCOPE_UNVERIFIED",
   "VELOCITY",
   "BUDGET",
   "WITHIN",
+  "CONFIRM",
 ] as const;
 
 /**
  * Evidence events (MMF §5.4): a gate decision, an idempotent replay of one,
  * and the settlement-lifecycle transitions of an authorization.
  */
-export const EVENTS = ["DECISION", "REPLAY", "CLAIM", "REJECTED", "SETTLE", "VOID"] as const;
+export const EVENTS = [
+  "DECISION",
+  "REPLAY",
+  "CLAIM",
+  "REJECTED",
+  "SETTLE",
+  "VOID",
+  "CONFIRM",
+  "REVALIDATED",
+  "REFUND",
+  "DISPUTE",
+] as const;
 
 export function isFiniteNumber(x: unknown): x is number {
   return typeof x === "number" && Number.isFinite(x);
@@ -60,6 +76,30 @@ export class Bounds {
   // effective cap (check CAP_EXCEEDED, allowed=true) instead of denied.
   // Only the leaf's value is read by the gate; ancestors' are ignored.
   readonly clamp: boolean;
+  // MMF intent-scope draft: the merchant envelope — rail merchant
+  // categories (MCC strings) and ISO 3166 geo entries (a country "US"
+  // covers its subdivisions "US-OR"). A declared scope makes the context
+  // mandatory: absent context fails closed (SCOPE_UNVERIFIED) or parks
+  // for confirmation when `confirmUnscoped` is set.
+  readonly merchantCategories: readonly string[];
+  readonly geoScope: readonly string[];
+  // MMF confirm draft: soft thresholds that park a passed transaction
+  // PENDING_CONFIRM instead of authorizing it. `confirmAbove` triggers on
+  // the effective amount; `confirmNewPayee` on a payee the mandate has
+  // never authorized to; `confirmUnscoped` on a request omitting declared
+  // scope context. `confirmTtlSeconds` bounds the parked window.
+  readonly confirmAbove: number | null;
+  readonly confirmNewPayee: boolean;
+  readonly confirmUnscoped: boolean;
+  readonly confirmTtlSeconds: number;
+  // MMF confidence decay (draft): `confirmAbove` halves once per halflife
+  // period since the last principal signal — a stale mandate parks more
+  // often instead of silently authorizing yesterday's preferences.
+  // Requires confirmAbove; revalidate() resets the clock.
+  readonly decayHalflifeDays: number | null;
+  // MMF revalidation draft: stale mandates stop authorizing (and stop
+  // dispatching claims) past this interval until revalidate() renews.
+  readonly revalidateAfterDays: number | null;
 
   constructor(init: {
     maxAmount: number;
@@ -70,6 +110,14 @@ export class Bounds {
     totalBudget?: number | null;
     budgetWindowDays?: number;
     clamp?: boolean;
+    merchantCategories?: string[];
+    geoScope?: string[];
+    confirmAbove?: number | null;
+    confirmNewPayee?: boolean;
+    confirmUnscoped?: boolean;
+    confirmTtlSeconds?: number;
+    decayHalflifeDays?: number | null;
+    revalidateAfterDays?: number | null;
   }) {
     this.maxAmount = init.maxAmount;
     this.currency = init.currency ?? "GBP";
@@ -79,6 +127,14 @@ export class Bounds {
     this.totalBudget = init.totalBudget ?? null;
     this.budgetWindowDays = init.budgetWindowDays ?? 30;
     this.clamp = init.clamp ?? false;
+    this.merchantCategories = init.merchantCategories ?? [];
+    this.geoScope = init.geoScope ?? [];
+    this.confirmAbove = init.confirmAbove ?? null;
+    this.confirmNewPayee = init.confirmNewPayee ?? false;
+    this.confirmUnscoped = init.confirmUnscoped ?? false;
+    this.confirmTtlSeconds = init.confirmTtlSeconds ?? 86400;
+    this.decayHalflifeDays = init.decayHalflifeDays ?? null;
+    this.revalidateAfterDays = init.revalidateAfterDays ?? null;
 
     const errors: string[] = [];
     if (!isMinorAmount(this.maxAmount))
@@ -96,6 +152,39 @@ export class Bounds {
     if (!Number.isInteger(this.budgetWindowDays) || this.budgetWindowDays < 1)
       errors.push("budget_window_days must be an integer >= 1");
     if (typeof this.clamp !== "boolean") errors.push("clamp must be a boolean");
+    for (const [name, list] of [
+      ["merchant_categories", this.merchantCategories],
+      ["geo_scope", this.geoScope],
+    ] as const) {
+      if (!Array.isArray(list) || !list.every((v) => typeof v === "string" && v))
+        errors.push(`${name} must be a list of non-empty strings`);
+    }
+    if (this.confirmAbove !== null && !isMinorAmount(this.confirmAbove))
+      errors.push("confirm_above must be null or an integer > 0 in minor units");
+    if (typeof this.confirmNewPayee !== "boolean")
+      errors.push("confirm_new_payee must be a boolean");
+    if (typeof this.confirmUnscoped !== "boolean")
+      errors.push("confirm_unscoped must be a boolean");
+    if (!Number.isInteger(this.confirmTtlSeconds) || this.confirmTtlSeconds < 1)
+      errors.push("confirm_ttl_seconds must be an integer >= 1");
+    if (
+      this.decayHalflifeDays !== null &&
+      (!Number.isInteger(this.decayHalflifeDays) ||
+        this.decayHalflifeDays < 1 ||
+        this.confirmAbove === null)
+    )
+      errors.push(
+        "decay_halflife_days must be null or an integer >= 1 with confirm_above set",
+      );
+    if (
+      this.revalidateAfterDays !== null &&
+      (!Number.isInteger(this.revalidateAfterDays) ||
+        this.revalidateAfterDays < 1 ||
+        this.revalidateAfterDays > this.expiresInDays)
+    )
+      errors.push(
+        "revalidate_after_days must be null or an integer in [1, expires_in_days]",
+      );
     if (errors.length) throw new ValueError("invalid bounds: " + errors.join("; "));
   }
 }
@@ -105,6 +194,9 @@ export class Mandate {
   mandateId: string;
   issuedAt: number;
   revoked = false;
+  /** Timestamp of the latest principal revalidation signal (revalidate());
+   * falls back to issuedAt when never renewed. */
+  revalidatedAt: number | null = null;
   parentMandateId: string | null = null;
   /** Spend rows + tx ledger for this mandate (shared across a delegation chain via the gate's `store` option). */
   state: StateStore;
