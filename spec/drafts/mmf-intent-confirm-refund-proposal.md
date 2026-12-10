@@ -5,12 +5,12 @@ implemented in the Python reference (unreleased; TypeScript port pending
 ratification) — `pytest tests/test_intent_confirm_refund.py` exercises
 every rule herein.
 **Target:** next spec minor (v0.4.x line or v0.5 alongside clamp)
-**Motivation:** field evidence from production agentic commerce —
-Tiffany Johnson (CPO, NMI), "Why Agentic Commerce Needs More Than a
-Checkout Button" (Unite.AI, Dec 2026): an agent asked to book "a good
-hotel in Portland under $300" booked a $275 hotel in Portland, *Maine*
-instead of Portland, Oregon. Valid merchant, authorized credential,
-within budget — and completely wrong. Authorization ≠ intent.
+**Motivation:** the authorization-vs-intent gap observed in production
+agentic commerce. A canonical failure mode: an agent asked to book "a
+good hotel in Portland under $300" completes a $275 booking in Portland,
+*Maine* when the principal meant Portland, Oregon. Valid merchant,
+authorized credential, within budget — and completely wrong.
+Authorization ≠ intent.
 
 ## 1. The gap, mapped
 
@@ -19,12 +19,12 @@ Current `Bounds`: `max_amount`, `currency`, `allowed_payees`,
 `clamp`. The gate's decision space is binary: allowed / denied. Lifecycle
 ends at SETTLED or VOID.
 
-| Observation (Johnson, NMI) | Today | Gap |
+| Field observation | Today | Gap |
 |---|---|---|
 | Semantic intent can be wrong while the transaction is valid | Bounds constrain transaction parameters only | No intent-scope fields |
 | "Know when to ask rather than assume" | Binary allowed/denied | No third verdict; within-envelope ambiguity executes |
 | Preferences drift ("liked it 6 months ago") | Hard expiry + revocation | No soft re-validation signal |
-| "Agents should grow less confident as preference signals age" | Validity is binary until expiry | No confidence decay — a stale mandate authorizes as freely as a fresh one |
+| Agents should grow less confident as preference signals age | Validity is binary until expiry | No confidence decay — a stale mandate authorizes as freely as a fresh one |
 | Disputes need to "reconstruct how the purchase decision was reached" | Evidence records the what (payee, amount, verdict) | No binding between the decision and the instruction context the agent acted on |
 | Wrong purchases become returns and disputes | Lifecycle ends at SETTLED | No refund/dispute evidence records |
 | 45% of consumers don't trust agent purchases | Machine-facing evidence only | No human-readable receipt |
@@ -105,10 +105,11 @@ principal instead of the auditor.
 
 ### 2.6 Confidence decay (`decay_halflife_days: int | None = None`)
 
-Johnson's sharpest point: "the most useful thing an agent can know about
-a preference is how old it is" — successful agents need a *confidence
-decay curve*, not a static profile. `revalidate_after_days` is a step
-function (valid → stale); decay is the gradient underneath it.
+The operative principle: *the most useful thing an agent can know about
+a preference is how old it is* — a well-behaved agent grows less
+confident as its preference signals age, asking instead of assuming.
+`revalidate_after_days` is a step function (valid → stale); decay is
+the gradient underneath it.
 
 Mechanism — decay reuses the CONFIRM machinery rather than adding a new
 verdict: the leaf's `confirm_above` threshold **halves once per
@@ -150,9 +151,10 @@ Semantics:
   chain: provable linkage between *what the agent was trying to do* and
   *what the gate authorized*, with no conversation content on-chain.
 
-This is the answer to Johnson's "which party has enough of the
-transaction details to explain what actually happened" — the hash is
-the distributed claim-check on context each participant can present.
+This answers the dispute-reconstruction problem — *which party holds
+enough of the transaction detail to explain what actually happened* —
+without moving any conversation content: the hash is the distributed
+claim-check on context each participant can present.
 
 ### 2.8 AP2 adapter extension
 
@@ -203,8 +205,8 @@ rules).
   absolute seconds (consistent with `issued_at` arithmetic).
 - Receipt format: single canonical text or caller-templated? Canonical
   text keeps receipts comparable across deployments.
-- Real-time balance signals (Johnson: "respects an actual budget vs
-  reconstructs one from history") — deliberately deferred: an
+- Real-time balance signals (field-observed: "respects an actual budget
+  vs reconstructs one from history") — deliberately deferred: an
   `INSUFFICIENT_FUNDS` check would duplicate `total_budget` unless the
   rail supplies live balance, and balance truth belongs to the account
   layer, not the mandate layer. Revisit if AP2/x402 expose a signed
