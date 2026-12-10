@@ -23,12 +23,15 @@ from typing import Protocol
 # Settlement lifecycle of a transaction (MMF §5.4). CLAIMED is the dispatch
 # state: exactly one worker may claim an authorization before submitting it
 # to the rail, so concurrent dispatchers cannot settle the same approval twice.
-AUTHORIZED, CLAIMED, SETTLED, VOIDED, DENIED = (
+# PENDING_CONFIRM parks a confirm-scoped decision awaiting the principal;
+# it holds its reservation but cannot be claimed.
+AUTHORIZED, CLAIMED, SETTLED, VOIDED, DENIED, PENDING_CONFIRM = (
     "AUTHORIZED",
     "CLAIMED",
     "SETTLED",
     "VOIDED",
     "DENIED",
+    "PENDING_CONFIRM",
 )
 
 
@@ -54,6 +57,13 @@ class TxRecord:
     requested_amount: int | None = None
     effective_amount: int | None = None
     effective_cap: int | None = None
+    # Gate decision time — drives the PENDING_CONFIRM TTL auto-void.
+    decided_at: float = 0.0
+    # Post-settlement bookkeeping (MMF intent/confirm/refund draft):
+    # cumulative refunded amount in minor units and the dispute marker
+    # ("", "OPEN", "RESOLVED") for a settled transaction.
+    refunded_amount: int = 0
+    dispute_state: str = ""
 
     @property
     def authorized_amount(self) -> int | None:
@@ -82,6 +92,16 @@ class StateStore(Protocol):
 
     def get_tx(self, tx_id: str) -> TxRecord | None: ...
     def put_tx(self, tx: TxRecord) -> None: ...
+    def seen_payee(self, mandate_id: str, payee: str) -> bool:
+        """True when the ledger holds a prior allowed transaction from this
+        mandate to this payee — feeds the confirm_new_payee rule. Optional;
+        stores that cannot answer conservatively report False."""
+        return False
+
+    def transactions(self, mandate_id: str) -> list:
+        """All ledger records for a mandate — feeds render_receipt. Optional."""
+        return []
+
     def atomic(self):
         """Context manager making check-and-record serializable for this store."""
         ...
@@ -164,6 +184,17 @@ class InMemoryStore:
         with self._lock:
             self._txs[tx.tx_id] = tx
 
+    def seen_payee(self, mandate_id: str, payee: str) -> bool:
+        with self._lock:
+            return any(
+                tx.mandate_id == mandate_id and tx.payee == payee and tx.allowed
+                for tx in self._txs.values()
+            )
+
+    def transactions(self, mandate_id: str) -> list:
+        with self._lock:
+            return [tx for tx in self._txs.values() if tx.mandate_id == mandate_id]
+
 
 class SQLiteStore:
     """File-backed store — counters and ledger survive restarts and are shared
@@ -214,6 +245,9 @@ class SQLiteStore:
             ("requested_amount", "INTEGER"),
             ("effective_amount", "INTEGER"),
             ("effective_cap", "INTEGER"),
+            ("decided_at", "REAL NOT NULL DEFAULT 0"),
+            ("refunded_amount", "INTEGER NOT NULL DEFAULT 0"),
+            ("dispute_state", "TEXT NOT NULL DEFAULT ''"),
         ):  # migrate a pre-0.5 store
             if col not in tcols:
                 self._conn.execute(f"ALTER TABLE txs ADD COLUMN {col} {ddl}")
@@ -298,22 +332,25 @@ class SQLiteStore:
         with self._lock:
             row = self._conn.execute(
                 "SELECT tx_id, mandate_id, payee, amount, currency, allowed, check_id, "
-                "status, clamped, requested_amount, effective_amount, effective_cap "
+                "status, clamped, requested_amount, effective_amount, effective_cap, "
+                "decided_at, refunded_amount, dispute_state "
                 "FROM txs WHERE tx_id = ?",
                 (tx_id,),
             ).fetchone()
         if row is None:
             return None
         return TxRecord(*row[:5], bool(row[5]), row[6], row[7],
-                        bool(row[8]), row[9], row[10], row[11])
+                        bool(row[8]), row[9], row[10], row[11],
+                        row[12], row[13], row[14] or "")
 
     def put_tx(self, tx: TxRecord) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT OR REPLACE INTO txs "
                 "(tx_id, mandate_id, payee, amount, currency, allowed, check_id, "
-                "status, clamped, requested_amount, effective_amount, effective_cap) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "status, clamped, requested_amount, effective_amount, effective_cap, "
+                "decided_at, refunded_amount, dispute_state) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     tx.tx_id,
                     tx.mandate_id,
@@ -327,8 +364,29 @@ class SQLiteStore:
                     tx.requested_amount,
                     tx.effective_amount,
                     tx.effective_cap,
+                    tx.decided_at,
+                    tx.refunded_amount,
+                    tx.dispute_state,
                 ),
             )
+
+    def seen_payee(self, mandate_id: str, payee: str) -> bool:
+        with self._lock:
+            (n,) = self._conn.execute(
+                "SELECT COUNT(*) FROM txs WHERE mandate_id = ? AND payee = ? AND allowed = 1",
+                (mandate_id, payee),
+            ).fetchone()
+        return n > 0
+
+    def transactions(self, mandate_id: str) -> list:
+        with self._lock:
+            ids = [
+                r[0]
+                for r in self._conn.execute(
+                    "SELECT tx_id FROM txs WHERE mandate_id = ?", (mandate_id,)
+                )
+            ]
+            return [tx for tx_id in ids if (tx := self.get_tx(tx_id)) is not None]
 
     def append_evidence(self, record) -> None:
         """Insert one evidence row inside the caller's ``atomic()`` transaction.
@@ -407,6 +465,7 @@ __all__ = [
     "AUTHORIZED",
     "CLAIMED",
     "DENIED",
+    "PENDING_CONFIRM",
     "SETTLED",
     "VOIDED",
     "InMemoryStore",

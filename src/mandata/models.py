@@ -22,18 +22,36 @@ CHECKS = (
     "REVOKED_REGISTRY",
     "REVOKED",
     "EXPIRED",
+    "REVALIDATION_REQUIRED",
     "NON_POSITIVE",
     "CAP_EXCEEDED",
     "CURRENCY",
     "PAYEE",
+    "CATEGORY",
+    "GEO",
+    "SCOPE_UNVERIFIED",
     "VELOCITY",
     "BUDGET",
     "WITHIN",
+    "CONFIRM",
 )
 
 # Evidence events (MMF §5.4): a gate decision, an idempotent replay of one,
-# and the settlement-lifecycle transitions of an authorization.
-EVENTS = ("DECISION", "REPLAY", "CLAIM", "REJECTED", "SETTLE", "VOID")
+# the settlement-lifecycle transitions of an authorization, the
+# principal-confirmation and revalidation signals, and the post-settlement
+# reversal events (refund/dispute) that complete the audit trail.
+EVENTS = (
+    "DECISION",
+    "REPLAY",
+    "CLAIM",
+    "REJECTED",
+    "SETTLE",
+    "VOID",
+    "CONFIRM",
+    "REVALIDATED",
+    "REFUND",
+    "DISPUTE",
+)
 
 
 def lp_field(value: str) -> str:
@@ -102,6 +120,34 @@ class Bounds:
     # effective cap (check CAP_EXCEEDED, allowed=true) instead of denied.
     # Only the leaf's value is read by the gate; ancestors' are ignored.
     clamp: bool = False
+    # MMF intent scope (draft): restrict the merchant envelope beyond the
+    # payee allowlist. ``merchant_categories`` carries rail merchant
+    # category codes (ISO 18245 MCCs or rail-native equivalents);
+    # ``geo_scope`` carries ISO 3166-1 alpha-2 countries or alpha-2 plus
+    # subdivision ("US", "US-OR"). A request whose rail context does not
+    # supply the declared dimension is out of scope — the gate fails
+    # closed (SCOPE_UNVERIFIED), or parks the transaction for principal
+    # confirmation when ``confirm_unscoped`` is set.
+    merchant_categories: tuple[str, ...] | list[str] = ()
+    geo_scope: tuple[str, ...] | list[str] = ()
+    # MMF confirm scope (draft): a transaction that passes every hard bound
+    # parks as PENDING_CONFIRM instead of AUTHORIZED when it crosses a soft
+    # threshold. ``confirm_above`` triggers on the effective amount;
+    # ``confirm_new_payee`` on a payee the mandate has never authorized to;
+    # ``confirm_unscoped`` on a request that omits declared scope context.
+    # Reservations ARE held while pending and released by reject() or the
+    # TTL auto-void. Leaf governs, like clamp.
+    confirm_above: int | None = None
+    confirm_new_payee: bool = False
+    confirm_unscoped: bool = False
+    # Seconds a PENDING_CONFIRM transaction waits for the principal before
+    # auto-voiding; the slot consumes an authorization either way.
+    confirm_ttl_seconds: int = 86400
+    # MMF revalidation (draft): mandate stays within expiry but requires a
+    # fresh principal signal (``revalidate()``) every N days — stale
+    # standing authority stops authorizing (REVALIDATION_REQUIRED) until
+    # renewed. Evaluated on every chain node.
+    revalidate_after_days: int | None = None
 
     def __post_init__(self) -> None:
         errors = []
@@ -123,6 +169,30 @@ class Bounds:
             errors.append("budget_window_days must be an integer >= 1")
         if not isinstance(self.clamp, bool):
             errors.append("clamp must be a boolean")
+        for name in ("merchant_categories", "geo_scope"):
+            seq = getattr(self, name)
+            if isinstance(seq, str) or not all(isinstance(v, str) and v for v in seq):
+                errors.append(f"{name} must be a list of non-empty strings")
+        if self.confirm_above is not None and not is_minor_amount(self.confirm_above):
+            errors.append("confirm_above must be null or an integer > 0 in minor units")
+        if not isinstance(self.confirm_new_payee, bool):
+            errors.append("confirm_new_payee must be a boolean")
+        if not isinstance(self.confirm_unscoped, bool):
+            errors.append("confirm_unscoped must be a boolean")
+        if (
+            not isinstance(self.confirm_ttl_seconds, int)
+            or self.confirm_ttl_seconds < 1
+        ):
+            errors.append("confirm_ttl_seconds must be an integer >= 1")
+        if self.revalidate_after_days is not None and (
+            not isinstance(self.revalidate_after_days, int)
+            or self.revalidate_after_days < 1
+            or self.revalidate_after_days > self.expires_in_days
+        ):
+            errors.append(
+                "revalidate_after_days must be null or an integer in "
+                "[1, expires_in_days]"
+            )
         if errors:
             raise ValueError("invalid bounds: " + "; ".join(errors))
 
@@ -137,6 +207,10 @@ class Mandate:
     mandate_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     issued_at: float = field(default_factory=time.time)
     revoked: bool = False
+    # Timestamp of the latest principal revalidation signal (revalidate());
+    # falls back to issued_at when never renewed. Only meaningful when
+    # bounds.revalidate_after_days is set.
+    revalidated_at: float | None = None
     parent_mandate_id: str | None = None
     _state: object = field(default=None, repr=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -208,7 +282,7 @@ class Decision:
     ``binds()`` to them (MMF §5.5). ``replayed`` is true when the decision
     was returned from the idempotency ledger rather than evaluated;
     ``status`` is the transaction's lifecycle state (AUTHORIZED, SETTLED,
-    VOIDED or DENIED) at the time of the call.
+    VOIDED, DENIED or PENDING_CONFIRM) at the time of the call.
 
     MMF v0.5 draft (clamp): ``amount`` is the **effective** amount — the
     amount authorized and reserved. When ``clamped`` is true the gate reduced

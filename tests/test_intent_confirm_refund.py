@@ -1,0 +1,352 @@
+"""MMF intent/confirm/refund draft — scope bounds, CONFIRM verdict,
+revalidation, post-settlement reversals and receipts."""
+
+import pytest
+
+from mandata import (
+    Bounds,
+    EvidenceLog,
+    InMemoryStore,
+    LifecycleError,
+    Mandate,
+    SQLiteStore,
+    claim,
+    confirm,
+    dispute,
+    enforce,
+    refund,
+    reject,
+    render_receipt,
+    resolve_dispute,
+    revalidate,
+    settle,
+    void,
+)
+from mandata.state import PENDING_CONFIRM
+
+T0 = 1_700_000_000.0
+DAY = 86400
+
+
+def make(**bounds_kw):
+    bounds_kw.setdefault("max_amount", 100_000)
+    bounds_kw.setdefault("currency", "USD")
+    return Mandate("alice", "agent-1", Bounds(**bounds_kw), issued_at=T0)
+
+
+class TestScopeBounds:
+    def test_category_inside_scope_allowed(self):
+        m = make(merchant_categories=["7011"])
+        d = enforce(m, "hotel", 50_000, "USD", at=T0, merchant_category="7011")
+        assert d.allowed and d.status == "AUTHORIZED"
+
+    def test_category_outside_scope_denied(self):
+        m = make(merchant_categories=["7011"])
+        d = enforce(m, "airline", 50_000, "USD", at=T0, merchant_category="3000")
+        assert not d.allowed and d.check == "CATEGORY"
+
+    def test_geo_subdivision_mismatch_denied(self):
+        # The Portland case: scope says Oregon, rail reports Maine.
+        m = make(geo_scope=["US-OR"])
+        d = enforce(m, "hotel", 27_500, "USD", at=T0, merchant_geo="US-ME")
+        assert not d.allowed and d.check == "GEO"
+
+    def test_geo_country_entry_matches_subdivision(self):
+        m = make(geo_scope=["US"])
+        d = enforce(m, "hotel", 27_500, "USD", at=T0, merchant_geo="US-OR")
+        assert d.allowed
+
+    def test_geo_exact_subdivision_match(self):
+        m = make(geo_scope=["US-OR", "US-WA"])
+        d = enforce(m, "hotel", 27_500, "USD", at=T0, merchant_geo="US-OR")
+        assert d.allowed
+
+    def test_scope_unverified_fails_closed(self):
+        m = make(geo_scope=["US-OR"])
+        d = enforce(m, "hotel", 27_500, "USD", at=T0)  # no geo context at all
+        assert not d.allowed and d.check == "SCOPE_UNVERIFIED"
+
+    def test_scope_unverified_parks_when_confirm_unscoped(self):
+        m = make(geo_scope=["US-OR"], confirm_unscoped=True)
+        d = enforce(m, "hotel", 27_500, "USD", at=T0)
+        assert d.allowed and d.check == "CONFIRM" and d.status == PENDING_CONFIRM
+
+
+class TestConfirm:
+    def test_confirm_above_parks(self):
+        m = make(confirm_above=50_000)
+        d = enforce(m, "merchant", 60_000, "USD", at=T0, tx_id="t1")
+        assert d.allowed and d.check == "CONFIRM" and d.status == PENDING_CONFIRM
+        assert not d.binds("merchant", 60_000, "USD")
+
+    def test_under_threshold_authorizes(self):
+        m = make(confirm_above=50_000)
+        d = enforce(m, "merchant", 40_000, "USD", at=T0)
+        assert d.allowed and d.check == "WITHIN" and d.status == "AUTHORIZED"
+
+    def test_pending_reserves_budget(self):
+        m = make(confirm_above=10_000, total_budget=100_000, budget_window_days=30)
+        d = enforce(m, "merchant", 90_000, "USD", at=T0, tx_id="t1")
+        assert d.status == PENDING_CONFIRM
+        d2 = enforce(m, "other", 20_000, "USD", at=T0, tx_id="t2")
+        assert not d2.allowed and d2.check == "BUDGET"
+
+    def test_claim_on_pending_fails(self):
+        m = make(confirm_above=10_000)
+        enforce(m, "merchant", 50_000, "USD", at=T0, tx_id="t1")
+        with pytest.raises(LifecycleError, match="PENDING_CONFIRM"):
+            claim(m, "t1", "merchant", 50_000, "USD", at=T0)
+
+    def test_confirm_then_claim_settle(self):
+        m = make(confirm_above=10_000)
+        enforce(m, "merchant", 50_000, "USD", at=T0, tx_id="t1")
+        tx = confirm(m, "t1", at=T0 + 60)
+        assert tx.status == "AUTHORIZED"
+        claim(m, "t1", "merchant", 50_000, "USD", at=T0 + 120)
+        tx = settle(m, "t1", at=T0 + 180)
+        assert tx.status == "SETTLED"
+
+    def test_reject_releases_and_consumes(self):
+        m = make(confirm_above=10_000, total_budget=100_000)
+        enforce(m, "merchant", 50_000, "USD", at=T0, tx_id="t1")
+        tx = reject(m, "t1", at=T0 + 60)
+        assert tx.status == "DENIED"
+        # Budget released: a second big payment fits.
+        d = enforce(m, "other", 90_000, "USD", at=T0 + 120, tx_id="t2")
+        assert d.allowed
+        # tx_id consumed: replaying the original request shows the denial.
+        replay = enforce(m, "merchant", 50_000, "USD", at=T0 + 180, tx_id="t1")
+        assert replay.replayed and not replay.allowed
+
+    def test_ttl_auto_void_on_confirm(self):
+        m = make(confirm_above=10_000, confirm_ttl_seconds=3600)
+        enforce(m, "merchant", 50_000, "USD", at=T0, tx_id="t1")
+        with pytest.raises(LifecycleError, match="expired"):
+            confirm(m, "t1", at=T0 + 3700)
+
+    def test_ttl_auto_void_on_replay(self):
+        m = make(confirm_above=10_000, confirm_ttl_seconds=3600)
+        enforce(m, "merchant", 50_000, "USD", at=T0, tx_id="t1")
+        d = enforce(m, "merchant", 50_000, "USD", at=T0 + 3700, tx_id="t1")
+        assert not d.allowed and d.status == "VOIDED"
+
+    def test_confirm_new_payee(self):
+        m = make(confirm_new_payee=True)
+        d1 = enforce(m, "new-merchant", 10_000, "USD", at=T0, tx_id="t1")
+        assert d1.status == PENDING_CONFIRM
+        confirm(m, "t1", at=T0 + 60)
+        claim(m, "t1", "new-merchant", 10_000, "USD", at=T0 + 120)
+        settle(m, "t1", at=T0 + 180)
+        d2 = enforce(m, "new-merchant", 10_000, "USD", at=T0 + 240, tx_id="t2")
+        assert d2.check == "WITHIN" and d2.status == "AUTHORIZED"
+
+    def test_confirm_evidence_chain(self):
+        log = EvidenceLog()
+        m = make(confirm_above=10_000)
+        enforce(m, "merchant", 50_000, "USD", at=T0, tx_id="t1", evidence_log=log)
+        confirm(m, "t1", evidence_log=log, at=T0 + 60)
+        events = [r.event for r in log.records]
+        assert events == ["DECISION", "CONFIRM"]
+        assert log.verify_chain()
+
+
+class TestRevalidate:
+    def test_stale_signal_denies(self):
+        m = make(revalidate_after_days=7)
+        d = enforce(m, "merchant", 10_000, "USD", at=T0 + 8 * DAY)
+        assert not d.allowed and d.check == "REVALIDATION_REQUIRED"
+
+    def test_fresh_signal_allowed(self):
+        m = make(revalidate_after_days=7)
+        d = enforce(m, "merchant", 10_000, "USD", at=T0 + 6 * DAY)
+        assert d.allowed
+
+    def test_revalidate_renews(self):
+        m = make(revalidate_after_days=7)
+        d = enforce(m, "merchant", 10_000, "USD", at=T0 + 8 * DAY)
+        assert not d.allowed
+        revalidate(m, at=T0 + 8 * DAY)
+        d = enforce(m, "merchant", 10_000, "USD", at=T0 + 8 * DAY)
+        assert d.allowed
+
+    def test_revalidate_blocks_claim(self):
+        m = make(revalidate_after_days=7)
+        enforce(m, "merchant", 10_000, "USD", at=T0, tx_id="t1")
+        with pytest.raises(LifecycleError, match="revalidation"):
+            claim(m, "t1", "merchant", 10_000, "USD", at=T0 + 8 * DAY)
+
+    def test_revalidate_requires_bound(self):
+        m = make()
+        with pytest.raises(LifecycleError, match="revalidate_after_days"):
+            revalidate(m, at=T0)
+
+
+class TestRefundDispute:
+    def _settled(self, m, log=None):
+        enforce(m, "merchant", 50_000, "USD", at=T0, tx_id="t1", evidence_log=log)
+        claim(m, "t1", "merchant", 50_000, "USD", at=T0 + 60, evidence_log=log)
+        return settle(m, "t1", at=T0 + 120, evidence_log=log)
+
+    def test_refund_records(self):
+        m = make()
+        self._settled(m)
+        tx = refund(m, "t1", 20_000, reason="return", at=T0 + 200)
+        assert tx.refunded_amount == 20_000 and tx.status == "SETTLED"
+
+    def test_refund_capped_at_settled(self):
+        m = make()
+        self._settled(m)
+        refund(m, "t1", 30_000, at=T0 + 200)
+        with pytest.raises(LifecycleError, match="exceed"):
+            refund(m, "t1", 30_000, at=T0 + 300)
+
+    def test_refund_rejects_unsettled(self):
+        m = make()
+        enforce(m, "merchant", 50_000, "USD", at=T0, tx_id="t1")
+        with pytest.raises(LifecycleError, match="not SETTLED"):
+            refund(m, "t1", 10_000, at=T0 + 60)
+
+    def test_dispute_lifecycle(self):
+        m = make()
+        self._settled(m)
+        tx = dispute(m, "t1", reason="wrong item", at=T0 + 200)
+        assert tx.dispute_state == "OPEN"
+        with pytest.raises(LifecycleError, match="already"):
+            dispute(m, "t1", at=T0 + 210)
+        tx = resolve_dispute(m, "t1", outcome="refunded in full", at=T0 + 300)
+        assert tx.dispute_state == "RESOLVED"
+        with pytest.raises(LifecycleError, match="no open dispute"):
+            resolve_dispute(m, "t1", at=T0 + 400)
+
+    def test_dispute_rejects_pending(self):
+        m = make()
+        enforce(m, "merchant", 50_000, "USD", at=T0, tx_id="t1")
+        with pytest.raises(LifecycleError, match="cannot dispute"):
+            dispute(m, "t1", at=T0 + 60)
+
+    def test_settled_cannot_void_but_refund_ok(self):
+        m = make()
+        self._settled(m)
+        with pytest.raises(LifecycleError):
+            void(m, "t1", at=T0 + 200)
+        tx = refund(m, "t1", 50_000, at=T0 + 300)
+        assert tx.refunded_amount == 50_000
+
+    def test_evidence_records_lifecycle(self):
+        log = EvidenceLog()
+        m = make()
+        self._settled(m, log)
+        refund(m, "t1", 10_000, evidence_log=log, at=T0 + 200)
+        dispute(m, "t1", evidence_log=log, at=T0 + 300)
+        resolve_dispute(m, "t1", evidence_log=log, at=T0 + 400)
+        events = [r.event for r in log.records]
+        assert events == ["DECISION", "CLAIM", "SETTLE", "REFUND", "DISPUTE", "DISPUTE"]
+        checks = [r.check for r in log.records]
+        assert checks[-3:] == ["REFUND", "DISPUTE:OPEN", "DISPUTE:RESOLVED"]
+        assert log.verify_chain()
+
+
+class TestReceipt:
+    def test_receipt_renders(self):
+        log = EvidenceLog()
+        m = make(confirm_new_payee=True, geo_scope=["US-OR"], allowed_payees=["hotel"])
+        enforce(m, "hotel", 20_000, "USD", at=T0, tx_id="t1",
+                merchant_geo="US-OR", evidence_log=log)
+        text = render_receipt(m, log)
+        assert "MANDATE RECEIPT" in text
+        assert "alice" in text and "US-OR" in text
+        assert "TRANSACTIONS" in text and "awaiting principal confirmation" in text
+        assert "EVIDENCE" in text
+
+
+class TestBoundsValidation:
+    @pytest.mark.parametrize(
+        "kw",
+        [
+            {"merchant_categories": "7011"},          # str not sequence
+            {"merchant_categories": ["ok", ""]},      # empty entry
+            {"geo_scope": [42]},                       # non-str entry
+            {"confirm_above": 0},
+            {"confirm_above": -5},
+            {"confirm_new_payee": "yes"},
+            {"confirm_ttl_seconds": 0},
+            {"revalidate_after_days": 0},
+            {"revalidate_after_days": 31},             # > expires_in_days=30
+        ],
+    )
+    def test_invalid_bounds_rejected(self, kw):
+        with pytest.raises(ValueError, match="invalid bounds"):
+            Bounds(max_amount=100_000, **kw)
+
+
+class TestSQLitePersistence:
+    def test_pending_confirm_survives_reload(self, tmp_path):
+        path = tmp_path / "state.db"
+        store = SQLiteStore(path)
+        m = make(confirm_above=10_000)
+        enforce(m, "merchant", 50_000, "USD", at=T0, tx_id="t1", store=store)
+        store2 = SQLiteStore(path)
+        tx = confirm(m, "t1", store=store2, at=T0 + 60)
+        assert tx.status == "AUTHORIZED"
+
+    def test_refund_persists(self, tmp_path):
+        path = tmp_path / "state.db"
+        store = SQLiteStore(path)
+        m = make()
+        enforce(m, "merchant", 50_000, "USD", at=T0, tx_id="t1", store=store)
+        claim(m, "t1", "merchant", 50_000, "USD", at=T0 + 60, store=store)
+        settle(m, "t1", at=T0 + 120, store=store)
+        refund(m, "t1", 15_000, at=T0 + 200, store=store)
+        tx = SQLiteStore(path).get_tx("t1")
+        assert tx.refunded_amount == 15_000
+
+
+class TestAP2:
+    def test_intent_maps_scope_fields(self):
+        from mandata.adapters.ap2 import from_intent_mandate
+
+        intent = {
+            "mandate_details": {
+                "max_amount": "500.00",
+                "currency": "USD",
+                "merchant_categories": ["7011"],
+                "geo_scope": ["US-OR"],
+                "confirm_above": "200.00",
+                "revalidate_after_days": 7,
+            }
+        }
+        m = from_intent_mandate(intent, "alice", "agent-1")
+        assert m.bounds.merchant_categories == ["7011"]
+        assert m.bounds.geo_scope == ["US-OR"]
+        assert m.bounds.confirm_above == 20_000
+        assert m.bounds.revalidate_after_days == 7
+
+    def test_cart_passes_scope_context(self):
+        from mandata.adapters.ap2 import enforce_cart, from_intent_mandate
+
+        m = from_intent_mandate(
+            {"mandate_details": {"max_amount": "500.00", "geo_scope": ["US-OR"]}},
+            "alice", "agent-1",
+        )
+        cart = {
+            "contents": {
+                "id": "cart-1",
+                "merchant_name": "Portland Suites",
+                "merchant_country": "US-ME",
+                "payment_request": {
+                    "details": {"total": {"amount": {"currency": "USD", "value": "275.00"}}}
+                },
+            }
+        }
+        d = enforce_cart(m, cart)
+        assert not d.allowed and d.check == "GEO"
+
+
+class TestInMemoryStore:
+    def test_seen_payee_and_transactions(self):
+        store = InMemoryStore()
+        m = make()
+        enforce(m, "merchant", 10_000, "USD", at=T0, tx_id="t1", store=store)
+        assert store.seen_payee(m.mandate_id, "merchant")
+        assert not store.seen_payee(m.mandate_id, "other")
+        assert len(store.transactions(m.mandate_id)) == 1

@@ -19,7 +19,15 @@ from contextlib import ExitStack, contextmanager
 from .evidence import EvidenceLog
 from .models import Decision, Mandate, _is_finite_number
 from .money import MAX_AMOUNT, is_minor_amount
-from .state import AUTHORIZED, CLAIMED, DENIED, SETTLED, VOIDED, TxRecord
+from .state import (
+    AUTHORIZED,
+    CLAIMED,
+    DENIED,
+    PENDING_CONFIRM,
+    SETTLED,
+    VOIDED,
+    TxRecord,
+)
 
 _DEFAULT_LOG = EvidenceLog()
 
@@ -62,6 +70,8 @@ def enforce(
     principal_key: str | None = None,
     clock: Callable[[], float] = time.time,
     tx_id: str | None = None,
+    merchant_category: str | None = None,
+    merchant_geo: str | None = None,
 ) -> Decision:
     """Evaluate a proposed transaction against its mandate (MMF §5).
 
@@ -94,6 +104,7 @@ def enforce(
     # access (MMF §5.6): they could never be canonicalized into evidence.
     _check_scalars(
         tx_id=tx_id, payee=payee, currency=currency,
+        merchant_category=merchant_category, merchant_geo=merchant_geo,
         mandate_id=mandate.mandate_id, agent=mandate.agent,
     )
     chain, chain_error = mandate.resolve_chain()
@@ -117,6 +128,10 @@ def enforce(
             if [n.mandate_id for n in (chain2 or [])] != [n.mandate_id for n in chain]:
                 chain_error = chain_error or chain2_err2 or "delegation chain mutated during evaluation"
                 chain = chain2 or [mandate]
+        elif prior.status == PENDING_CONFIRM and _confirm_expired(mandate, prior, at):
+            # Lazy TTL: a pending confirmation whose window closed is voided
+            # the first time any operation touches it (MMF confirm draft).
+            _void_pending(mandate, chain, ledger, log, prior, at)
         replayed = False
         # Record fields: a denial and every non-clamped outcome carry the
         # requested amount; a clamped decision carries the effective amount
@@ -125,8 +140,11 @@ def enforce(
         if prior is not None and prior.same_request(
             mandate.mandate_id, payee, stored_amount, currency
         ):
+            prior = ledger.get_tx(tx_id)  # reflect a just-applied TTL void
             check, allowed, status, replayed = prior.check, prior.allowed, prior.status, True
             detail, event = f"idempotent replay of {tx_id} ({prior.status})", "REPLAY"
+            if status == VOIDED and prior.check == "CONFIRM":
+                allowed = False
             # A replay returns the stored decision — including the cap that
             # applied at decision time, not a re-resolved one (MMF v0.5 §7).
             if prior.clamped:
@@ -164,9 +182,18 @@ def enforce(
                 registry,
                 credential,
                 principal_key,
+                merchant_category,
+                merchant_geo,
+                ledger,
             )
             event = "DECISION"
-            status = AUTHORIZED if allowed else DENIED
+            # A confirm-scoped transaction passed every hard bound but parks
+            # awaiting the principal: allowed, yet not claimable until
+            # confirm() transitions it to AUTHORIZED.
+            status = (
+                PENDING_CONFIRM if check == "CONFIRM"
+                else AUTHORIZED if allowed else DENIED
+            )
             if allowed:
                 for node in chain:
                     # The effective amount is reserved on every chain node —
@@ -192,6 +219,7 @@ def enforce(
                     requested_amount=rec_requested,
                     effective_amount=rec_amount if rec_clamped else None,
                     effective_cap=rec_cap,
+                    decided_at=at,
                 )
             )
         record = log.append(
@@ -281,6 +309,14 @@ def claim(
     ledger = store or mandate._state
     with _serialized(chain, store):
         tx = ledger.get_tx(tx_id)
+        if (
+            tx is not None
+            and tx.mandate_id == mandate.mandate_id
+            and tx.status == PENDING_CONFIRM
+            and _confirm_expired(mandate, tx, at)
+        ):
+            _void_pending(mandate, chain, ledger, log, tx, at)
+            tx = ledger.get_tx(tx_id)
         err = cause = None
         if tx is None or tx.mandate_id != mandate.mandate_id:
             err = f"unknown transaction {tx_id} for mandate {mandate.mandate_id}"
@@ -307,6 +343,15 @@ def claim(
                     if node.is_expired(at):
                         err = f"{_label(node, mandate)} expired — cannot dispatch"
                         cause = "EXPIRED"
+                        break
+            if err is None:
+                for node in chain:
+                    interval = node.bounds.revalidate_after_days
+                    if interval is not None and at > (
+                        node.revalidated_at or node.issued_at
+                    ) + interval * 86400:
+                        err = f"{_label(node, mandate)} requires revalidation — cannot dispatch"
+                        cause = "REVALIDATION"
                         break
             if err is None and registry is not None:
                 for node in chain:
@@ -518,6 +563,294 @@ def _transition(
     return tx
 
 
+def confirm(
+    mandate: Mandate,
+    tx_id: str,
+    evidence_log: EvidenceLog | None = None,
+    store=None,
+    at: float | None = None,
+    clock: Callable[[], float] = time.time,
+) -> TxRecord:
+    """Principal acceptance of a PENDING_CONFIRM transaction (MMF confirm draft).
+
+    Transitions the parked decision to AUTHORIZED; its reservation was held
+    since the decision, so confirmation grants dispatch authority without
+    re-evaluating bounds — the envelope was proven at decision time. A
+    confirmation that arrives after ``confirm_ttl_seconds`` finds the
+    transaction already voided and raises ``LifecycleError``.
+    """
+    return _confirm_transition(mandate, tx_id, AUTHORIZED, evidence_log, store, at, clock)
+
+
+def reject(
+    mandate: Mandate,
+    tx_id: str,
+    evidence_log: EvidenceLog | None = None,
+    store=None,
+    at: float | None = None,
+    clock: Callable[[], float] = time.time,
+) -> TxRecord:
+    """Principal refusal of a PENDING_CONFIRM transaction (MMF confirm draft).
+
+    Releases the reservation on every chain node and marks the transaction
+    DENIED — the tx_id stays consumed, so a rejected instruction cannot be
+    resurrected by replaying the original request.
+    """
+    return _confirm_transition(mandate, tx_id, DENIED, evidence_log, store, at, clock)
+
+
+def _confirm_transition(mandate, tx_id, target, evidence_log, store, at, clock) -> TxRecord:
+    at = clock() if at is None else at
+    log = evidence_log or _DEFAULT_LOG
+    _check_scalars(tx_id=tx_id, mandate_id=mandate.mandate_id, agent=mandate.agent)
+    chain, chain_error = mandate.resolve_chain()
+    if chain_error is not None:
+        raise LifecycleError(chain_error)
+    ledger = store or mandate._state
+    op = "CONFIRM" if target == AUTHORIZED else "REJECT"
+    with _serialized(chain, store):
+        tx = ledger.get_tx(tx_id)
+        err = cause = None
+        if tx is None or tx.mandate_id != mandate.mandate_id:
+            err = f"unknown transaction {tx_id} for mandate {mandate.mandate_id}"
+            cause = "UNKNOWN_TX"
+        elif tx.status == PENDING_CONFIRM and _confirm_expired(mandate, tx, at):
+            _void_pending(mandate, chain, ledger, log, tx, at)
+            err = (
+                f"cannot {op.lower()} {tx_id}: confirmation window expired "
+                "— transaction auto-voided"
+            )
+            cause = "EXPIRED"
+        elif tx.status != PENDING_CONFIRM:
+            err = f"cannot {op.lower()} {tx_id}: status is {tx.status}, not PENDING_CONFIRM"
+            cause = "STATUS"
+        if err is not None:
+            log.append(
+                mandate_id=mandate.mandate_id,
+                agent=mandate.agent,
+                payee=tx.payee if tx is not None and tx.mandate_id == mandate.mandate_id else "",
+                amount=tx.amount if tx is not None and tx.mandate_id == mandate.mandate_id else None,
+                allowed=False,
+                check=f"{op}:{cause}",
+                timestamp=at,
+                detail=err,
+                tx_id=tx_id,
+                event="REJECTED",
+                currency=tx.currency if tx is not None and tx.mandate_id == mandate.mandate_id else "",
+                status="",
+            )
+        else:
+            if target == DENIED:
+                for node in chain:
+                    (store or node._state).release(node.mandate_id, tx.tx_id)
+            # A rejection voids the authorization itself: the stored decision
+            # flips to not-allowed so replays can never echo a live grant.
+            tx = dataclasses.replace(tx, status=target, allowed=target == AUTHORIZED)
+            ledger.put_tx(tx)
+            log.append(
+                mandate_id=mandate.mandate_id,
+                agent=mandate.agent,
+                payee=tx.payee,
+                amount=tx.authorized_amount,
+                allowed=target == AUTHORIZED,
+                check=tx.check if target == AUTHORIZED else "CONFIRM:REJECTED",
+                timestamp=at,
+                detail=(
+                    f"{tx_id} confirmed by principal"
+                    if target == AUTHORIZED
+                    else f"{tx_id} rejected by principal — reservation released"
+                ),
+                tx_id=tx_id,
+                event="CONFIRM" if target == AUTHORIZED else "REJECTED",
+                currency=tx.currency or "",
+                status=target,
+            )
+    if err is not None:
+        raise LifecycleError(err)
+    return tx
+
+
+def revalidate(
+    mandate: Mandate,
+    evidence_log: EvidenceLog | None = None,
+    at: float | None = None,
+    clock: Callable[[], float] = time.time,
+) -> None:
+    """Record a fresh principal signal on a mandate (MMF revalidation draft).
+
+    A mandate whose bounds set ``revalidate_after_days`` stops authorizing —
+    and stops dispatching pending claims — once its last signal ages past
+    the interval. ``revalidate()`` renews the signal and writes the
+    REVALIDATED record that makes the renewal auditable. The signal is
+    mandate-local state like ``revoked``: persistence across restarts comes
+    from the evidence chain, not the flag.
+    """
+    at = clock() if at is None else at
+    if mandate.bounds.revalidate_after_days is None:
+        raise LifecycleError(
+            f"mandate {mandate.mandate_id} declares no revalidate_after_days"
+        )
+    log = evidence_log or _DEFAULT_LOG
+    with mandate._lock:
+        mandate.revalidated_at = at
+        log.append(
+            mandate_id=mandate.mandate_id,
+            agent=mandate.agent,
+            payee="",
+            amount=None,
+            allowed=True,
+            check="REVALIDATED",
+            timestamp=at,
+            detail=f"mandate {mandate.mandate_id} revalidated by principal",
+            tx_id="",
+            event="REVALIDATED",
+            currency="",
+            status="",
+        )
+
+
+def refund(
+    mandate: Mandate,
+    tx_id: str,
+    amount: int,
+    reason: str = "",
+    evidence_log: EvidenceLog | None = None,
+    store=None,
+    at: float | None = None,
+    clock: Callable[[], float] = time.time,
+) -> TxRecord:
+    """Record a post-settlement reversal against a SETTLED transaction.
+
+    Refunds are rail facts (MMF §8) but the evidence chain is incomplete
+    without them: a settled-and-refunded spend must audit differently from
+    one that stood. Cumulative refunds cannot exceed the authorized amount;
+    the transaction stays SETTLED (the reversal appends, it does not erase).
+    """
+    return _post_settlement(mandate, tx_id, "REFUND", evidence_log, store, at, clock,
+                            amount=amount, detail=reason)
+
+
+def dispute(
+    mandate: Mandate,
+    tx_id: str,
+    reason: str = "",
+    evidence_log: EvidenceLog | None = None,
+    store=None,
+    at: float | None = None,
+    clock: Callable[[], float] = time.time,
+) -> TxRecord:
+    """Open a dispute on a SETTLED or CLAIMED transaction (MMF confirm draft)."""
+    return _post_settlement(mandate, tx_id, "DISPUTE", evidence_log, store, at, clock,
+                            detail=reason)
+
+
+def resolve_dispute(
+    mandate: Mandate,
+    tx_id: str,
+    outcome: str = "",
+    evidence_log: EvidenceLog | None = None,
+    store=None,
+    at: float | None = None,
+    clock: Callable[[], float] = time.time,
+) -> TxRecord:
+    """Close an open dispute; ``outcome`` records how it was resolved."""
+    return _post_settlement(mandate, tx_id, "DISPUTE", evidence_log, store, at, clock,
+                            detail=outcome, resolving=True)
+
+
+def _post_settlement(
+    mandate, tx_id, op, evidence_log, store, at, clock,
+    amount=None, detail="", resolving=False,
+) -> TxRecord:
+    at = clock() if at is None else at
+    log = evidence_log or _DEFAULT_LOG
+    _check_scalars(
+        tx_id=tx_id, detail=detail,
+        mandate_id=mandate.mandate_id, agent=mandate.agent,
+    )
+    chain, chain_error = mandate.resolve_chain()
+    if chain_error is not None:
+        raise LifecycleError(chain_error)
+    ledger = store or mandate._state
+    with _serialized(chain, store):
+        tx = ledger.get_tx(tx_id)
+        own = tx if tx is not None and tx.mandate_id == mandate.mandate_id else None
+        err = cause = None
+        if own is None:
+            err = f"unknown transaction {tx_id} for mandate {mandate.mandate_id}"
+            cause = "UNKNOWN_TX"
+        elif op == "REFUND":
+            if own.status != SETTLED:
+                err = f"cannot refund {tx_id}: status is {own.status}, not SETTLED"
+                cause = "STATUS"
+            elif not is_minor_amount(amount):
+                err = f"refund amount {amount!r} is not a positive integer in minor units"
+                cause = "AMOUNT"
+            else:
+                cap = own.authorized_amount or 0
+                if own.refunded_amount + amount > cap:
+                    err = (
+                        f"refund {amount} would exceed settled amount {cap} "
+                        f"(already refunded {own.refunded_amount})"
+                    )
+                    cause = "AMOUNT"
+        elif resolving:
+            if own.dispute_state != "OPEN":
+                err = f"cannot resolve dispute on {tx_id}: no open dispute"
+                cause = "DISPUTE"
+        else:
+            if own.status not in (SETTLED, CLAIMED):
+                err = f"cannot dispute {tx_id}: status is {own.status}"
+                cause = "STATUS"
+            elif own.dispute_state != "":
+                err = f"cannot dispute {tx_id}: dispute already {own.dispute_state.lower()}"
+                cause = "DISPUTE"
+        if err is not None:
+            log.append(
+                mandate_id=mandate.mandate_id,
+                agent=mandate.agent,
+                payee=own.payee if own is not None else "",
+                amount=amount if is_minor_amount(amount) else (own.amount if own else None),
+                allowed=False,
+                check=f"{op}:{cause}",
+                timestamp=at,
+                detail=err,
+                tx_id=tx_id,
+                event="REJECTED",
+                currency=own.currency if own is not None else "",
+                status="",
+            )
+        else:
+            if op == "REFUND":
+                tx = dataclasses.replace(own, refunded_amount=own.refunded_amount + amount)
+            else:
+                tx = dataclasses.replace(
+                    own, dispute_state="RESOLVED" if resolving else "OPEN"
+                )
+            ledger.put_tx(tx)
+            check = (
+                "REFUND" if op == "REFUND"
+                else "DISPUTE:RESOLVED" if resolving else "DISPUTE:OPEN"
+            )
+            log.append(
+                mandate_id=mandate.mandate_id,
+                agent=mandate.agent,
+                payee=tx.payee,
+                amount=amount if op == "REFUND" else tx.authorized_amount,
+                allowed=True,
+                check=check,
+                timestamp=at,
+                detail=detail or f"{tx_id} {check.lower().replace(':', ' ')}",
+                tx_id=tx_id,
+                event=op,
+                currency=tx.currency or "",
+                status=tx.status,
+            )
+    if err is not None:
+        raise LifecycleError(err)
+    return tx
+
+
 @contextmanager
 def _serialized(chain: list[Mandate], store) -> Iterator[None]:
     """Hold every chain lock (root first: no deadlock) and every store's
@@ -546,14 +879,18 @@ def _spend(node: Mandate, store, at: float, window_days: int | None) -> tuple[in
     return (store or node._state).spend(node.mandate_id, since)
 
 
-def _evaluate(mandate, chain, payee, amount, currency, at, store, registry, credential, key):
+def _evaluate(
+    mandate, chain, payee, amount, currency, at, store, registry, credential, key,
+    merchant_category=None, merchant_geo=None, ledger=None,
+):
     """Return (allowed, check_id, advisory_detail, effective_amount, effective_cap).
 
     First failure wins (MMF §5). ``effective_amount``/``effective_cap`` are
     set only when the leaf's ``clamp`` bound authorized an over-cap request
     at the cap; every later check then evaluates the effective amount, and a
     denial that follows records the requested amount, unclamped (MMF v0.5
-    draft §4, §6).
+    draft §4, §6). A decision allowed under a confirm bound returns check
+    ``CONFIRM`` — the caller parks it PENDING_CONFIRM rather than AUTHORIZED.
     """
     if credential is not None or key is not None:
         if credential is None or key is None:
@@ -592,6 +929,22 @@ def _evaluate(mandate, chain, payee, amount, currency, at, store, registry, cred
         if node.is_expired(at):
             return False, "EXPIRED", f"{_label(node, mandate)} expired", None, None
 
+    for node in chain:
+        interval = node.bounds.revalidate_after_days
+        if interval is not None:
+            signal = node.revalidated_at or node.issued_at
+            if at > signal + interval * 86400:
+                return (
+                    False,
+                    "REVALIDATION_REQUIRED",
+                    (
+                        f"{_label(node, mandate)} has not been revalidated for "
+                        f"{interval}d — principal signal required"
+                    ),
+                    None,
+                    None,
+                )
+
     if not is_minor_amount(amount):
         return False, "NON_POSITIVE", f"amount {amount!r} is not a positive integer in minor units", None, None
 
@@ -625,6 +978,54 @@ def _evaluate(mandate, chain, payee, amount, currency, at, store, registry, cred
         if node.bounds.allowed_payees and payee not in node.bounds.allowed_payees:
             return False, "PAYEE", f"payee '{payee}' not in allowed set", None, None
 
+    # Intent scope (MMF confirm draft): when a mandate declares the merchant
+    # envelope, the rail must supply it. Missing context fails closed as
+    # SCOPE_UNVERIFIED unless the leaf opts to park it for confirmation.
+    for node in chain:
+        if node.bounds.merchant_categories:
+            if merchant_category is None:
+                if not mandate.bounds.confirm_unscoped:
+                    return (
+                        False,
+                        "SCOPE_UNVERIFIED",
+                        (
+                            f"{_label(node, mandate)} declares merchant_categories "
+                            "but the request carries no merchant_category context"
+                        ),
+                        None,
+                        None,
+                    )
+            elif merchant_category not in node.bounds.merchant_categories:
+                return (
+                    False,
+                    "CATEGORY",
+                    f"merchant category {merchant_category!r} outside {_label(node, mandate)} scope",
+                    None,
+                    None,
+                )
+    for node in chain:
+        if node.bounds.geo_scope:
+            if merchant_geo is None:
+                if not mandate.bounds.confirm_unscoped:
+                    return (
+                        False,
+                        "SCOPE_UNVERIFIED",
+                        (
+                            f"{_label(node, mandate)} declares geo_scope "
+                            "but the request carries no merchant_geo context"
+                        ),
+                        None,
+                        None,
+                    )
+            elif not _geo_in_scope(merchant_geo, node.bounds.geo_scope):
+                return (
+                    False,
+                    "GEO",
+                    f"merchant location {merchant_geo!r} outside {_label(node, mandate)} geo_scope",
+                    None,
+                    None,
+                )
+
     for node in chain:
         limit = node.bounds.velocity_limit
         if limit and _spend(node, store, at, 1)[0] >= limit:
@@ -639,6 +1040,44 @@ def _evaluate(mandate, chain, payee, amount, currency, at, store, registry, cred
             if spent + eff_amount > MAX_AMOUNT or spent + eff_amount > budget:
                 return False, "BUDGET", f"{_label(node, mandate)} budget {budget} would be exceeded", None, None
 
+    # Confirm scope (leaf governs, like clamp): every hard bound passed, so
+    # park for the principal when a soft threshold fires. Unscoped context
+    # reaches here only under confirm_unscoped — a hard denial already
+    # returned otherwise.
+    b = mandate.bounds
+    unscoped = (
+        b.confirm_unscoped
+        and ((b.merchant_categories and merchant_category is None)
+             or (b.geo_scope and merchant_geo is None))
+    )
+    if unscoped:
+        return (
+            True,
+            "CONFIRM",
+            "request omits declared scope context — parked for principal confirmation",
+            eff_amount,
+            eff_cap,
+        )
+    if b.confirm_above is not None and eff_amount > b.confirm_above:
+        return (
+            True,
+            "CONFIRM",
+            (
+                f"amount {eff_amount} exceeds confirm_above {b.confirm_above} "
+                "— parked for principal confirmation"
+            ),
+            eff_amount,
+            eff_cap,
+        )
+    if b.confirm_new_payee and not _seen_payee(mandate, ledger, payee):
+        return (
+            True,
+            "CONFIRM",
+            f"first payment to payee '{payee}' — parked for principal confirmation",
+            eff_amount,
+            eff_cap,
+        )
+
     if eff_cap is not None:
         return (
             True,
@@ -648,3 +1087,54 @@ def _evaluate(mandate, chain, payee, amount, currency, at, store, registry, cred
             eff_cap,
         )
     return True, "WITHIN", "within mandate", eff_amount, None
+
+
+def _geo_in_scope(merchant_geo: str, scope) -> bool:
+    """ISO 3166 match: a subdivision ("US-OR") matches a country scope entry
+    ("US") and an exact entry ("US-OR"); a country-level context never
+    satisfies a subdivision-level scope entry."""
+    for entry in scope:
+        if merchant_geo == entry:
+            return True
+        if "-" not in entry and merchant_geo.startswith(entry + "-"):
+            return True
+    return False
+
+
+def _seen_payee(mandate: Mandate, ledger, payee: str) -> bool:
+    """Whether this mandate has an allowed transaction to ``payee`` on record.
+    A ledger that cannot answer reports False — a new payee is the
+    conservative answer, never the permissive one."""
+    try:
+        return bool(ledger.seen_payee(mandate.mandate_id, payee))
+    except Exception:  # noqa: BLE001 — fail closed on ledger faults
+        return False
+
+
+def _confirm_expired(mandate: Mandate, tx: TxRecord, at: float) -> bool:
+    """Whether a PENDING_CONFIRM transaction outlived its decision window."""
+    return at > tx.decided_at + mandate.bounds.confirm_ttl_seconds
+
+
+def _void_pending(mandate, chain, ledger, log, tx: TxRecord, at: float) -> None:
+    """Auto-void a pending confirmation whose TTL expired (caller holds the
+    serialization): releases the reservation on every chain node and writes
+    the VOID record that makes the lapse auditable."""
+    store = ledger if ledger is not mandate._state else None
+    for node in chain:
+        (store or node._state).release(node.mandate_id, tx.tx_id)
+    ledger.put_tx(dataclasses.replace(tx, status=VOIDED, allowed=False))
+    log.append(
+        mandate_id=mandate.mandate_id,
+        agent=mandate.agent,
+        payee=tx.payee,
+        amount=tx.authorized_amount,
+        allowed=False,
+        check="CONFIRM:EXPIRED",
+        timestamp=at,
+        detail=f"{tx.tx_id} confirmation window expired — auto-voided",
+        tx_id=tx.tx_id,
+        event="VOID",
+        currency=tx.currency or "",
+        status=VOIDED,
+    )

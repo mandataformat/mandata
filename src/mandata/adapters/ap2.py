@@ -51,17 +51,38 @@ def from_intent_mandate(intent: dict, principal: str, agent: str) -> Mandate:
         expires_in_days=int(days),
         velocity_limit=int(details.get("velocity_limit") or 0),
         total_budget=_minor(details.get("total_budget"), currency),
+        merchant_categories=list(
+            details.get("merchant_categories") or details.get("mccs") or []
+        ),
+        geo_scope=list(details.get("geo_scope") or details.get("countries") or []),
+        confirm_above=_minor(details.get("confirm_above"), currency),
+        confirm_new_payee=bool(details.get("confirm_new_payee") or False),
+        confirm_unscoped=bool(details.get("confirm_unscoped") or False),
+        revalidate_after_days=(
+            int(details["revalidate_after_days"])
+            if details.get("revalidate_after_days") is not None
+            else None
+        ),
     )
     return Mandate(principal=principal, agent=agent, bounds=bounds)
 
 
-def _cart_terms(cart: dict) -> tuple[str, object, str]:
+def _cart_terms(cart: dict) -> tuple[str, object, str, str | None, str | None]:
     contents = cart.get("contents") or cart
     total = ((contents.get("payment_request") or {}).get("details") or {}).get("total") or {}
     amount = total.get("amount") or {}
     currency = str(amount.get("currency") or "USD").upper()
     payee = str(contents.get("merchant_name") or contents.get("merchant") or "")
-    return payee, _minor(amount.get("value"), currency), currency
+    # Merchant context for intent-scope bounds (MMF confirm draft): AP2 carts
+    # may carry the rail's merchant category and location; when present they
+    # are what lets a geo- or category-scoped mandate evaluate at all.
+    category = contents.get("merchant_category") or contents.get("mcc")
+    geo = (
+        contents.get("merchant_geo")
+        or contents.get("merchant_country")
+        or contents.get("country")
+    )
+    return payee, _minor(amount.get("value"), currency), currency, category, geo
 
 
 def enforce_cart(mandate: Mandate, cart: dict, tx_id: str | None = None, **kwargs) -> Decision:
@@ -71,7 +92,7 @@ def enforce_cart(mandate: Mandate, cart: dict, tx_id: str | None = None, **kwarg
     idempotency key for an AP2 checkout. A stable ``tx_id`` is required
     (MMF §3): without one, retries cannot be recognized.
     """
-    payee, amount, currency = _cart_terms(cart)
+    payee, amount, currency, category, geo = _cart_terms(cart)
     contents = cart.get("contents") or cart
     key = tx_id or contents.get("id")
     if not key:
@@ -82,6 +103,8 @@ def enforce_cart(mandate: Mandate, cart: dict, tx_id: str | None = None, **kwarg
         amount=amount,
         currency=currency,
         tx_id=key,
+        merchant_category=category,
+        merchant_geo=geo,
         **kwargs,
     )
 
