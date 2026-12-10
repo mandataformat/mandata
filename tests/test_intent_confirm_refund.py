@@ -150,6 +150,77 @@ class TestConfirm:
         assert log.verify_chain()
 
 
+class TestConfidenceDecay:
+    def test_no_decay_before_halflife(self):
+        m = make(confirm_above=40_000, decay_halflife_days=7)
+        d = enforce(m, "merchant", 30_000, "USD", at=T0 + 6 * DAY)
+        assert d.check == "WITHIN"
+
+    def test_threshold_halves_at_halflife(self):
+        m = make(confirm_above=40_000, decay_halflife_days=7)
+        # 1 period: 40000 -> 20000; a $300 booking now parks.
+        d = enforce(m, "merchant", 30_000, "USD", at=T0 + 8 * DAY)
+        assert d.status == PENDING_CONFIRM and "decayed" in d.reason
+
+    def test_two_periods_quarter_threshold(self):
+        m = make(confirm_above=40_000, decay_halflife_days=7)
+        # 2 periods: 40000 -> 10000; a $150 booking parks.
+        d = enforce(m, "merchant", 15_000, "USD", at=T0 + 15 * DAY)
+        assert d.status == PENDING_CONFIRM
+        d = enforce(m, "merchant", 9_000, "USD", at=T0 + 15 * DAY)
+        assert d.check == "WITHIN"
+
+    def test_decayed_to_zero_parks_everything(self):
+        m = make(confirm_above=100, decay_halflife_days=1)
+        # 100 >> 8 = 0 after 8 days — authority degrades to ask-everything.
+        d = enforce(m, "merchant", 1, "USD", at=T0 + 9 * DAY)
+        assert d.status == PENDING_CONFIRM
+
+    def test_revalidate_restores_threshold(self):
+        m = make(confirm_above=40_000, decay_halflife_days=7)
+        d = enforce(m, "merchant", 30_000, "USD", at=T0 + 8 * DAY)
+        assert d.status == PENDING_CONFIRM
+        revalidate(m, at=T0 + 8 * DAY)
+        d = enforce(m, "merchant", 30_000, "USD", at=T0 + 8 * DAY)
+        assert d.check == "WITHIN"
+
+    def test_decay_requires_confirm_above(self):
+        with pytest.raises(ValueError, match="invalid bounds"):
+            Bounds(max_amount=100_000, decay_halflife_days=7)
+
+
+class TestContextHash:
+    def test_context_hash_rides_evidence(self):
+        log = EvidenceLog()
+        m = make()
+        enforce(m, "merchant", 10_000, "USD", at=T0, tx_id="t1",
+                context_hash="sha256:abc123", evidence_log=log)
+        assert log.records[-1].reference == "sha256:abc123"
+
+    def test_absent_context_keeps_reference_empty(self):
+        log = EvidenceLog()
+        m = make()
+        enforce(m, "merchant", 10_000, "USD", at=T0, tx_id="t1", evidence_log=log)
+        assert log.records[-1].reference == ""
+
+    def test_context_does_not_change_verdict(self):
+        m = make()
+        d1 = enforce(m, "merchant", 10_000, "USD", at=T0, tx_id="t1")
+        d2 = enforce(m, "merchant", 10_000, "USD", at=T0, tx_id="t2",
+                     context_hash="sha256:different")
+        assert (d1.allowed, d1.check) == (d2.allowed, d2.check)
+
+    def test_same_request_different_context_still_replays(self):
+        # Request equality is mandate/payee/amount/currency — context is
+        # advisory evidence, not part of the request (MMF §5.3).
+        m = make()
+        enforce(m, "merchant", 10_000, "USD", at=T0, tx_id="t1",
+                context_hash="sha256:v1")
+        d = enforce(m, "merchant", 10_000, "USD", at=T0, tx_id="t1",
+                    context_hash="sha256:v2")
+        assert d.replayed and d.allowed
+
+
 class TestRevalidate:
     def test_stale_signal_denies(self):
         m = make(revalidate_after_days=7)

@@ -1,6 +1,9 @@
 # Proposal: intent scope, CONFIRM verdict, and post-settlement evidence
 
-**Status:** draft for discussion — not yet normative
+**Status:** draft for discussion — not yet normative. §§2.1–2.7 are
+implemented in the Python reference (unreleased; TypeScript port pending
+ratification) — `pytest tests/test_intent_confirm_refund.py` exercises
+every rule herein.
 **Target:** next spec minor (v0.4.x line or v0.5 alongside clamp)
 **Motivation:** field evidence from production agentic commerce —
 Tiffany Johnson (CPO, NMI), "Why Agentic Commerce Needs More Than a

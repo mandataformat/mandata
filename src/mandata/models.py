@@ -143,6 +143,11 @@ class Bounds:
     # Seconds a PENDING_CONFIRM transaction waits for the principal before
     # auto-voiding; the slot consumes an authorization either way.
     confirm_ttl_seconds: int = 86400
+    # MMF confidence decay (draft): ``confirm_above`` halves once per
+    # halflife period elapsed since the last principal signal — standing
+    # authority asks more as it ages instead of authorizing yesterday's
+    # preferences. Requires confirm_above; revalidate() resets the clock.
+    decay_halflife_days: int | None = None
     # MMF revalidation (draft): mandate stays within expiry but requires a
     # fresh principal signal (``revalidate()``) every N days — stale
     # standing authority stops authorizing (REVALIDATION_REQUIRED) until
@@ -184,6 +189,15 @@ class Bounds:
             or self.confirm_ttl_seconds < 1
         ):
             errors.append("confirm_ttl_seconds must be an integer >= 1")
+        if self.decay_halflife_days is not None and (
+            not isinstance(self.decay_halflife_days, int)
+            or self.decay_halflife_days < 1
+            or self.confirm_above is None
+        ):
+            errors.append(
+                "decay_halflife_days must be null or an integer >= 1 "
+                "with confirm_above set"
+            )
         if self.revalidate_after_days is not None and (
             not isinstance(self.revalidate_after_days, int)
             or self.revalidate_after_days < 1

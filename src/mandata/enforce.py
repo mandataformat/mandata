@@ -72,6 +72,7 @@ def enforce(
     tx_id: str | None = None,
     merchant_category: str | None = None,
     merchant_geo: str | None = None,
+    context_hash: str | None = None,
 ) -> Decision:
     """Evaluate a proposed transaction against its mandate (MMF §5).
 
@@ -105,6 +106,7 @@ def enforce(
     _check_scalars(
         tx_id=tx_id, payee=payee, currency=currency,
         merchant_category=merchant_category, merchant_geo=merchant_geo,
+        context_hash=context_hash,
         mandate_id=mandate.mandate_id, agent=mandate.agent,
     )
     chain, chain_error = mandate.resolve_chain()
@@ -233,6 +235,7 @@ def enforce(
             detail=detail,
             tx_id=tx_id,
             event=event,
+            reference=context_hash or "",
             currency=currency or "",
             status=status,
             clamped=rec_clamped,
@@ -686,9 +689,13 @@ def revalidate(
     from the evidence chain, not the flag.
     """
     at = clock() if at is None else at
-    if mandate.bounds.revalidate_after_days is None:
+    if (
+        mandate.bounds.revalidate_after_days is None
+        and mandate.bounds.decay_halflife_days is None
+    ):
         raise LifecycleError(
-            f"mandate {mandate.mandate_id} declares no revalidate_after_days"
+            f"mandate {mandate.mandate_id} declares neither "
+            "revalidate_after_days nor decay_halflife_days"
         )
     log = evidence_log or _DEFAULT_LOG
     with mandate._lock:
@@ -1058,13 +1065,30 @@ def _evaluate(
             eff_amount,
             eff_cap,
         )
-    if b.confirm_above is not None and eff_amount > b.confirm_above:
+    # Confidence decay (MMF decay draft): the effective confirm threshold
+    # halves once per halflife period since the last principal signal —
+    # integer shifts keep the rule deterministic. At zero every positive
+    # amount parks: authority degrades to "ask about everything".
+    eff_confirm_above = b.confirm_above
+    decay_periods = 0
+    if b.decay_halflife_days is not None and b.confirm_above is not None:
+        signal = mandate.revalidated_at or mandate.issued_at
+        decay_periods = max(
+            0, int((at - signal) // (b.decay_halflife_days * 86400))
+        )
+        eff_confirm_above = b.confirm_above >> decay_periods
+    if eff_confirm_above is not None and eff_amount > eff_confirm_above:
+        decay_note = (
+            f" (decayed from {b.confirm_above} over {decay_periods} halflife"
+            f"{'s' if decay_periods != 1 else ''})"
+            if decay_periods else ""
+        )
         return (
             True,
             "CONFIRM",
             (
-                f"amount {eff_amount} exceeds confirm_above {b.confirm_above} "
-                "— parked for principal confirmation"
+                f"amount {eff_amount} exceeds confirm_above {eff_confirm_above}"
+                f"{decay_note} — parked for principal confirmation"
             ),
             eff_amount,
             eff_cap,

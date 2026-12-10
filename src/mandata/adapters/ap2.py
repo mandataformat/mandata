@@ -58,6 +58,11 @@ def from_intent_mandate(intent: dict, principal: str, agent: str) -> Mandate:
         confirm_above=_minor(details.get("confirm_above"), currency),
         confirm_new_payee=bool(details.get("confirm_new_payee") or False),
         confirm_unscoped=bool(details.get("confirm_unscoped") or False),
+        decay_halflife_days=(
+            int(details["decay_halflife_days"])
+            if details.get("decay_halflife_days") is not None
+            else None
+        ),
         revalidate_after_days=(
             int(details["revalidate_after_days"])
             if details.get("revalidate_after_days") is not None
