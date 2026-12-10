@@ -21,6 +21,8 @@ ends at SETTLED or VOID.
 | Semantic intent can be wrong while the transaction is valid | Bounds constrain transaction parameters only | No intent-scope fields |
 | "Know when to ask rather than assume" | Binary allowed/denied | No third verdict; within-envelope ambiguity executes |
 | Preferences drift ("liked it 6 months ago") | Hard expiry + revocation | No soft re-validation signal |
+| "Agents should grow less confident as preference signals age" | Validity is binary until expiry | No confidence decay — a stale mandate authorizes as freely as a fresh one |
+| Disputes need to "reconstruct how the purchase decision was reached" | Evidence records the what (payee, amount, verdict) | No binding between the decision and the instruction context the agent acted on |
 | Wrong purchases become returns and disputes | Lifecycle ends at SETTLED | No refund/dispute evidence records |
 | 45% of consumers don't trust agent purchases | Machine-facing evidence only | No human-readable receipt |
 
@@ -98,7 +100,58 @@ decision + lifecycle step + confirmations + refunds. This is the
 trust artifact for the 45%: the same evidence chain, rendered for the
 principal instead of the auditor.
 
-### 2.6 AP2 adapter extension
+### 2.6 Confidence decay (`decay_halflife_days: int | None = None`)
+
+Johnson's sharpest point: "the most useful thing an agent can know about
+a preference is how old it is" — successful agents need a *confidence
+decay curve*, not a static profile. `revalidate_after_days` is a step
+function (valid → stale); decay is the gradient underneath it.
+
+Mechanism — decay reuses the CONFIRM machinery rather than adding a new
+verdict: the leaf's `confirm_above` threshold **halves once per
+halflife period** elapsed since the last principal signal
+(`revalidated_at` or `issued_at`):
+
+```
+periods = age_days // decay_halflife_days
+effective_confirm_above = confirm_above >> periods   # >>  = ÷2 per period
+```
+
+All integer arithmetic, deterministic across implementations. A fresh
+mandate with `confirm_above = £400` confirms only big spend; after one
+halflife it asks at £200, after two at £100 — and when the threshold
+decays to zero every transaction parks for confirmation. Standing
+authority thus *asks more as it ages* instead of silently authorizing
+yesterday's preferences. `revalidate()` resets the decay clock along
+with the staleness signal, so renewal restores full thresholds in one
+signal. Requires `confirm_above` to be set; no-op otherwise.
+
+### 2.7 Intent-context binding (`context_hash`)
+
+Disputes need to "reconstruct how the purchase decision was reached"
+without every participant seeing the consumer's full AI conversation.
+The gate can carry the link: `enforce(..., context_hash=None)` lets the
+caller commit a digest of the instruction context the agent acted on —
+SHA-256 over the cart contents, the natural-language instruction, or
+the agent's plan-state serialization, chosen by the integrating layer.
+
+Semantics:
+
+- Advisory, not evaluative: `context_hash` never changes the verdict —
+  it rides the evidence record's existing `reference` field, so the
+  canonical payload and hash-chain rules are untouched.
+- Request equality is unchanged (mandate/payee/amount/currency); two
+  requests differing only in context still replay idempotently.
+- In a dispute the artifact behind the hash — the instruction, the cart —
+  can be produced by whichever party holds it and verified against the
+  chain: provable linkage between *what the agent was trying to do* and
+  *what the gate authorized*, with no conversation content on-chain.
+
+This is the answer to Johnson's "which party has enough of the
+transaction details to explain what actually happened" — the hash is
+the distributed claim-check on context each participant can present.
+
+### 2.8 AP2 adapter extension
 
 Current `from_intent_mandate` drops AP2's intent semantics — it gates on
 merchant+total only, which is exactly the Portland-Maine hole. Extend:
@@ -117,6 +170,12 @@ merchant+total only, which is exactly the Portland-Maine hole. Extend:
 - CONFIRM trigger by each rule; confirm→authorized→claim happy path;
   reject consumes tx_id; TTL auto-void; PENDING not claimable
 - `confirm_above` attenuation on delegation (tighten-only)
+- Decay: effective confirm threshold at 0/1/2 halflife periods;
+  threshold-decayed-to-zero parks every transaction; `revalidate()`
+  restores the original threshold
+- `context_hash` recorded on DECISION/REPLAY evidence; identical
+  requests with different contexts still replay; context absent ⇒
+  `reference` stays empty (v0.3.24-identical record)
 - REFUND requires SETTLED; partial sums ≤ settled; DISPUTE open/close
   ordering; evidence hash continuity across post-settlement records
 - `revalidate_after` boundary (equal vs past), REVALIDATED evidence
@@ -141,3 +200,13 @@ rules).
   absolute seconds (consistent with `issued_at` arithmetic).
 - Receipt format: single canonical text or caller-templated? Canonical
   text keeps receipts comparable across deployments.
+- Real-time balance signals (Johnson: "respects an actual budget vs
+  reconstructs one from history") — deliberately deferred: an
+  `INSUFFICIENT_FUNDS` check would duplicate `total_budget` unless the
+  rail supplies live balance, and balance truth belongs to the account
+  layer, not the mandate layer. Revisit if AP2/x402 expose a signed
+  balance attestation.
+- `context_hash` provenance: what the digest covers is deployment-specific
+  (cart vs instruction vs plan state). Spec text should name a canonical
+  pre-image format or accept interop variance — current lean: mandate the
+  hash's *presence* in evidence, not its recipe.
