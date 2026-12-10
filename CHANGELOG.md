@@ -1,3 +1,38 @@
+## [0.4.25] — implements MMF-v0.3.24 + intent/confirm/refund draft
+
+- 54 new tests (320 total); the frozen 115-vector corpus is untouched —
+  every new bound defaults off, so existing mandates are unaffected.
+- **Intent scope** (draft spec §2.1): `Bounds.merchant_categories` and
+  `Bounds.geo_scope` bound the merchant envelope beyond the payee
+  allowlist — `CATEGORY` and `GEO` denials, and `SCOPE_UNVERIFIED`
+  fail-closed when the rail omits declared context. `enforce()` accepts
+  `merchant_category`/`merchant_geo` context parameters.
+- **CONFIRM verdict** (§2.2): `confirm_above`, `confirm_new_payee` and
+  `confirm_unscoped` park a passing transaction as `PENDING_CONFIRM`
+  (reservation held, not claimable). `confirm()`/`reject()` are the
+  principal's resolution; `confirm_ttl_seconds` (default 24h) auto-voids.
+- **Revalidation** (§2.3): `revalidate_after_days` stops authorizing as
+  `REVALIDATION_REQUIRED` once the last principal signal ages out;
+  `revalidate()` renews it — also blocking pending claims.
+- **Post-settlement evidence** (§2.4): `refund()` (capped at the settled
+  amount), `dispute()`/`resolve_dispute()` append reversal records to the
+  same chain — a refunded settlement audits differently from one that
+  stood.
+- **Receipts** (§2.5): `render_receipt()` renders the mandate and its
+  history in plain language.
+- **Confidence decay** (§2.6): `decay_halflife_days` halves the effective
+  `confirm_above` per elapsed period (integer shift); standing authority
+  asks more as it ages, degrading to park-everything at zero.
+- **Intent-context binding** (§2.7): `enforce(context_hash=...)` rides
+  the evidence record's `reference` field — provable link between the
+  decision and the instruction context, canonical payload unchanged.
+- AP2 adapter maps the new bounds and feeds cart merchant category and
+  location into evaluation. New store methods: `seen_payee()`,
+  `transactions()`; `TxRecord` gains `decided_at`, `refunded_amount`,
+  `dispute_state` (SQLite migration included). `PENDING_CONFIRM` status.
+- Spec: draft at `spec/drafts/mmf-intent-confirm-refund-proposal.md`.
+  TypeScript port pending ratification — Python is ahead-of-spec here.
+
 ## [0.4.24] — implements MMF-v0.3.24
 
 - 92 vectors (36 core), 235 tests.

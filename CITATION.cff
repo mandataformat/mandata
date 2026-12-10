@@ -11,7 +11,7 @@ identifiers:
     value: "10.5281/zenodo.24247673"
     description: "Zenodo concept DOI covering all archived releases"
 repository-code: "https://github.com/mandataformat/mandata"
-version: 0.4.24
-date-released: 2026-11-10
+version: 0.4.25
+date-released: 2026-12-10
 url: "https://github.com/mandataformat/mandata"
 license: Apache-2.0
