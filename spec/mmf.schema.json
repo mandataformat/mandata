@@ -24,7 +24,15 @@
             "velocity_limit": {"type": "integer", "minimum": 0},
             "total_budget": {"oneOf": [{"$ref": "#/$defs/amount"}, {"type": "null"}]},
             "budget_window_days": {"type": "integer", "minimum": 1, "default": 30},
-            "clamp": {"type": "boolean", "default": false}
+            "clamp": {"type": "boolean", "default": false},
+            "merchant_categories": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "geo_scope": {"type": "array", "items": {"type": "string", "minLength": 1}},
+            "confirm_above": {"oneOf": [{"$ref": "#/$defs/amount"}, {"type": "null"}]},
+            "confirm_new_payee": {"type": "boolean", "default": false},
+            "confirm_unscoped": {"type": "boolean", "default": false},
+            "confirm_ttl_seconds": {"type": "integer", "minimum": 1, "default": 86400},
+            "decay_halflife_days": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
+            "revalidate_after_days": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]}
           }
         }
       }
@@ -37,7 +45,10 @@
         "payee": {"type": "string"},
         "amount": {"$ref": "#/$defs/amount"},
         "currency": {"type": "string", "minLength": 1},
-        "at": {"type": "number"}
+        "at": {"type": "number"},
+        "merchant_category": {"type": "string"},
+        "merchant_geo": {"type": "string"},
+        "context_hash": {"type": "string"}
       }
     }
   },

@@ -1,7 +1,7 @@
 {
   "name": "@mandataformat/mandata",
-  "version": "0.4.24",
-  "description": "Bounded spending authority for AI agents \u2014 the gate, not the rail.",
+  "version": "0.4.25",
+  "description": "Bounded spending authority for AI agents — the gate, not the rail.",
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
   "license": "Apache-2.0",
