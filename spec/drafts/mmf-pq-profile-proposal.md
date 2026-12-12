@@ -30,7 +30,7 @@ Concretely, for the PQ profile:
    - `MMF-CLASSIC-1`: Ed25519 only. This is today's behaviour. It is the
      implicit default when the field is absent, so no existing artifact
      changes.
-   - `MMF-PQ-HYBRID-1`: Ed25519 plus ML-DSA, both required.
+   - `MMF-PQ-HYBRID-1`: Ed25519 plus ML-DSA-87, both required.
 2. **Separate namespace in code.** Python: `mandata.pq`, installed with
    `pip install "mandata[pq]"`. TypeScript: subpath `@mandataformat/mandata/pq`.
    Importing the core package never loads PQ code.
@@ -84,11 +84,23 @@ credentials, which is why section 3.3 treats them separately.
 | Role | Algorithm | Standard |
 |------|-----------|----------|
 | Classical component | Ed25519 | unchanged |
-| PQ component, credentials | ML-DSA-65 (default), ML-DSA-87 (allowed) | FIPS 204 |
-| PQ component, evidence checkpoints | SLH-DSA (hash-based), as the companion paper recommends for the longest horizon | FIPS 205 |
+| PQ component, credentials | ML-DSA-87 | FIPS 204 |
+| PQ component, evidence checkpoints | ML-DSA-87 | FIPS 204 |
 
-**OPEN:** whether ML-DSA-87 should be the single default. ML-DSA-65 is
-category 3, ML-DSA-87 is category 5. Larger costs more bytes (section 5).
+**DECIDED:** `MMF-PQ-HYBRID-1` uses exactly one PQ parameter set, ML-DSA-87
+(NIST security category 5, the highest). Reasons:
+
+- It is the parameter set NSA's CNSA 2.0 specifies for digital signatures at
+  all classification levels. NSA mandates this only for national security
+  systems, but states the requirements may serve as guidance elsewhere.
+- One parameter set means fewer variants to test and fewer chances for two
+  implementations to disagree.
+- The cost is size (section 5), which this profile accepts.
+
+ML-DSA-65 and SLH-DSA (FIPS 205) are not part of profile 1. SLH-DSA is
+reserved for a later profile that adds algorithm diversity for the longest
+evidence horizon, as the companion paper recommends. A single lattice scheme
+is the main residual risk of profile 1, and the draft states it openly.
 
 ### 3.2 Credential signing under `MMF-PQ-HYBRID-1`
 
@@ -116,7 +128,11 @@ Per-record PQ signatures would add several kilobytes to every record
 - Re-signing history with a forged classical key can then not rewrite anything
   that a PQ checkpoint already covers.
 
-**OPEN:** checkpoint cadence, and whether SLH-DSA or ML-DSA signs checkpoints.
+**DECIDED (defaults, configurable by the operator):** the gate writes a PQ
+checkpoint whenever the chain head is anchored, and in any case at least every
+1,000 records or every 24 hours, whichever comes first. Checkpoints are signed
+with ML-DSA-87. A verifier MUST accept any cadence, since cadence is an
+operator choice and not a conformance requirement.
 
 ### 3.4 Downgrade prevention
 
@@ -133,15 +149,30 @@ The verifier, not the artifact, decides the required profile:
 
 ### 3.5 Determinism and the byte-identical claim
 
-ML-DSA signing is randomised ("hedged") by default. FIPS 204 also defines a
-deterministic variant. **OPEN, and decided before any code:**
+FIPS 204 (section 3.4) makes randomised ("hedged") signing the default. It
+also permits a deterministic variant, but says that variant should not be used
+where side channel or fault attacks are a concern and cannot be mitigated,
+because repeating a signature with a fault can expose the signing key. The
+same verification algorithm accepts both kinds of signature.
 
-- **Option A (proposed):** use the deterministic variant, and key generation
-  from a fixed 32 byte seed in vectors. This keeps the byte-identical claim
-  for the PQ component.
-- **Option B:** hedged signing in production, and conformance defined as
-  cross-verification (each implementation verifies the other's signatures)
-  instead of byte equality.
+**DECIDED:** production signing MUST use the hedged variant. The deterministic
+variant exists only behind an explicit test vector mode, so known answer
+vectors can be generated. It is never the default and never used by a running
+gate.
+
+What this means for the byte-identical claim:
+
+- Ed25519 components stay deterministic and byte-identical, as today.
+- ML-DSA key generation from a fixed 32 byte seed is deterministic, so PQ
+  public keys are byte-identical across implementations.
+- Signed payloads, `bounds_hash`, evidence hashes and verdicts stay
+  byte-identical.
+- Hybrid PQ signature bytes are **not** claimed to be byte-identical in
+  production. Conformance for them is defined by cross verification: each
+  implementation verifies the signatures in the shared vectors and verifies the
+  other implementation's output.
+- The claim is narrower than for the classical profile, and this document says
+  so.
 
 ### 3.6 Key handling
 
@@ -171,12 +202,13 @@ Sizes from FIPS 204. Ed25519 shown for comparison.
 | Algorithm | Public key | Signature |
 |-----------|-----------|-----------|
 | Ed25519 | 32 bytes | 64 bytes |
-| ML-DSA-65 | 1,952 bytes | 3,309 bytes |
-| ML-DSA-87 | 2,592 bytes | 4,627 bytes |
+| ML-DSA-65 (comparison only, not in profile 1) | 1,952 bytes | 3,309 bytes |
+| ML-DSA-87 (profile 1) | 2,592 bytes | 4,627 bytes |
 
-Hex encoding doubles these in JSON. A hybrid credential therefore grows from
-a few hundred bytes to roughly 10 to 15 kilobytes. That is the reason evidence
-uses checkpoints and not per-record PQ signatures. Signing and verification
+Hex encoding doubles these in JSON. With ML-DSA-87 the PQ public key and
+signature total 7,219 bytes, about 14.4 kilobytes as hex, so a hybrid
+credential grows from a few hundred bytes to roughly 15 kilobytes. That is the
+reason evidence uses checkpoints and not per-record PQ signatures. Signing and verification
 time is to be measured with `benchmarks/` once an implementation exists. No
 performance claim is made here.
 
@@ -203,13 +235,23 @@ known-answer vectors must come from a real signer. All vectors use fixed seeds.
 - A claim that any algorithm choice is "the" correct one. The profile is
   experimental until independently run.
 
-## 8. Open choices (collected)
+## 8. Decisions and remaining open choices
 
-1. ML-DSA-65 or ML-DSA-87 as default (section 3.1)
-2. Checkpoint cadence and checkpoint algorithm (section 3.3)
-3. Deterministic signing versus hedged plus cross-verification (section 3.5)
-4. Library selection per language. Must be an optional dependency so the
+Decided (sections 3.1, 3.3, 3.5):
+
+1. ML-DSA-87 only, in profile 1
+2. Hedged signing in production, deterministic only in test vector mode
+3. Checkpoints on anchor, and at least every 1,000 records or 24 hours
+
+Still open:
+
+1. **Hash strength.** CNSA 2.0 requires SHA-384 or SHA-512, and this profile
+   keeps SHA-256 so every existing `bounds_hash` and golden vector stays
+   byte-identical. A deployment bound by CNSA 2.0 would need a later profile
+   that changes the hash. This profile does not claim CNSA 2.0 compliance.
+2. **Library selection per language.** Must be an optional dependency so the
    TypeScript port keeps zero required dependencies. Selection needs a review
-   of maturity, audit status and constant-time behaviour. Not decided here.
-5. Whether revocation records should become signed under this profile, since
-   they currently are not
+   of maturity, audit status and constant time behaviour. Not decided here.
+3. **Signed revocation.** Revocation records have no signature today. Whether
+   they gain one under this profile is undecided.
+4. **A second profile** adding SLH-DSA for algorithm diversity on evidence.
