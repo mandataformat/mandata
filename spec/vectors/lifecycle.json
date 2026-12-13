@@ -1746,6 +1746,93 @@
         "REPLAY",
         "DECISION"
       ]
+    },
+    {
+      "id": "L30",
+      "desc": "in-doubt settlement end to end: an unresolved claim holds the reservation and blocks further spend, voiding without an authoritative cancellation reference is rejected as VOID:CANCELLATION, and the reconciled void releases the budget",
+      "mandate": {
+        "bounds": {
+          "max_amount": 500,
+          "total_budget": 100
+        }
+      },
+      "steps": [
+        {
+          "tx": {
+            "tx_id": "t1",
+            "payee": "x",
+            "amount": 60,
+            "at": 1000,
+            "currency": "GBP"
+          },
+          "expect": {
+            "allowed": true,
+            "check": "WITHIN"
+          }
+        },
+        {
+          "claim": {
+            "tx_id": "t1",
+            "payee": "x",
+            "amount": 60,
+            "currency": "GBP"
+          },
+          "at": 1001,
+          "expect": {
+            "status": "CLAIMED"
+          }
+        },
+        {
+          "tx": {
+            "tx_id": "t2",
+            "payee": "x",
+            "amount": 50,
+            "at": 1002,
+            "currency": "GBP"
+          },
+          "expect": {
+            "allowed": false,
+            "check": "BUDGET"
+          }
+        },
+        {
+          "void": "t1",
+          "at": 1003,
+          "expect": {
+            "error": true,
+            "check": "VOID:CANCELLATION"
+          }
+        },
+        {
+          "void": "t1",
+          "at": 1004,
+          "cancellation": "reconcile:no-debit:t1",
+          "expect": {
+            "status": "VOIDED"
+          }
+        },
+        {
+          "tx": {
+            "tx_id": "t3",
+            "payee": "x",
+            "amount": 50,
+            "at": 1005,
+            "currency": "GBP"
+          },
+          "expect": {
+            "allowed": true,
+            "check": "WITHIN"
+          }
+        }
+      ],
+      "events": [
+        "DECISION",
+        "CLAIM",
+        "DECISION",
+        "REJECTED",
+        "VOID",
+        "DECISION"
+      ]
     }
   ]
 }
