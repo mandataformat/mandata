@@ -1,0 +1,15 @@
+Mandata — The Mandate Format (MMF)
+Copyright 2026 Shedrack Chiedozie Aji / Doztra Ltd
+
+This product includes the Mandata specification, reference
+implementations and conformance corpus developed by Shedrack
+Chiedozie Aji (Doztra Ltd), published under the Apache License,
+Version 2.0.
+
+Project:    https://mandataformat.dev
+Repository: https://github.com/mandataformat/mandata
+
+If you redistribute this work, or derivative works based on it, you
+must retain this NOTICE file as required by section 4(d) of the
+Apache License, Version 2.0. Citation of the specification is
+welcome via CITATION.cff.
