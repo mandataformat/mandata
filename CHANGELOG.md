@@ -1,3 +1,12 @@
+## [0.4.26] — in-doubt settlement vector + NOTICE
+
+- New lifecycle vector L30: the in-doubt settlement scenario end to end —
+  an unresolved claim holds the reservation and blocks further spend,
+  voiding without an authoritative cancellation reference is rejected as
+  VOID:CANCELLATION, and the reconciled void releases the budget. Passes
+  both implementations (Python 94, TypeScript 124).
+- NOTICE file added for Apache-2.0 section 4(d) attribution retention.
+
 ## [0.4.25] — implements MMF-v0.3.24 + intent/confirm/refund draft
 
 - 54 new tests (320 total); the frozen 115-vector corpus is untouched —
