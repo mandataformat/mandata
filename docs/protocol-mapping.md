@@ -73,3 +73,33 @@ chain, and a child's spend counts against every ancestor's limits.
   the claim succeeds, and `settle()`/`void()` reconcile against the
   facilitator's outcome. The rail stays a rail; the authorization layer
   stays answerable to the principal.
+
+## Prior art in production: UK Open Banking VRP
+
+Variable Recurring Payment (VRP) consents in UK Open Banking are the
+closest thing in production to a machine-verifiable mandate — and they
+were built for sweeping, not for agents. The comparison is worth making
+precisely because it shows both that the model works at scale and where
+it stops.
+
+| Mandata | VRP consent |
+|---|---|
+| Per-transaction cap in `bounds` | Per-payment limit, checked by the account provider on every pull |
+| Cumulative budget window | Per-period limit (weekly, monthly), again enforced bank-side |
+| `merchant` allowlist | Restricted to a single creditor account in the sweeping case |
+| Gate evaluation before the payment instruction is formed | Enforcement at the account provider when the pull arrives |
+| `EvidenceLog` — hash-chained decision records, including denials | Consent dashboard at the provider; no portable evidence artifact |
+| Intent-scope bounds (`geo_scope`, `merchant_categories`), `context_hash` binding | No equivalent — sweeping needs no notion of intent |
+
+**The delta is the thesis.** A VRP cap proves the amount was allowed, not
+that the purchase was intended — and for sweeping that is sufficient,
+because the "intent" is the customer's own standing instruction to move
+money between their own accounts. Agents break that assumption: the
+initiator is not the principal, purchases vary in kind rather than only in
+amount, and the interesting failure is no longer an over-cap pull but an
+in-cap purchase the customer never wanted. That failure mode is what
+intent-scope bounds, verification at the proposer's boundary, and portable
+decision evidence exist to address. VRP demonstrates that provider-side,
+machine-checked consent limits are operationally viable at national scale;
+MMF asks what the same enforcement model must carry when the actor is an
+agent rather than a standing instruction.

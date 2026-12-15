@@ -66,3 +66,50 @@ verdicts: the clamped spend is a new transaction with a different amount
 and evidence trail. A clamp cannot PASS a vector that expects `invalid` —
 it is an alternative enforcement semantics tracked as a v0.5 candidate in
 [ashedrack/mandata#33](https://github.com/mandataformat/mandata/issues/33).
+
+---
+
+# Scope questions
+
+Not conformance rulings — answers about what the format is for. These
+entries describe scope boundaries; they change no normative requirement.
+
+## A mandate can be valid and the purchase still wrong — what does MMF prove?
+
+A transaction can sit inside the spending limit, go to an approved
+merchant, carry a valid credential, and still not be what the customer
+wanted. This is the question every technically literate reader eventually
+asks, and the honest answer is a scope statement: **MMF proves authority,
+not understanding.**
+
+What the evidence chain establishes:
+
+- the agent acted within a signed mandate — bounds, payee, window, budget
+- the check ran *before* money moved, at a point the agent does not control
+- the decision — including every denial — is recorded and replayable
+
+What it cannot establish:
+
+- that the customer correctly anticipated what the agent would do with the
+  authority granted
+- that the agent correctly understood the customer's intent when it
+  composed the transaction
+
+That residual is deliberate scope, not oversight. Whether an agent
+*understood* a principal is a question no credential format can answer —
+it belongs to liability allocation (merchant, issuer, agent provider, or
+some new framework for agentic payments), to interface design, and
+ultimately to regulation. MMF's job is narrower and more useful: when the
+dispute arrives, everyone can see exactly what was authorised, what was
+checked, and what was allowed — rather than arguing from server logs.
+
+This boundary is also why intent-scope bounds (`geo_scope`,
+`merchant_categories`) and `context_hash` evidence binding exist: they
+shrink the gap between authority and intent as far as a format can, by
+letting principals constrain *kinds* of spending rather than only amounts.
+The remainder of the gap is not a defect to be patched in a future
+version; it is the line where technical safeguards end and commercial
+responsibility begins.
+
+Filed from practitioner discussion on the published survey thread —
+see [#51](https://github.com/mandataformat/mandata/issues/51).
