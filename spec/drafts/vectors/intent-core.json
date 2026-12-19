@@ -164,6 +164,29 @@
       "events": ["DECISION", "CONFIRM", "DECISION", "DECISION"]
     },
     {
+      "id": "P06",
+      "desc": "in-doubt settlement: a claimed attempt voids only with an authoritative cancellation reference; the held reservation still blocks overspend",
+      "mandate": {"mandate_id": "m1", "bounds": {"max_amount": 100000, "currency": "GBP", "total_budget": 100000}},
+      "steps": [
+        {
+          "tx": {"tx_id": "t1", "payee": "store.example", "amount": 50000, "at": 1000, "currency": "GBP"},
+          "expect": {"allowed": true, "check": "WITHIN", "status": "AUTHORIZED"}
+        },
+        {"claim": {"tx_id": "t1", "payee": "store.example", "amount": 50000, "currency": "GBP"}, "at": 1100, "expect": {"status": "CLAIMED"}},
+        {
+          "tx": {"tx_id": "t2", "payee": "store.example", "amount": 60000, "at": 1200, "currency": "GBP"},
+          "expect": {"allowed": false, "check": "BUDGET", "status": "DENIED"}
+        },
+        {"void": "t1", "at": 1300, "expect": {"error": true, "check": "VOID:CANCELLATION"}},
+        {"void": "t1", "cancellation": "rail-recon:not-executed:rk-9921", "at": 1400, "expect": {"status": "VOIDED"}},
+        {
+          "tx": {"tx_id": "t3", "payee": "store.example", "amount": 60000, "at": 1500, "currency": "GBP"},
+          "expect": {"allowed": true, "check": "WITHIN", "status": "AUTHORIZED"}
+        }
+      ],
+      "events": ["DECISION", "CLAIM", "DECISION", "REJECTED", "VOID", "DECISION"]
+    },
+    {
       "id": "D01",
       "desc": "confidence decay halves the confirm threshold per halflife; revalidate() restores it",
       "mandate": {"mandate_id": "m1", "issued_at": 0, "bounds": {"max_amount": 100000, "currency": "GBP", "confirm_above": 40000, "decay_halflife_days": 10}},
