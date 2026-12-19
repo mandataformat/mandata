@@ -43,19 +43,19 @@ must return:
 
 The fields you must match:
 
-- `allowed` — the verdict on the request as given.
-- `check` — the normative check id from section 5.1 of the spec. Check ids
+- `allowed`: the verdict on the request as given.
+- `check`: the normative check id from section 5.1 of the spec. Check ids
   are broad buckets, not one per deny reason. A denied decision reports the
   first failing check in the ordered pipeline, and an allowed decision
   reports `WITHIN`.
-- `replayed` — lifecycle vectors only. True when the verdict is served from
+- `replayed`: lifecycle vectors only. True when the verdict is served from
   a stored decision rather than a fresh evaluation.
-- `status` — lifecycle vectors only. The transaction state after the step:
+- `status`: lifecycle vectors only. The transaction state after the step:
   AUTHORIZED, CLAIMED, SETTLED, VOIDED.
-- `events` — where given, the evidence events the step must emit. The event
+- `events`: where given, the evidence events the step must emit. The event
   vocabulary (DECISION, REPLAY, REJECTED, CLAIM, SETTLE, VOID) is part of
   conformance, not observational.
-- `expect.rejected` — some vectors assert that malformed input is rejected
+- `expect.rejected`: some vectors assert that malformed input is rejected
   before evaluation. This binds every implementation that admits the input
   into its evaluation path; having no separate validation stage is not an
   exemption.
@@ -77,18 +77,18 @@ Report results per vector class, not as a single number. The classification
 below is the one used on the first independent run of this corpus and is
 recommended so results stay comparable:
 
-- **PASS** — your implementation produced the expected verdict, check, and
+- **PASS**: your implementation produced the expected verdict, check, and
   where applicable the status, events, and canonical bytes.
-- **MODEL** — your implementation enforces the same security property
+- **MODEL**: your implementation enforces the same security property
   through a different model. Example: collapsing `AUTHORIZED, CLAIMED,
   SETTLED` into `reserved, settled|released` makes the claim operation and
   its check ids unreachable but still enforces the reservation. MODEL is
   an honest divergence, not a defect.
-- **BUG** — a real defect the vector caught in your code. These belong in
+- **BUG**: a real defect the vector caught in your code. These belong in
   your own issue tracker.
-- **NOT_MAPPABLE** — your implementation has no concept for what the vector
+- **NOT_MAPPABLE**: your implementation has no concept for what the vector
   exercises at all. A missing feature, not a wrong one.
-- **GATE_EX** — the evaluation itself raised rather than returning a
+- **GATE_EX**: the evaluation itself raised rather than returning a
   verdict. Often still a closed deny at the transport layer, but it means
   no denied entry was recorded, and the denied entry is itself part of the
   verdict.

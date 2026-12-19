@@ -2,7 +2,7 @@
 
 Three pieces of agentic-payment infrastructure, three different jobs. This
 page maps Mandata's concepts onto Google's **Agent Payments Protocol (AP2)**
-and Coinbase's **x402** — and says plainly where the models differ, because
+and Coinbase's **x402**: and says plainly where the models differ, because
 the differences are the reason Mandata exists.
 
 Primary sources: [AP2 specification](https://github.com/google-agentic-commerce/AP2) ·

@@ -59,9 +59,9 @@ agent or mandate breaks the binding; forging the signature fails verification.
 
 `enforce()` returns a `Decision`:
 
-- `allowed: bool` — did every check pass?
-- `reason: str` — the specific condition that failed (or `"within mandate"`)
-- `evidence: EvidenceRecord` — the hash-chained receipt
+- `allowed: bool`: did every check pass?
+- `reason: str`: the specific condition that failed (or `"within mandate"`)
+- `evidence: EvidenceRecord`: the hash-chained receipt
 
 Check order is deliberate — integrity state before bounds conditions:
 

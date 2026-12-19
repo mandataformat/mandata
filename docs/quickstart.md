@@ -6,7 +6,7 @@ Every step shows its expected output so you can check your work. Copy-paste
 each block as you go.
 
 Requires Python 3.10+. TypeScript users: the same lifecycle exists in the
-`@mandataformat/mandata` npm package with byte-identical evidence output —
+`@mandataformat/mandata` npm package with byte-identical evidence output;
 see `ts/README.md`.
 
 ## 1. Install (1 minute)
@@ -43,17 +43,17 @@ print("mandate id:", mandate.mandate_id[:16], "...")
 ```
 
 ```
-mandate id: 6feb4ddb11424941 ...        # yours will differ — ids are random
+mandate id: 6feb4ddb11424941 ...        # yours will differ; ids are random
 ```
 
 The mandate says: *this agent may pay tesco.com or skyscanner.com, at most
 £200 per payment, at most 3 payments, at most £450 in total over 30 days.*
-Everything outside that envelope should be impossible — not because the agent
+Everything outside that envelope should be impossible. Not because the agent
 is well-behaved, but because the gate refuses it.
 
 ## 3. First decisions (2 minutes)
 
-`enforce()` is the deterministic gate. Every call produces a verdict — and an
+`enforce()` is the deterministic gate. Every call produces a verdict, and an
 evidence record, whether the answer is yes or no.
 
 ```python
@@ -93,11 +93,11 @@ DENIED  tesco.com       £ 600.00  [CAP_EXCEEDED] amount 60000 exceeds cap 20000
 DENIED  evil-payee.io   £  10.00  [PAYEE] payee 'evil-payee.io' not in allowed set
 ```
 
-Three things to notice. The denial is machine-readable (`CAP_EXCEEDED`,
-`PAYEE` — stable check identifiers, not prose). The `tx_id` is caller-chosen:
+Three things to notice. The denial is machine-readable (`CAP_EXCEEDED` and
+`PAYEE` are stable check identifiers, not prose). The `tx_id` is caller-chosen:
 repeating the same `tx_id` replays the stored decision instead of reserving
-twice, which is what makes retries safe. And all three attempts — including
-the denials — are now in the evidence chain.
+twice, which is what makes retries safe. And all three attempts, including
+the denials, are now in the evidence chain.
 
 ## 4. The lifecycle: enforce → claim → settle (3 minutes)
 
@@ -109,7 +109,7 @@ enforce → AUTHORIZED ──claim──▶ CLAIMED ──settle──▶ SETTLE
 ```
 
 `claim` is the critical step: it consumes the transaction's **single dispatch
-slot**. Exactly one successful claim exists per transaction — this is what
+slot**. Exactly one successful claim exists per transaction. This is what
 turns "the agent asked twice" into "the rail was told at most once".
 
 ```python
@@ -135,13 +135,13 @@ d = enforce(mandate, "skyscanner.com", to_minor("149.00", "GBP"),
             currency="GBP", evidence_log=log, tx_id="order-1")
 print("enforce:", "ALLOWED" if d.allowed else "DENIED", f"[{d.check}]")
 
-# 2. only an allowed transaction can be claimed — the single dispatch slot
+# 2. only an allowed transaction can be claimed; the single dispatch slot
 claim(mandate, "order-1", "skyscanner.com", to_minor("149.00", "GBP"),
       currency="GBP", evidence_log=log)
 print("claim:   dispatched to the rail (exactly-once slot consumed)")
 
 # 3. the rail executes; settlement is recorded against the same tx_id
-#    (the rail here is a stand-in — see examples/mock_rail.py for the full pattern)
+#    (the rail here is a stand-in; see examples/mock_rail.py for the full pattern)
 settle(mandate, "order-1", evidence_log=log)
 print("settle:  rail confirmed, evidence appended")
 
@@ -149,21 +149,21 @@ print("settle:  rail confirmed, evidence appended")
 try:
     claim(mandate, "order-1", "skyscanner.com", to_minor("149.00", "GBP"),
           currency="GBP", evidence_log=log)
-    print("re-claim: allowed?! — this must never happen")
+    print("re-claim: allowed?! this must never happen")
 except Exception as e:
-    print("re-claim: refused —", type(e).__name__)
+    print("re-claim: refused -", type(e).__name__)
 ```
 
 ```
 enforce: ALLOWED [WITHIN]
 claim:   dispatched to the rail (exactly-once slot consumed)
 settle:  rail confirmed, evidence appended
-re-claim: refused — LifecycleError
+re-claim: refused - LifecycleError
 ```
 
 ## 5. Audit the evidence (2 minutes)
 
-Every decision and transition appends a hash-chained record — each one hashes
+Every decision and transition appends a hash-chained record. Each one hashes
 its predecessor, so rewriting any record breaks the chain behind it.
 
 ```python
@@ -201,16 +201,16 @@ chain valid: True
   DECISION  DENY  evil-payee.io    £  10.00  [PAYEE]  12ac51618a88…
 ```
 
-(Your hashes will differ — they cover the exact timestamp and mandate id.
+(Your hashes will differ; they cover the exact timestamp and mandate id.
 What matters is that `verify_chain()` recomputes every link and confirms the
 chain is intact.)
 
 Now the point of the construction. Records are immutable objects, but suppose
-someone with access to the log rewrites history — edits the first record in
-place, keeping every other record untouched:
+someone with access to the log rewrites history, editing the first record in
+place while keeping every other record untouched:
 
 ```python
-# continuing the session above — same `log` object
+# continuing the session above; same `log` object
 import dataclasses
 
 log.records[0] = dataclasses.replace(log.records[0], check="WITHIN-TAMPERED")
@@ -224,16 +224,16 @@ chain valid after rewriting the first record: False
 The altered record no longer hashes to what its successor stored as
 `prev_hash`, and the chain exposes the edit. Note the boundary honestly: a
 hash chain detects modification of any record that has a successor, but
-cannot by itself detect deletion of the most recent records — that is what
+cannot by itself detect deletion of the most recent records. That is what
 external anchoring is for (see `docs/architecture.md`).
 
 ## Where next
 
-- `examples/end_to_end.py` — the full loop including a compromised agent and
+- `examples/end_to_end.py`: the full loop including a compromised agent and
   remote revocation, against a mock rail
-- `docs/mandate-model.md` — the schema: how intent becomes an enforceable,
+- `docs/mandate-model.md`: the schema, how intent becomes an enforceable,
   provable constraint
-- `docs/conformance.md` — run the conformance corpus against your own
+- `docs/conformance.md`: run the conformance corpus against your own
   implementation; "two gates behave identically" as a checkable fact
-- `spec/mmf-v0.3.24.md` — the normative specification everything above is
+- `spec/mmf-v0.3.24.md`: the normative specification everything above is
   derived from
