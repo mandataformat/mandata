@@ -95,6 +95,8 @@ claim(mandate, "order-1", "store.example", 4999, "GBP")
 settle(mandate, "order-1")  # or void(mandate, "order-1") if it failed
 ```
 
+New here? **[docs/quickstart.md](docs/quickstart.md)** is a 10-minute guided tutorial through the full lifecycle — install, mandate, enforce, claim, settle, and evidence audit — with expected output at every step.
+
 ## Architecture
 
 ```
