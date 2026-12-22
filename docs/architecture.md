@@ -9,6 +9,51 @@ principal → agent → credential → transaction → evidence
 
 ![The mandate gate in operation: bounded mandate signed by the principal, deterministic evaluation of every payment proposal, verdicts authorized, parked or denied — all recorded in the evidence chain](media/gate.gif)
 
+## What happens when an agent tries to pay
+
+The animation above compresses the full lifecycle. Expanded, every payment
+proposal travels the same six steps:
+
+1. **Issuance.** The principal signs a mandate — amount cap, payee allowlist,
+   currency, geography, velocity, expiry — with an Ed25519 credential. From
+   this moment the rules are fixed: the agent can *use* the mandate but cannot
+   alter it, because any modification invalidates the signature.
+2. **Proposal.** The agent calls `enforce()` with a payee, an amount and a
+   `tx_id`. This is the only door. Nothing reaches a payment rail except
+   through it.
+3. **Hygiene before judgment.** Malformed input — a non-string payee, an
+   unpaired surrogate, a non-positive or non-integer amount — is refused
+   *before evaluation*. Such requests produce no decision and no evidence
+   record at all, because a value that cannot enter canonical serialization
+   must never enter the audit chain.
+4. **The gate decides, deterministically.** Valid requests are evaluated
+   against the mandate's bounds: amount within cap, payee allowlisted,
+   geography in scope, velocity headroom remaining, mandate unexpired and
+   unrevoked. No model inference, no probability — the same inputs always
+   produce the same verdict. Three outcomes:
+   - **DENIED** — the payment never touches a rail. The refusal itself is
+     recorded, because an audit log that only stores successes is not an
+     audit log.
+   - **PENDING_CONFIRM** — amounts above the confirmation threshold are
+     parked and the principal is asked. Parked authority auto-voids on its
+     TTL: silence is never consent.
+   - **AUTHORIZED** — the amount is *reserved* against the mandate's budget
+     and velocity counters (and every ancestor's, across delegation chains),
+     so two concurrent agents cannot spend the same headroom twice.
+5. **Settlement is the rail's business, accounting is ours.** Only now does
+   the rail adapter move money — AP2, x402, card networks. When funds move it
+   calls `settle()`; if they never will, `void()` releases the reservation.
+   Mandata never holds or moves value; it decides, records and accounts.
+6. **Every verdict becomes evidence.** The decision — allow or deny — is
+   appended to the hash-chained log: decisions and hashes only, never
+   credentials or payment details. Retrying `enforce()` with the same
+   `tx_id` returns the original verdict without re-evaluating or reserving
+   again, so retries are safe and replays are impossible.
+
+The result is the property the whole design exists for: at any moment, for
+any payment, anyone can answer *what was allowed, by whom, under which
+mandate — and what was refused* — from the evidence chain alone.
+
 ## Components
 
 | Module | Role |
