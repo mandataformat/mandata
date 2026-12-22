@@ -7,6 +7,8 @@ survey as missing from production agentic-payment systems:
 principal → agent → credential → transaction → evidence
 ```
 
+![The mandate gate in operation: bounded mandate signed by the principal, deterministic evaluation of every payment proposal, verdicts authorized, parked or denied — all recorded in the evidence chain](media/gate.gif)
+
 ## Components
 
 | Module | Role |
@@ -15,6 +17,8 @@ principal → agent → credential → transaction → evidence
 | `models.Bounds` | The envelope: amount cap, currency, payee allowlist, expiry, daily velocity |
 | `enforce` | The gate: deterministic allow/reject evaluated *before* settlement |
 | `evidence.EvidenceLog` | Append-only, hash-chained record of every decision — including rejections |
+
+![The layered system view: user-facing agents propose, the Mandata control layer enforces signed rules before money moves, authorization protocols carry the proof, payment rails settle, merchants are never part of the decision](media/stack.gif)
 
 ## Design rules
 
