@@ -22,7 +22,8 @@ def render_receipt(mandate, evidence_log: EvidenceLog | None = None, ledger=None
     ``EvidenceLog`` is passed, are summarized after the transaction list.
     """
     b = mandate.bounds
-    money = lambda minor: f"{from_minor(minor, b.currency)} {b.currency}"
+    def money(minor):
+        return f"{from_minor(minor, b.currency)} {b.currency}"
     lines = [
         "MANDATE RECEIPT",
         f"  mandate:   {mandate.mandate_id}",

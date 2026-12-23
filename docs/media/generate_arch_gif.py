@@ -7,6 +7,7 @@ the gate enforces, and every outcome lands in the hash-chained evidence log.
 Pure stdlib + Pillow. Run:  python3 docs/media/generate_arch_gif.py
 """
 import math
+
 from PIL import Image, ImageDraw, ImageFont
 
 W, H = 880, 460
@@ -81,7 +82,6 @@ def evidence_blocks(draw, n, upto=3):
     for i in range(min(upto, 3)):
         lit = i < n
         edge = (88, 166, 255) if lit else BORDER
-        txtc = TEXT if lit else DIM
         draw.rounded_rectangle([60, y, 560, y + bh], radius=7, fill=PANEL, outline=edge, width=2)
         lbl, colr = labels[i]
         draw.text((76, y + 10), lbl, font=F_SM, fill=(colr if lit else DIM))
@@ -94,7 +94,6 @@ def evidence_blocks(draw, n, upto=3):
             col = BLUE if (i + 1) < n else BORDER
             draw.line([lx, y + bh, lx, y + bh + 13], fill=col, width=2)
             draw.polygon([(lx - 4, y + bh + 9), (lx, y + bh + 15), (lx + 4, y + bh + 9)], fill=col)
-            w2 = draw.textlength("prev_hash", font=F_SM)
             draw.text((lx + 8, y + bh + 1), "prev_hash", font=F_SM, fill=DIM)
         y += bh + 16
 
@@ -147,9 +146,12 @@ for f in range(TOTAL):
     lane_y = ACTORS_Y
     # count of evidence records visible per phase
     nblocks = 0
-    if f >= S_PASS1[0] + 14: nblocks = 1
-    if f >= S_REC2[0] + 8: nblocks = 2
-    if f >= S_CLAIM[0] + 10: nblocks = 3
+    if f >= S_PASS1[0] + 14:
+        nblocks = 1
+    if f >= S_REC2[0] + 8:
+        nblocks = 2
+    if f >= S_CLAIM[0] + 10:
+        nblocks = 3
     evidence_blocks(d, nblocks)
 
     # phase: mandate slides to agent
