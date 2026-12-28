@@ -1,7 +1,7 @@
 {
   "name": "@mandataformat/mandata",
   "version": "0.4.27",
-  "description": "Bounded spending authority for AI agents — the gate, not the rail.",
+  "description": "Bounded spending authority for AI agents \u2014 the gate, not the rail.",
   "main": "dist/src/index.js",
   "types": "dist/src/index.d.ts",
   "license": "Apache-2.0",
@@ -38,5 +38,16 @@
   ],
   "files": [
     "dist/src"
-  ]
+  ],
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    },
+    "./pq": {
+      "types": "./dist/src/pq.d.ts",
+      "default": "./dist/src/pq.js"
+    },
+    "./package.json": "./package.json"
+  }
 }

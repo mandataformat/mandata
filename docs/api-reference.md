@@ -272,3 +272,37 @@ Deeper material: [mandate-model.md](mandate-model.md) for the schema,
 [architecture.md](architecture.md) for module roles,
 [conformance.md](conformance.md) for the vector corpus, and
 [examples/](../examples/) for runnable flows.
+
+## 6. [experimental] Post-quantum hybrid signing — `mandata.pq`
+
+**Experimental.** Opt-in `MMF-PQ-HYBRID-1` profile (Ed25519 + ML-DSA-87, both
+required), specified in `spec/drafts/mmf-pq-profile-proposal.md`. Install with
+`pip install "mandata[pq]"`; importing `mandata` never loads it. TypeScript:
+the `@mandataformat/mandata/pq` subpath (zero added dependencies; requires
+Node >= 24.8). Nothing here changes classic credentials or the frozen corpus.
+
+### `issue_credential(mandate, signing_key, pq_key) -> PQCredential`
+
+Principal signs a hybrid credential: Ed25519 and ML-DSA-87 over the same
+profile-prefixed payload. Production signing is hedged — neither production
+library exposes a deterministic mode. Key derivation from a 32-byte seed is
+deterministic (`keypair_from_seed`), so public keys reproduce byte-for-byte
+across implementations.
+
+### `verify_credential(credential, mandate, expected_public_key, expected_pq_public_key, at=None)`
+
+AND verification — both components must verify. `verify_any_credential(...)`
+adds the verifier-side `min_profile` policy: under a hybrid requirement, a
+credential without a valid PQ component is rejected with the distinct reason
+`PROFILE_DOWNGRADE` rather than a generic bad signature.
+
+### `sign_checkpoint(head_hash, record_count, pq_key, timestamp=None)` / `verify_checkpoint(...)` / `verify_checkpoint_coverage(checkpoint, records)`
+
+Evidence checkpoints: the gate signs the chain head with ML-DSA-87 as a
+separate artifact (not an evidence record), so history a checkpoint covers
+cannot be rewritten even with a forged classical key. `checkpoint_due(...)`
+implements the decided cadence — on anchor, or every 1,000 records or 24
+hours; cadence is an operator choice, not a conformance requirement.
+
+Conformance: `spec/drafts/vectors/pq-*.json`, including frozen
+cross-verification fixtures each implementation signs for the other.

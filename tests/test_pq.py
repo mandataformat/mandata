@@ -412,3 +412,57 @@ def test_classic_credential_unaffected_by_pq_install():
     # classic verification accepts no min_profile downgrade when unset
     ok, _ = verify_any_credential(cred, m, key.verify_key.encode().hex())
     assert ok
+
+# --------------------------------------------------------------- cross-verification
+
+def test_python_verifies_node_signed_artifacts():
+    """PQ-XV-NODE-1: credential and checkpoint signed by the TypeScript
+    implementation in hedged production mode must verify here — the
+    cross-verification half of the byte-identical claim (draft 3.5)."""
+    import mandata.pq as pqmod
+
+    fixture = json.loads((DRAFT_VECTORS / "pq-cross-node.json").read_text())[0]
+    nc = fixture["credential"]
+    artifact = pqmod.PQCredential(
+        mandate_id=nc["mandate_id"],
+        agent=nc["agent"],
+        bounds_hash=nc["bounds_hash"],
+        expires_at=nc["expires_at"],
+        signature=nc["signature"],
+        public_key=nc["public_key"],
+        pq_algorithm=nc["pq_algorithm"],
+        pq_public_key=nc["pq_public_key"],
+        pq_signature=nc["pq_signature"],
+    )
+    m = Mandate(
+        principal="alice@corp",
+        agent="procurement-bot",
+        bounds=Bounds(
+            max_amount=50000,
+            currency="GBP",
+            allowed_payees=["tesco.com", "amazon.co.uk"],
+            expires_in_days=30,
+            velocity_limit=10,
+            total_budget=200000,
+            budget_window_days=30,
+        ),
+        mandate_id="m-root",
+        issued_at=1700000000.0,
+    )
+    ok, reason = verify_credential(
+        artifact, m, nc["public_key"], nc["pq_public_key"], at=1700000100.0
+    )
+    assert ok and reason == "credential valid"
+
+    ncp = fixture["checkpoint"]
+    cp = pqmod.Checkpoint(
+        head_hash=ncp["head_hash"],
+        record_count=ncp["record_count"],
+        timestamp=ncp["timestamp"],
+        pq_algorithm=ncp["pq_algorithm"],
+        pq_public_key=ncp["pq_public_key"],
+        pq_signature=ncp["pq_signature"],
+    )
+    ok, reason = verify_checkpoint(cp, ncp["pq_public_key"])
+    assert ok and reason == "checkpoint valid"
+
