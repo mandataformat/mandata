@@ -1,0 +1,263 @@
+"""Dev-only generator for the pq-*.json conformance vectors (EXPERIMENTAL).
+
+Uses dilithium-py purely as a vector-generation tool, because the production
+libraries (pyca/cryptography, node:crypto) expose no deterministic ML-DSA
+mode — which is exactly what draft §3.5 wants: a running gate can never sign
+deterministically. Deterministic vectors exist so implementations can agree
+on known answers; conformance is cross-verification, not byte-identity of
+production signatures.
+
+Run: .venv2/bin/python tools/generate_pq_vectors.py
+Regenerating must reproduce pq-credential-sign.json byte-for-byte; if it does
+not, the generation chain has drifted and the diff needs review, not silence.
+"""
+
+import json
+from pathlib import Path
+
+from dilithium_py.ml_dsa import ML_DSA_87
+from nacl.signing import SigningKey
+
+from mandata.pq import CONTEXT_CREDENTIAL, hybrid_payload
+
+ROOT = Path(__file__).parent.parent / "spec" / "drafts" / "vectors"
+
+ED_SEED_HEX = "01" * 32
+PQ_SEED_HEX = "000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f"
+
+# Same mandate as the frozen classic credential vector C01, so the only delta
+# is the profile-prefixed payload and the PQ component.
+INPUTS = {
+    "mandate_id": "m-root",
+    "principal": "alice@corp",
+    "agent": "procurement-bot",
+    "issued_at": 1700000000.0,
+    "parent_mandate_id": "",
+    "expires_at": 1702592000.0,
+    "bounds": {
+        "max_amount": 50000,
+        "currency": "GBP",
+        "allowed_payees": ["tesco.com", "amazon.co.uk"],
+        "expires_in_days": 30,
+        "velocity_limit": 10,
+        "total_budget": 200000,
+        "budget_window_days": 30,
+    },
+}
+BOUNDS_HASH = "e36b67c582352d6e1244eed5fa0f783a019959154f0cb15aca976cde9c6de2c1"
+
+
+def flip_first_byte(hexsig: str) -> str:
+    """Deterministic tamper: xor the first signature byte with 0x01."""
+    b = bytearray(bytes.fromhex(hexsig))
+    b[0] ^= 0x01
+    return b.hex()
+
+
+def main() -> None:
+    ed_key = SigningKey(bytes.fromhex(ED_SEED_HEX))
+    pq_pk, pq_sk = ML_DSA_87.key_derive(bytes.fromhex(PQ_SEED_HEX))
+
+    payload = hybrid_payload(
+        INPUTS["mandate_id"], INPUTS["agent"], BOUNDS_HASH, INPUTS["expires_at"]
+    )
+    ed_sig = ed_key.sign(payload).signature.hex()
+    pq_sig = ML_DSA_87.sign(pq_sk, payload, ctx=CONTEXT_CREDENTIAL, deterministic=True).hex()
+
+    base = {
+        "kind": "pq-hybrid-credential-signature",
+        "profile": "MMF-PQ-HYBRID-1",
+        "status": "EXPERIMENTAL",
+        "ed25519_seed_hex": ED_SEED_HEX,
+        "ed25519_public_key_hex": ed_key.verify_key.encode().hex(),
+        "mldsa87_seed_hex": PQ_SEED_HEX,
+        "mldsa87_public_key_hex": pq_pk.hex(),
+        "inputs": {
+            "mandate_id": INPUTS["mandate_id"],
+            "agent": INPUTS["agent"],
+            "bounds_hash": BOUNDS_HASH,
+            "expires_at": INPUTS["expires_at"],
+        },
+    }
+
+    sign_vectors = []
+
+    c01 = dict(base)
+    c01["id"] = "PQ-C01"
+    c01["note"] = (
+        "First hybrid credential vector. Same mandate, agent, bounds_hash and Ed25519 seed as the "
+        "frozen classic vector C01, so the only delta is the profile-prefixed payload and the added "
+        "ML-DSA-87 component. Payload per draft 3.2: lp_fields(profile, mandate_id, agent, "
+        "bounds_hash, expires_at). ML-DSA uses context 'MMF-PQ-1/credential' in deterministic "
+        "test-vector mode (draft 3.5); production signing is hedged and signature bytes will differ, "
+        "but MUST still verify. A conforming implementation MUST reproduce both public keys "
+        "byte-for-byte from the seeds, MUST verify both signatures, and MUST reject when either "
+        "component is wrong."
+    )
+    c01["expected"] = {
+        "payload_hex": payload.hex(),
+        "ed25519_signature": ed_sig,
+        "mldsa87_signature_deterministic": pq_sig,
+        "valid": True,
+    }
+    sign_vectors.append(c01)
+
+    c02 = dict(base)
+    c02["id"] = "PQ-C02"
+    c02["note"] = (
+        "Ed25519 component tampered (first signature byte xor 0x01); the ML-DSA-87 component is "
+        "valid. Verification is AND, so the credential MUST be rejected with reason "
+        "'invalid ed25519 signature' even though the PQ component verifies."
+    )
+    c02["expected"] = {
+        "payload_hex": payload.hex(),
+        "ed25519_signature": flip_first_byte(ed_sig),
+        "mldsa87_signature_deterministic": pq_sig,
+        "valid": False,
+        "reason": "invalid ed25519 signature",
+    }
+    sign_vectors.append(c02)
+
+    c03 = dict(base)
+    c03["id"] = "PQ-C03"
+    c03["note"] = (
+        "ML-DSA-87 component tampered (first signature byte xor 0x01); the Ed25519 component is "
+        "valid. Verification is AND, so the credential MUST be rejected with reason "
+        "'invalid ml-dsa signature' even though the classical component verifies."
+    )
+    c03["expected"] = {
+        "payload_hex": payload.hex(),
+        "ed25519_signature": ed_sig,
+        "mldsa87_signature_deterministic": flip_first_byte(pq_sig),
+        "valid": False,
+        "reason": "invalid ml-dsa signature",
+    }
+    sign_vectors.append(c03)
+
+    (ROOT / "pq-credential-sign.json").write_text(
+        json.dumps(sign_vectors, indent=1) + "\n"
+    )
+    print(f"wrote {len(sign_vectors)} signature vectors")
+
+    # ---------------------------------------------------------- policy vectors
+    # Classic payload/signature for the same mandate (no profile prefix) —
+    # needed for the downgrade and cross-profile cases.
+    from mandata.credentials import _payload as classic_payload
+
+    cpayload = classic_payload(
+        INPUTS["mandate_id"], INPUTS["agent"], BOUNDS_HASH, INPUTS["expires_at"]
+    )
+    classic_sig = ed_key.sign(cpayload).signature.hex()
+
+    hybrid_artifact = {
+        "profile": "MMF-PQ-HYBRID-1",
+        "mandate_id": INPUTS["mandate_id"],
+        "agent": INPUTS["agent"],
+        "bounds_hash": BOUNDS_HASH,
+        "expires_at": INPUTS["expires_at"],
+        "signature": ed_sig,
+        "public_key": ed_key.verify_key.encode().hex(),
+        "pq_algorithm": "ML-DSA-87",
+        "pq_public_key": pq_pk.hex(),
+        "pq_signature": pq_sig,
+    }
+    classic_artifact = {
+        "mandate_id": INPUTS["mandate_id"],
+        "agent": INPUTS["agent"],
+        "bounds_hash": BOUNDS_HASH,
+        "expires_at": INPUTS["expires_at"],
+        "signature": classic_sig,
+        "public_key": ed_key.verify_key.encode().hex(),
+    }
+
+    def policy_entry(id_, note, artifact, min_profile, valid, reason):
+        return {
+            "id": id_,
+            "kind": "pq-credential-policy",
+            "status": "EXPERIMENTAL",
+            "note": note,
+            "inputs": {
+                "mandate": INPUTS,
+                "artifact": artifact,
+                "verifier": {
+                    "min_profile": min_profile,
+                    "expected_public_key": ed_key.verify_key.encode().hex(),
+                    "expected_pq_public_key": pq_pk.hex(),
+                },
+            },
+            "expected": {"valid": valid, "reason": reason},
+        }
+
+    stripped = dict(hybrid_artifact)
+    stripped["pq_public_key"] = ""
+    stripped["pq_signature"] = ""
+
+    dressed = dict(hybrid_artifact)
+    dressed["signature"] = classic_sig  # classic sig dressed in hybrid fields
+
+    presented_as_classic = dict(classic_artifact)
+    presented_as_classic["signature"] = ed_sig  # hybrid sig verified as classic
+
+    edited = dict(hybrid_artifact)
+    edited["profile"] = "MMF-CLASSIC-1"  # weaker profile declared on a hybrid artifact
+
+    policy_vectors = [
+        policy_entry(
+            "PQ-D01",
+            "Downgrade: a classic-only credential (no PQ component ever present) is offered to a "
+            "verifier configured with min_profile MMF-PQ-HYBRID-1. MUST be rejected with the "
+            "distinct reason PROFILE_DOWNGRADE, not a generic bad-signature error (draft 3.4).",
+            classic_artifact, "MMF-PQ-HYBRID-1", False, "PROFILE_DOWNGRADE",
+        ),
+        policy_entry(
+            "PQ-D02",
+            "Downgrade: a hybrid credential with the PQ fields stripped empty, offered under "
+            "min_profile MMF-PQ-HYBRID-1. MUST be rejected as PROFILE_DOWNGRADE.",
+            stripped, "MMF-PQ-HYBRID-1", False, "PROFILE_DOWNGRADE",
+        ),
+        policy_entry(
+            "PQ-D03",
+            "Downgrade: the artifact declares the weaker profile MMF-CLASSIC-1 on fields that were "
+            "signed hybrid. The verifier constructs the payload for the hybrid profile only when "
+            "the artifact is hybrid; a classic-declared artifact is verified as classic, and the "
+            "hybrid Ed25519 signature does not verify over the classic payload. The declared "
+            "profile cannot lower the requirement because the requirement is verifier-side.",
+            edited, "MMF-PQ-HYBRID-1", False, "PROFILE_DOWNGRADE",
+        ),
+        policy_entry(
+            "PQ-X01",
+            "Cross-profile replay: a classic signature (made over the payload WITHOUT the profile "
+            "prefix) is dressed in hybrid fields alongside a valid ML-DSA component. The Ed25519 "
+            "component MUST fail over the hybrid payload — 'invalid ed25519 signature'.",
+            dressed, "MMF-PQ-HYBRID-1", False, "invalid ed25519 signature",
+        ),
+        policy_entry(
+            "PQ-X02",
+            "Cross-profile replay, reverse: the hybrid Ed25519 signature (made over the "
+            "profile-prefixed payload) is presented in a classic-shaped artifact. Verified as "
+            "classic it MUST fail — 'invalid signature'. Under a hybrid requirement the same "
+            "artifact is rejected as PROFILE_DOWNGRADE before signature verification.",
+            presented_as_classic, "MMF-CLASSIC-1", False, "invalid signature",
+        ),
+        policy_entry(
+            "PQ-C04",
+            "Positive control for the policy layer: the intact hybrid credential under a hybrid "
+            "requirement MUST verify as 'credential valid'.",
+            hybrid_artifact, "MMF-PQ-HYBRID-1", True, "credential valid",
+        ),
+        policy_entry(
+            "PQ-C05",
+            "Coexistence control: the classic credential under the default (classic) requirement "
+            "MUST verify as before — nothing changes for operators who do not opt in.",
+            classic_artifact, "MMF-CLASSIC-1", True, "credential valid",
+        ),
+    ]
+
+    (ROOT / "pq-credential-policy.json").write_text(
+        json.dumps(policy_vectors, indent=1) + "\n"
+    )
+    print(f"wrote {len(policy_vectors)} policy vectors")
+
+
+if __name__ == "__main__":
+    main()

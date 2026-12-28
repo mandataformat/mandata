@@ -116,7 +116,19 @@ export function verifyCredential(
   if (credential.boundsHash !== boundsHash(mandate)) return [false, "bounds altered since credential issued"];
   if (now > credential.expiresAt) return [false, "credential expired"];
   try {
-    if (!verifyHex(credential.publicKey, credential.payload(), credential.signature)) {
+    // The verifier constructs the classic payload from the fields, rather
+    // than trusting the artifact's own payload construction. For genuine
+    // classic credentials these bytes are identical to credential.payload();
+    // for a foreign artifact type (e.g. a hybrid-profile credential passed
+    // through the classic path) this keeps verification fail-closed, because
+    // the signature was made over a different message.
+    if (
+      !verifyHex(
+        credential.publicKey,
+        credentialPayload(credential.mandateId, credential.agent, credential.boundsHash, credential.expiresAt),
+        credential.signature,
+      )
+    ) {
       return [false, "invalid signature"];
     }
   } catch {

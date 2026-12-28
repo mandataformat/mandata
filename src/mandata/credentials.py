@@ -104,8 +104,17 @@ def verify_credential(
     if at > credential.expires_at:
         return False, "credential expired"
     try:
+        # The verifier constructs the classic payload from the fields, rather
+        # than trusting the artifact's own payload construction. For genuine
+        # classic credentials these bytes are identical to credential.payload();
+        # for a foreign artifact type (e.g. a hybrid-profile credential passed
+        # through the classic path) this keeps verification fail-closed,
+        # because the signature was made over a different message.
         VerifyKey(bytes.fromhex(credential.public_key)).verify(
-            credential.payload(), bytes.fromhex(credential.signature)
+            _payload(
+                credential.mandate_id, credential.agent, credential.bounds_hash, credential.expires_at
+            ),
+            bytes.fromhex(credential.signature),
         )
     except (BadSignatureError, ValueError, TypeError):
         return False, "invalid signature"

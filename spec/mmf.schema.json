@@ -2,54 +2,319 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "title": "Mandata Mandate Format v0.3",
   "$defs": {
-    "amount": {"type": "integer", "minimum": 1, "maximum": 9007199254740991},
+    "amount": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 9007199254740991
+    },
     "mandate": {
       "type": "object",
-      "required": ["mandate_id", "principal", "agent", "issued_at", "revoked", "bounds"],
+      "required": [
+        "mandate_id",
+        "principal",
+        "agent",
+        "issued_at",
+        "revoked",
+        "bounds"
+      ],
       "properties": {
-        "mandate_id": {"type": "string"},
-        "principal": {"type": "string"},
-        "agent": {"type": "string"},
-        "issued_at": {"type": "number"},
-        "revoked": {"type": "boolean"},
-        "parent_mandate_id": {"type": ["string", "null"]},
+        "mandate_id": {
+          "type": "string"
+        },
+        "principal": {
+          "type": "string"
+        },
+        "agent": {
+          "type": "string"
+        },
+        "issued_at": {
+          "type": "number"
+        },
+        "revoked": {
+          "type": "boolean"
+        },
+        "parent_mandate_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "bounds": {
           "type": "object",
-          "required": ["max_amount", "currency", "allowed_payees", "expires_in_days", "velocity_limit"],
+          "required": [
+            "max_amount",
+            "currency",
+            "allowed_payees",
+            "expires_in_days",
+            "velocity_limit"
+          ],
           "properties": {
-            "max_amount": {"$ref": "#/$defs/amount"},
-            "currency": {"type": "string", "minLength": 1},
-            "allowed_payees": {"type": "array", "items": {"type": "string", "minLength": 1}},
-            "expires_in_days": {"type": "integer", "minimum": 1},
-            "velocity_limit": {"type": "integer", "minimum": 0},
-            "total_budget": {"oneOf": [{"$ref": "#/$defs/amount"}, {"type": "null"}]},
-            "budget_window_days": {"type": "integer", "minimum": 1, "default": 30},
-            "clamp": {"type": "boolean", "default": false},
-            "merchant_categories": {"type": "array", "items": {"type": "string", "minLength": 1}},
-            "geo_scope": {"type": "array", "items": {"type": "string", "minLength": 1}},
-            "confirm_above": {"oneOf": [{"$ref": "#/$defs/amount"}, {"type": "null"}]},
-            "confirm_new_payee": {"type": "boolean", "default": false},
-            "confirm_unscoped": {"type": "boolean", "default": false},
-            "confirm_ttl_seconds": {"type": "integer", "minimum": 1, "default": 86400},
-            "decay_halflife_days": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]},
-            "revalidate_after_days": {"oneOf": [{"type": "integer", "minimum": 1}, {"type": "null"}]}
+            "max_amount": {
+              "$ref": "#/$defs/amount"
+            },
+            "currency": {
+              "type": "string",
+              "minLength": 1
+            },
+            "allowed_payees": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "expires_in_days": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "velocity_limit": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "total_budget": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/amount"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "budget_window_days": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 30
+            },
+            "clamp": {
+              "type": "boolean",
+              "default": false
+            },
+            "merchant_categories": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "geo_scope": {
+              "type": "array",
+              "items": {
+                "type": "string",
+                "minLength": 1
+              }
+            },
+            "confirm_above": {
+              "oneOf": [
+                {
+                  "$ref": "#/$defs/amount"
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "confirm_new_payee": {
+              "type": "boolean",
+              "default": false
+            },
+            "confirm_unscoped": {
+              "type": "boolean",
+              "default": false
+            },
+            "confirm_ttl_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "default": 86400
+            },
+            "decay_halflife_days": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            },
+            "revalidate_after_days": {
+              "oneOf": [
+                {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                {
+                  "type": "null"
+                }
+              ]
+            }
           }
         }
       }
     },
     "transaction": {
       "type": "object",
-      "required": ["tx_id", "payee", "amount"],
+      "required": [
+        "tx_id",
+        "payee",
+        "amount"
+      ],
       "properties": {
-        "tx_id": {"type": "string", "minLength": 1},
-        "payee": {"type": "string"},
-        "amount": {"$ref": "#/$defs/amount"},
-        "currency": {"type": "string", "minLength": 1},
-        "at": {"type": "number"},
-        "merchant_category": {"type": "string"},
-        "merchant_geo": {"type": "string"},
-        "context_hash": {"type": "string"}
+        "tx_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "payee": {
+          "type": "string"
+        },
+        "amount": {
+          "$ref": "#/$defs/amount"
+        },
+        "currency": {
+          "type": "string",
+          "minLength": 1
+        },
+        "at": {
+          "type": "number"
+        },
+        "merchant_category": {
+          "type": "string"
+        },
+        "merchant_geo": {
+          "type": "string"
+        },
+        "context_hash": {
+          "type": "string"
+        }
       }
+    },
+    "credential": {
+      "type": "object",
+      "required": [
+        "mandate_id",
+        "agent",
+        "bounds_hash",
+        "expires_at",
+        "signature",
+        "public_key"
+      ],
+      "properties": {
+        "mandate_id": {
+          "type": "string"
+        },
+        "agent": {
+          "type": "string"
+        },
+        "bounds_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "expires_at": {
+          "type": "number"
+        },
+        "signature": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{128}$"
+        },
+        "public_key": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        }
+      }
+    },
+    "pq_credential": {
+      "type": "object",
+      "required": [
+        "profile",
+        "mandate_id",
+        "agent",
+        "bounds_hash",
+        "expires_at",
+        "signature",
+        "public_key",
+        "pq_algorithm",
+        "pq_public_key",
+        "pq_signature"
+      ],
+      "properties": {
+        "profile": {
+          "const": "MMF-PQ-HYBRID-1"
+        },
+        "mandate_id": {
+          "type": "string"
+        },
+        "agent": {
+          "type": "string"
+        },
+        "bounds_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "expires_at": {
+          "type": "number"
+        },
+        "signature": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{128}$"
+        },
+        "public_key": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "pq_algorithm": {
+          "const": "ML-DSA-87"
+        },
+        "pq_public_key": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{5184}$"
+        },
+        "pq_signature": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{9254}$"
+        }
+      },
+      "x-maturity": "EXPERIMENTAL"
+    },
+    "pq_checkpoint": {
+      "type": "object",
+      "required": [
+        "profile",
+        "head_hash",
+        "record_count",
+        "timestamp",
+        "pq_algorithm",
+        "pq_public_key",
+        "pq_signature"
+      ],
+      "properties": {
+        "profile": {
+          "const": "MMF-PQ-HYBRID-1"
+        },
+        "head_hash": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{64}$"
+        },
+        "record_count": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "timestamp": {
+          "type": "number"
+        },
+        "pq_algorithm": {
+          "const": "ML-DSA-87"
+        },
+        "pq_public_key": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{5184}$"
+        },
+        "pq_signature": {
+          "type": "string",
+          "pattern": "^[0-9a-f]{9254}$"
+        }
+      },
+      "x-maturity": "EXPERIMENTAL"
     }
   },
   "$ref": "#/$defs/mandate"
