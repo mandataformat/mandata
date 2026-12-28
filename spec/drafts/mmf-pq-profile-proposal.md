@@ -134,6 +134,18 @@ checkpoint whenever the chain head is anchored, and in any case at least every
 with ML-DSA-87. A verifier MUST accept any cadence, since cadence is an
 operator choice and not a conformance requirement.
 
+**DECIDED (checkpoint format, pinned by the reference implementation):** a
+checkpoint is a *separate artifact*, not an evidence record — the chain stays
+byte-identical to the classic profile and no new event type is introduced.
+The signed message is
+`lp_fields("MMF-PQ-HYBRID-1", "checkpoint", head_hash, record_count, timestamp)`
+with `timestamp` rendered by the same canonical-number rule as credentials,
+and ML-DSA-87 is called with the context string `"MMF-PQ-1/checkpoint"`.
+Verification of coverage means recomputing the chain over the first
+`record_count` records and requiring it to end at `head_hash`: history up to
+the checkpoint cannot then be altered, truncated or reordered, regardless of
+what happens to later records.
+
 ### 3.4 Downgrade prevention
 
 The verifier, not the artifact, decides the required profile:

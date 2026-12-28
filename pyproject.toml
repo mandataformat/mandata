@@ -20,6 +20,8 @@ dependencies = ["pynacl>=1.5"]
 
 [project.optional-dependencies]
 dev = ["pytest>=8", "ruff>=0.5"]
+# EXPERIMENTAL MMF-PQ-HYBRID-1: hybrid Ed25519 + ML-DSA-87 signing (mandata.pq)
+pq = ["cryptography>=48"]
 
 [project.urls]
 Homepage = "https://mandataformat.dev"
