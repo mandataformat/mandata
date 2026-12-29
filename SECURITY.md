@@ -5,10 +5,16 @@ credentials, and evidence records, never funds or card data.
 
 ## Supported versions
 
-| Version | Supported |
-|---------|-----------|
-| 0.2.x   | ✅ |
-| 0.1.x   | ❌ |
+Security fixes are applied to the latest published release only. They ship
+as a new patch or minor release on the current line. No fixes are backported
+to earlier releases.
+
+| Version | Security fixes |
+|---------|---------------|
+| Latest published release (currently 0.4.28) | ✅ |
+| Any older release, including earlier 0.4.x | ❌ — upgrade to latest |
+
+If you cannot upgrade and believe you are affected, say so in your report.
 
 ## Reporting a vulnerability
 
@@ -20,7 +26,10 @@ Email **shedrack.aji@doztra.ai** with:
 - steps to reproduce / proof of concept
 - affected version(s)
 
-We aim to acknowledge within 48 hours and provide a remediation timeline within 7 days.
+We aim to acknowledge reports within 48 hours, and to provide an initial
+assessment and a proposed remediation timeline within 7 days. The timeline
+for delivering a fix depends on the severity and complexity of the report
+and is set out in that assessment.
 
 ## Threat model notes
 
