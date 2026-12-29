@@ -22,7 +22,7 @@ from .receipt import render_receipt
 from .revocation import HTTPRegistry, InMemoryRegistry, RevocationRegistry
 from .state import InMemoryStore, SQLiteStore, StateStore, TxRecord
 
-__version__ = "0.4.27"
+__version__ = "0.4.28"
 __all__ = [
     "CHECKS",
     "EVENTS",

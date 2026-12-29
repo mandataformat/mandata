@@ -1,5 +1,13 @@
-## [Unreleased] — [experimental] MMF-PQ-HYBRID-1 reference implementations
+## [0.4.28] — 29 December 2026: verifier hardening; experimental PQ profile
 
+- **Security hardening (both implementations), the driver of this release.**
+  The classic credential verifier now constructs the classic payload from the
+  artifact's fields instead of trusting the artifact's own payload
+  construction. Byte-identical for all classic inputs; a hybrid-shaped
+  artifact passed through the classic verification path now correctly fails
+  closed instead of verifying. Found by the PQ downgrade conformance vectors
+  (PQ-D/PQ-X), not in the wild. All users verifying classic credentials
+  should upgrade.
 - **Experimental.** Opt-in post-quantum signing profile (Ed25519 + ML-DSA-87,
   both required), specified in `spec/drafts/mmf-pq-profile-proposal.md`.
   Nothing changes for the frozen spec, the 110-vector corpus or classic
@@ -20,11 +28,6 @@
   PQ-C04/C05), and frozen cross-verification fixtures `pq-cross-node.json` /
   `pq-cross-python.json` — each implementation verifies the other's hedged
   production signatures in CI.
-- Hardening (both implementations): the classic credential verifier now
-  constructs the classic payload from the artifact's fields instead of
-  trusting the artifact's own payload construction. Byte-identical for all
-  classic inputs; a hybrid artifact passed through the classic path now
-  correctly fails closed, as draft section 4 promises.
 - Benchmarks: `benchmarks/pq_sign_verify.py`.
 
 ## [0.4.27] — documentation refresh, first PQ vector
