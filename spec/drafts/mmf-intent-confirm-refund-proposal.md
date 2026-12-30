@@ -301,6 +301,38 @@ merchant+total only, which is exactly the Portland-Maine hole. Extend:
 - `confirm_unscoped` interacts with AP2's "human present vs absent"
   signal where available
 
+### 2.10 Request identity includes evaluation context
+
+**Status: implemented in the Python reference (unreleased draft);
+`pytest tests/test_request_identity.py` exercises every rule.**
+
+Idempotency identity (§5.3 of the base spec) covers `(mandate_id, payee,
+amount, currency)`. Once scope context can influence a decision, that
+tuple is no longer the whole request: a retry reusing a `tx_id` with the
+same payee/amount/currency but altered or dropped `merchant_category` /
+`merchant_geo` context is a materially different instruction and MUST
+deny as `TX_CONFLICT` rather than replay the original decision. Identity
+is strict in both directions and independent of whether the mandate
+declares scope bounds: the context is part of the payment description a
+decision is about, regardless of whether a particular mandate reads it.
+Denied decisions are equally binding — altering context cannot launder a
+denial into re-evaluation.
+
+The same binding extends to dispatch: `claim()` verifies the instruction
+against the stored scope context exactly as it does the payee tuple, so
+an authorization recorded under one merchant context cannot be dispatched
+under another. `context_hash` remains advisory evidence (§2.7) and is
+deliberately outside request identity; whether instruction binding
+belongs inside identity is a question for the intent-binding layer
+(issues #69-#71), not this rule.
+
+Backwards compatibility: requests that carry no scope context are
+byte-identical in behaviour to v0.3.24 — replay and conflict semantics
+are unchanged on the frozen surface. Stores migrate with nullable
+columns; legacy rows carry NULL context, and a retry that newly adds
+context to such a transaction conflicts, which is the fail-safe
+direction.
+
 ## 3. Conformance vector plan
 
 - Geo/category allow/mismatch/absent-context (V-GEO/CAT/SCOPE set)

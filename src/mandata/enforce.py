@@ -140,7 +140,8 @@ def enforce(
         # plus the request and the cap applied (MMF v0.5 draft §6).
         rec_amount, rec_clamped, rec_requested, rec_cap = stored_amount, False, None, None
         if prior is not None and prior.same_request(
-            mandate.mandate_id, payee, stored_amount, currency
+            mandate.mandate_id, payee, stored_amount, currency,
+            merchant_category=merchant_category, merchant_geo=merchant_geo,
         ):
             prior = ledger.get_tx(tx_id)  # reflect a just-applied TTL void
             check, allowed, status, replayed = prior.check, prior.allowed, prior.status, True
@@ -170,6 +171,8 @@ def enforce(
                     allowed,
                     check,
                     status,
+                    merchant_category=merchant_category,
+                    merchant_geo=merchant_geo,
                 )
             )
         else:
@@ -223,6 +226,8 @@ def enforce(
                     effective_amount=rec_amount if rec_clamped else None,
                     effective_cap=rec_cap,
                     decided_at=at,
+                    merchant_category=merchant_category,
+                    merchant_geo=merchant_geo,
                 )
             )
         record = log.append(
@@ -271,6 +276,8 @@ def claim(
     payee: str,
     amount: int,
     currency: str | None = None,
+    merchant_category: str | None = None,
+    merchant_geo: str | None = None,
     evidence_log: EvidenceLog | None = None,
     store=None,
     at: float | None = None,
@@ -282,8 +289,13 @@ def claim(
 
     Exactly one worker can move a transaction from AUTHORIZED to CLAIMED:
     the transition verifies that the instruction about to be submitted
-    matches the stored request (payee, amount, currency), then claims it in
-    the same serialized step. Concurrent dispatchers cannot both succeed —
+    matches the stored request (payee, amount, currency, and the scope
+    context the decision was made under), then claims it in the same
+    serialized step. Context equality is strict, exactly like the payee
+    binding: an authorization recorded with merchant context cannot be
+    claimed without it or under altered context, because the instruction
+    being dispatched would no longer be the one that was authorized
+    (request identity, issue #74). Concurrent dispatchers cannot both succeed —
     the loser raises ``LifecycleError`` and MUST NOT submit. After a
     successful claim, invoke the rail idempotently on ``tx_id``, then call
     ``settle()`` or ``void()`` with its outcome.
@@ -306,6 +318,7 @@ def claim(
     log = evidence_log or _DEFAULT_LOG
     _check_scalars(
         tx_id=tx_id, payee=payee, currency=currency,
+        merchant_category=merchant_category, merchant_geo=merchant_geo,
         mandate_id=mandate.mandate_id, agent=mandate.agent,
     )
     chain, chain_error = mandate.resolve_chain()
@@ -335,6 +348,15 @@ def claim(
             err = (
                 f"instruction ({payee!r}, {amount!r}, {currency!r}) does not bind to "
                 f"authorized transaction {tx_id} ({tx.payee!r}, {tx.authorized_amount!r}, {tx.currency!r})"
+            )
+            cause = "BINDING"
+        elif (tx.merchant_category, tx.merchant_geo) != (merchant_category, merchant_geo):
+            # Scope context binds at dispatch exactly like the payee tuple:
+            # the rail instruction must be the request that was authorized,
+            # not a re-dressed one (request identity, issue #74).
+            err = (
+                f"instruction context ({merchant_category!r}, {merchant_geo!r}) does not bind to "
+                f"authorized transaction {tx_id} ({tx.merchant_category!r}, {tx.merchant_geo!r})"
             )
             cause = "BINDING"
         else:
