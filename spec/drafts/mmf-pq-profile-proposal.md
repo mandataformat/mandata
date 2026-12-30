@@ -115,6 +115,20 @@ is the main residual risk of profile 1, and the draft states it openly.
   rejects the credential.
 - The credential gains additive fields: `profile`, `pq_algorithm`,
   `pq_public_key`, `pq_signature`. Existing fields keep their meaning.
+- **Trusted-key binding (normative).** The verifier's trust input is the
+  principal's key *pair* — (Ed25519 public key, ML-DSA-87 public key) —
+  supplied out-of-band by the verifier's own configuration. Keys embedded in
+  the artifact are claims, never trust inputs. Before any signature
+  verification, the verifier MUST compare the artifact's `public_key` against
+  the trusted Ed25519 key and its `pq_public_key` against the trusted
+  ML-DSA-87 key, rejecting a mismatch with the distinct reasons
+  `credential signed by unexpected key` and
+  `credential signed by unexpected pq key` respectively. A verifier that
+  omits this comparison accepts any self-consistent credential — including
+  one generated and signed entirely with keys of an attacker's choosing —
+  which is the substitution shape the downgrade rules in 3.4 exist to
+  prevent. The comparison therefore precedes signature verification in the
+  mandated check order, and vectors PQ-K01 and PQ-K02 pin it.
 
 ### 3.3 Evidence under the profile
 
@@ -189,7 +203,10 @@ What this means for the byte-identical claim:
 ### 3.6 Key handling
 
 - A principal holds two keys under this profile. The verifier's trusted-key
-  input becomes a pair (Ed25519 public key, ML-DSA public key).
+  input becomes a pair (Ed25519 public key, ML-DSA-87 public key), supplied
+  out-of-band — the binding requirement in 3.2 is what makes the pair
+  meaningful. An artifact carrying keys other than the trusted pair is
+  rejected before signature verification, however self-consistent it is.
 - The agent never holds signing keys. This is already true of the gate model,
   and the profile does not weaken it.
 
@@ -231,7 +248,7 @@ known-answer vectors must come from a real signer. All vectors use fixed seeds.
 
 | Group | Intent |
 |-------|--------|
-| PQ-K | Key derivation from seed: public key and signature known answers |
+| PQ-K | Key derivation from seed: public key and signature known answers. Trusted-key binding: an artifact carrying a substituted Ed25519 or ML-DSA-87 key is rejected before signature verification, however self-consistent it is |
 | PQ-C | Hybrid credential verifies; each component tampered separately fails |
 | PQ-D | Downgrade: PQ stripped, profile edited, weaker profile declared |
 | PQ-X | Cross-profile replay: classic signature presented as hybrid, and the reverse |

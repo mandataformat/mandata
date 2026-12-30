@@ -188,6 +188,25 @@ def main() -> None:
             "expected": {"valid": valid, "reason": reason},
         }
 
+    # Attacker key substitution artifacts (PQ-K01, PQ-K02). The attacker
+    # generates their own keypairs and signs the CORRECT hybrid payload with
+    # them, so each artifact is fully self-consistent: every embedded
+    # signature verifies against every embedded key. Only the verifier-side
+    # trusted-key comparison can reject them.
+    attacker_ed_key = SigningKey(bytes.fromhex("02" * 32))
+    ATTACKER_PQ_SEED_HEX = "ff" * 32
+    attacker_pq_pk, attacker_pq_sk = ML_DSA_87.key_derive(bytes.fromhex(ATTACKER_PQ_SEED_HEX))
+    attacker_ed_sig = attacker_ed_key.sign(payload).signature.hex()
+    attacker_pq_sig = ML_DSA_87.sign(attacker_pq_sk, payload, ctx=CONTEXT_CREDENTIAL, deterministic=True).hex()
+
+    attacker_pq_artifact = dict(hybrid_artifact)
+    attacker_pq_artifact["pq_public_key"] = attacker_pq_pk.hex()
+    attacker_pq_artifact["pq_signature"] = attacker_pq_sig
+
+    attacker_ed_artifact = dict(hybrid_artifact)
+    attacker_ed_artifact["public_key"] = attacker_ed_key.verify_key.encode().hex()
+    attacker_ed_artifact["signature"] = attacker_ed_sig
+
     stripped = dict(hybrid_artifact)
     stripped["pq_public_key"] = ""
     stripped["pq_signature"] = ""
@@ -250,6 +269,27 @@ def main() -> None:
             "Coexistence control: the classic credential under the default (classic) requirement "
             "MUST verify as before — nothing changes for operators who do not opt in.",
             classic_artifact, "MMF-CLASSIC-1", True, "credential valid",
+        ),
+        policy_entry(
+            "PQ-K01",
+            "Trusted-key binding: the artifact's pq_public_key is an attacker-generated ML-DSA-87 "
+            "key, and its pq_signature is validly made with that key over the correct hybrid "
+            "payload — the artifact is fully self-consistent. The verifier's trusted pair still "
+            "names the principal's key, so the artifact MUST be rejected with reason 'credential "
+            "signed by unexpected pq key' before any signature verification runs (draft 3.2 "
+            "trusted-key binding). A verifier that instead accepts this artifact is accepting any "
+            "self-consistent credential, which is the substitution shape section 3.4 exists to "
+            "prevent.",
+            attacker_pq_artifact, "MMF-PQ-HYBRID-1", False, "credential signed by unexpected pq key",
+        ),
+        policy_entry(
+            "PQ-K02",
+            "Trusted-key binding, classical side: the artifact's public_key and signature are an "
+            "attacker-generated Ed25519 pair, self-consistently signed over the correct hybrid "
+            "payload, while the ML-DSA-87 component is the principal's own and valid. MUST be "
+            "rejected with reason 'credential signed by unexpected key' — the Ed25519 comparison "
+            "precedes the ML-DSA-87 comparison in the mandated order.",
+            attacker_ed_artifact, "MMF-PQ-HYBRID-1", False, "credential signed by unexpected key",
         ),
     ]
 
