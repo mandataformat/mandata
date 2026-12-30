@@ -130,6 +130,26 @@ this order:
    and the newest signal the evidence chain carries for this mandate:
    the chain is durable across restarts while the flag is not, so the
    rewind protection MUST NOT depend on process memory.
+
+**Authenticated recovery.** A chain-carried signal counts only after the
+embedded instruction is authenticated: the artifact must parse, its
+recomputed content id must match both the artifact and the record's
+`reference`, the recomputed artifact digest must match the record's
+`artifact_digest`, and the signature must verify against the verifier-
+pinned principal key. The existence of a cryptographic commitment is not
+the verification of it. A `REVALIDATED` record that fails authentication
+MUST NOT influence any authority decision, and MUST NOT be silently
+treated as absent — the operation fails closed, because silently dropping
+unauthenticatable evidence would let store corruption weaken monotonicity
+to exactly the rewind it exists to prevent. The same recovered signal
+feeds every consumer of renewal state — enforcement staleness, confidence
+decay and dispatch — so a mandate renewed before a restart keeps the
+benefit of that renewal, while forged evidence cannot manufacture it.
+Deployments that pin no principal key cannot apply signed revalidation at
+all, so the absence of a key correctly means there is nothing to recover.
+Key rotation interacts with this rule and is future work: artifacts
+signed under a retired key will fail authentication until the rotation
+profile defines how historical keys remain verifiable.
 7. **Uniqueness.** `revalidation_id` appears in no prior `REVALIDATED`
    record for this mandate — the evidence chain is the replay registry.
    With content-addressed ids, exact re-application is already excluded by

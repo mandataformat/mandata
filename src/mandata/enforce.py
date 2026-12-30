@@ -187,6 +187,7 @@ def enforce(
                 merchant_category,
                 merchant_geo,
                 ledger,
+                log,
             )
             event = "DECISION"
             # A confirm-scoped transaction passed every hard bound but parks
@@ -275,6 +276,7 @@ def claim(
     at: float | None = None,
     clock: Callable[[], float] = time.time,
     registry=None,
+    principal_key: str | None = None,
 ) -> TxRecord:
     """Atomically claim an AUTHORIZED transaction for dispatch (MMF §5.5).
 
@@ -347,11 +349,17 @@ def claim(
                         err = f"{_label(node, mandate)} expired — cannot dispatch"
                         cause = "EXPIRED"
                         break
+            recovered = (
+                _recovered_signals(log, principal_key) if principal_key else {}
+            )
             if err is None:
                 for node in chain:
                     interval = node.bounds.revalidate_after_days
                     if interval is not None and at > (
-                        node.revalidated_at or node.issued_at
+                        max(
+                            node.revalidated_at or node.issued_at,
+                            recovered.get(node.mandate_id, 0.0),
+                        )
                     ) + interval * 86400:
                         err = f"{_label(node, mandate)} requires revalidation — cannot dispatch"
                         cause = "REVALIDATION"
@@ -673,6 +681,73 @@ def _confirm_transition(mandate, tx_id, target, evidence_log, store, at, clock) 
     return tx
 
 
+def _authenticate_evidence_artifact(rec, key: str):
+    """Reconstruct and fully authenticate the signed instruction embedded in
+    a REVALIDATED evidence record. The existence of the artifact commitment
+    is not the verification of it: the embedded artifact must match the
+    record's hashed reference and artifact_digest, and its signature must
+    verify against the verifier-pinned principal key, before anything it
+    says may influence an authority decision. Raises LifecycleError on any
+    failure — unauthenticatable evidence is never silently treated as
+    absent, because the rewind protection would then silently depend on the
+    attacker not corrupting the store."""
+    import json
+
+    from .revalidation import (
+        RevalidationInstruction,
+        artifact_digest_for,
+        revalidation_id_for,
+        verify_revalidation_signature,
+    )
+    try:
+        artifact = json.loads(rec.detail)
+        instr = RevalidationInstruction(
+            revalidation_id=artifact["revalidation_id"],
+            mandate_id=artifact["mandate_id"],
+            principal=artifact["principal"],
+            revalidated_at=float(artifact["revalidated_at"]),
+            instruction_expires_at=float(artifact["instruction_expires_at"]),
+            signature=artifact["signature"],
+        )
+    except (ValueError, KeyError, TypeError) as exc:
+        raise LifecycleError(
+            "unauthenticatable revalidation evidence: unparseable artifact"
+        ) from exc
+    if instr.revalidation_id != revalidation_id_for(
+        instr.mandate_id, instr.principal, instr.revalidated_at,
+        instr.instruction_expires_at,
+    ) or rec.reference != instr.revalidation_id:
+        raise LifecycleError(
+            "unauthenticatable revalidation evidence: id commitment mismatch"
+        )
+    if artifact_digest_for(instr) != rec.artifact_digest:
+        raise LifecycleError(
+            "unauthenticatable revalidation evidence: artifact commitment mismatch"
+        )
+    if not verify_revalidation_signature(instr, key):
+        raise LifecycleError(
+            "unauthenticatable revalidation evidence: invalid signature"
+        )
+    return instr
+
+
+def _recovered_signals(log, key: str) -> dict:
+    """Newest authenticated principal signal per mandate, from the evidence
+    chain — the durable part of revalidation state. Empty when no key is
+    pinned, because no signed revalidation could ever have been applied."""
+    if not key:
+        return {}
+    signals: dict[str, float] = {}
+    for rec in log.records:
+        if rec.event != "REVALIDATED":
+            continue
+        instr = _authenticate_evidence_artifact(rec, key)
+        signals[rec.mandate_id] = max(
+            signals.get(rec.mandate_id, 0.0), instr.revalidated_at
+        )
+    return signals
+
+
 def revalidate(
     mandate: Mandate,
     instruction=None,
@@ -761,12 +836,12 @@ def revalidate(
                 continue
             if getattr(rec, "reference", "") == instruction.revalidation_id:
                 replayed = True
-            try:
-                import json
-                artifact = json.loads(rec.detail)
-                chain_signal = max(chain_signal, float(artifact["revalidated_at"]))
-            except (ValueError, KeyError, TypeError):
-                pass  # pre-ratification prose detail — no parseable artifact
+                continue
+            # every other record's timestamp counts only after the embedded
+            # instruction is authenticated against its commitments and the
+            # pinned key — corruption raises rather than silently vanishing
+            instr = _authenticate_evidence_artifact(rec, expected_public_key)
+            chain_signal = max(chain_signal, instr.revalidated_at)
         # 6. monotonicity
         current_signal = max(mandate.revalidated_at or mandate.issued_at, chain_signal)
         if instruction.revalidated_at <= current_signal:
@@ -973,7 +1048,7 @@ def _spend(node: Mandate, store, at: float, window_days: int | None) -> tuple[in
 
 def _evaluate(
     mandate, chain, payee, amount, currency, at, store, registry, credential, key,
-    merchant_category=None, merchant_geo=None, ledger=None,
+    merchant_category=None, merchant_geo=None, ledger=None, log=None,
 ):
     """Return (allowed, check_id, advisory_detail, effective_amount, effective_cap).
 
@@ -1021,10 +1096,19 @@ def _evaluate(
         if node.is_expired(at):
             return False, "EXPIRED", f"{_label(node, mandate)} expired", None, None
 
+    # Renewal state is recovered from the authenticated evidence chain, not
+    # process memory: after a restart the in-memory flag is gone, and a
+    # mandate renewed before the restart must keep the benefit of that
+    # renewal — while forged evidence raises rather than granting it.
+    recovered = _recovered_signals(log, key) if log is not None else {}
+
     for node in chain:
         interval = node.bounds.revalidate_after_days
         if interval is not None:
-            signal = node.revalidated_at or node.issued_at
+            signal = max(
+                node.revalidated_at or node.issued_at,
+                recovered.get(node.mandate_id, 0.0),
+            )
             if at > signal + interval * 86400:
                 return (
                     False,
@@ -1157,7 +1241,10 @@ def _evaluate(
     eff_confirm_above = b.confirm_above
     decay_periods = 0
     if b.decay_halflife_days is not None and b.confirm_above is not None:
-        signal = mandate.revalidated_at or mandate.issued_at
+        signal = max(
+            mandate.revalidated_at or mandate.issued_at,
+            recovered.get(mandate.mandate_id, 0.0),
+        )
         decay_periods = max(
             0, int((at - signal) // (b.decay_halflife_days * 86400))
         )

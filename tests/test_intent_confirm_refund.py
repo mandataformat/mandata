@@ -664,6 +664,25 @@ class TestSignedRevalidation:
             "ts REAL, prev_hash TEXT, hash TEXT, detail TEXT, reference TEXT, "
             "signature TEXT)"
         )
+        # a genuine legacy row, hash computed by the pre-migration code path:
+        # no digest column anywhere, so the canonical payload cannot include it
+        from mandata.models import EvidenceRecord
+        legacy = EvidenceRecord(
+            mandate_id="m_legacy", agent="agent-1", payee="merchant",
+            amount=1000, currency="USD", allowed=True, check="OK",
+            status="AUTHORIZED", timestamp=T0, prev_hash="0" * 64,
+            detail="legacy decision", tx_id="tx_legacy", event="DECISION",
+        )
+        conn.execute(
+            "INSERT INTO evidence (event, tx_id, mandate_id, agent, payee, "
+            "amount, currency, allowed, check_id, status, ts, prev_hash, hash, "
+            "detail, reference, signature) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (legacy.event, legacy.tx_id, legacy.mandate_id, legacy.agent,
+             legacy.payee, legacy.amount, legacy.currency, int(legacy.allowed),
+             legacy.check, legacy.status, legacy.timestamp, legacy.prev_hash,
+             legacy.hash, legacy.detail, legacy.reference, legacy.signature),
+        )
         conn.commit()
         conn.close()
 
@@ -680,11 +699,122 @@ class TestSignedRevalidation:
 
         store2 = SQLiteStore(db)
         log2 = EvidenceLog(store=store2)
+        reloaded_legacy = next(r for r in log2.records if r.event == "DECISION")
+        assert reloaded_legacy.hash == legacy.hash, (
+            "a pre-migration row must keep its original hash")
+        assert not reloaded_legacy.artifact_digest
         rec = next(r for r in log2.records if r.event == "REVALIDATED")
         assert rec.artifact_digest
         assessor_verify(rec, PRINCIPAL_VK)
         assert log2.verify_chain()
         store2._conn.close()
+
+    def test_forged_evidence_hard_fails_not_silently_ignored(self):
+        # the attack authenticated recovery exists to stop: a REVALIDATED
+        # record whose artifact is well-formed JSON but not signed by the
+        # principal — injected by anyone who can reach the store. It must
+        # neither grant its signal nor vanish silently: it hard-fails.
+        log = EvidenceLog()
+        m = make(revalidate_after_days=7)
+        forged = instruction_for(m, T0 + 100 * DAY, ttl=200 * DAY, seed=ATTACKER_SEED)
+        from mandata.revalidation import artifact_digest_for, instruction_json
+        log.append(
+            mandate_id=m.mandate_id, agent=m.agent, payee="", amount=None,
+            allowed=True, check="REVALIDATED", timestamp=T0 + 100 * DAY,
+            detail=instruction_json(forged), event="REVALIDATED",
+            reference=forged.revalidation_id,
+            artifact_digest=artifact_digest_for(forged),
+        )
+        instr = instruction_for(m, T0 + 8 * DAY, ttl=3 * DAY)
+        with pytest.raises(LifecycleError, match="unauthenticatable"):
+            revalidate(m, instr, expected_public_key=PRINCIPAL_VK,
+                       at=T0 + 8 * DAY + 100, evidence_log=log)
+
+    def test_tampered_detail_detected_through_commitment(self):
+        # the artifact JSON is well-formed and properly signed, but someone
+        # rewrote the embedded timestamp after the fact — the digest
+        # commitment catches what the signature cannot
+        log = EvidenceLog()
+        m = make(revalidate_after_days=7)
+        instr0 = instruction_for(m, T0 + 8 * DAY)
+        revalidate(m, instr0, expected_public_key=PRINCIPAL_VK,
+                   at=T0 + 8 * DAY, evidence_log=log)
+        import json as _json
+        rec = log.records[-1]
+        artifact = _json.loads(rec.detail)
+        artifact["revalidated_at"] = artifact["revalidated_at"] + 10 * DAY
+        log.records[-1] = dataclasses.replace(rec, detail=_json.dumps(artifact))
+        instr = instruction_for(m, T0 + 12 * DAY, ttl=3 * DAY)
+        with pytest.raises(LifecycleError, match="unauthenticatable"):
+            revalidate(m, instr, expected_public_key=PRINCIPAL_VK,
+                       at=T0 + 12 * DAY, evidence_log=log)
+
+    def test_sqlite_restart_rewind_rejected_and_renewal_survives(self, tmp_path):
+        # the full operational cycle: revalidate, close the database,
+        # restart into fresh objects, and both halves of the protection
+        # hold — rewind rejected, legitimate renewal benefit retained
+        from mandata.state import SQLiteStore
+        db = tmp_path / "restart.db"
+        store = SQLiteStore(db)
+        log = EvidenceLog(store=store)
+        m = make(revalidate_after_days=7, confirm_above=10000,
+                 decay_halflife_days=7)
+        revalidate(m, instruction_for(m, T0 + 10 * DAY),
+                   expected_public_key=PRINCIPAL_VK, at=T0 + 10 * DAY,
+                   evidence_log=log)
+        store._conn.close()
+
+        # restart: fresh store, fresh log, fresh mandate object
+        store2 = SQLiteStore(db)
+        log2 = EvidenceLog(store=store2)
+        m2 = make(revalidate_after_days=7, confirm_above=10000,
+                  decay_halflife_days=7)
+        m2.mandate_id = m.mandate_id
+        assert m2.revalidated_at is None
+
+        # rewind: an older instruction must still fail monotonicity
+        older = instruction_for(m2, T0 + 9 * DAY, ttl=3 * DAY)
+        with pytest.raises(LifecycleError, match="not newer"):
+            revalidate(m2, older, expected_public_key=PRINCIPAL_VK,
+                       at=T0 + 10 * DAY, evidence_log=log2)
+
+        # renewal benefit: at T0+14d the issue-time signal would be two
+        # halflifes decayed (threshold 2500), but the recovered renewal at
+        # T0+8d is under one halflife — a 6000-unit request parks on the
+        # former and clears on the latter
+        from mandata.credentials import issue_credential
+        cred = issue_credential(m2, _SK(PRINCIPAL_SEED))
+        decision = enforce(m2, "merchant", 6000, "USD", at=T0 + 14 * DAY,
+                           evidence_log=log2, tx_id="after-restart",
+                           credential=cred, principal_key=PRINCIPAL_VK)
+        assert decision.allowed, (
+            f"renewed mandate lost its renewal across restart: {decision.reason}")
+        store2._conn.close()
+
+    def test_enforcement_rejects_forged_chain_signal(self, tmp_path):
+        # enforcement must not benefit from a forged far-future signal:
+        # undecayed authority cannot be bought by writing to the store
+        from mandata.state import SQLiteStore
+        db = tmp_path / "forged.db"
+        store = SQLiteStore(db)
+        log = EvidenceLog(store=store)
+        m = make(confirm_above=10000, decay_halflife_days=7)
+        forged = instruction_for(m, T0 + 100 * DAY, ttl=200 * DAY, seed=ATTACKER_SEED)
+        from mandata.revalidation import artifact_digest_for, instruction_json
+        log.append(
+            mandate_id=m.mandate_id, agent=m.agent, payee="", amount=None,
+            allowed=True, check="REVALIDATED", timestamp=T0,
+            detail=instruction_json(forged), event="REVALIDATED",
+            reference=forged.revalidation_id,
+            artifact_digest=artifact_digest_for(forged),
+        )
+        from mandata.credentials import issue_credential
+        cred = issue_credential(m, _SK(PRINCIPAL_SEED))
+        with pytest.raises(LifecycleError, match="unauthenticatable"):
+            enforce(m, "merchant", 6000, "USD", at=T0 + 28 * DAY,
+                    evidence_log=log, tx_id="forged-benefit",
+                    credential=cred, principal_key=PRINCIPAL_VK)
+        store._conn.close()
 
     def test_revoke_first_revalidation_rejected(self):
         # deterministic linearisation, direction one: revocation enters its
