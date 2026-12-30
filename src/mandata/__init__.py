@@ -26,7 +26,7 @@ from .revalidation import (
 from .revocation import HTTPRegistry, InMemoryRegistry, RevocationRegistry
 from .state import InMemoryStore, SQLiteStore, StateStore, TxRecord
 
-__version__ = "0.4.28"
+__version__ = "0.4.30"
 __all__ = [
     "CHECKS",
     "EVENTS",

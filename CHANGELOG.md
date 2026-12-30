@@ -1,3 +1,22 @@
+## [0.4.30] — 30 December 2026: version-surface correctness patch
+
+- **Corrective patch release — `mandata.__version__` now reports the release
+  it ships in.** v0.4.29 published with the package-level version string still
+  reading "0.4.28" while `pyproject.toml` declared 0.4.29: a consumer or
+  conformance harness pinning the implementation by importing the package -
+  the obvious way to pin it - recorded the previous release while running the
+  new code. Found and reported by independent external review (Clearance),
+  in the same defect class as the canonicalisation fault: a record disagreeing
+  with the fact.
+- **Regression guard added.** `tests/test_version_sync.py` fails if the
+  imported version, `pyproject.toml`, the TypeScript package version and the
+  changelog ever disagree again.
+- **Release pipeline hardened.** The PyPI publish workflow now runs the full
+  test suite before building; a tree that fails tests cannot publish.
+- No behavioural changes to enforcement, evidence or verification. v0.4.29's
+  retest result (44/44 cases matched at 3210e8bb, independently confirmed)
+  is unaffected: the defect was metadata, not logic.
+
 ## [0.4.29] — 30 December 2026: canonicalisation correctness patch
 
 - **Corrective patch release — canonical number rendering is now independent
