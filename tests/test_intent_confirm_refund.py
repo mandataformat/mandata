@@ -392,6 +392,66 @@ class TestSignedRevalidation:
             revalidate(m, None, expected_public_key=PRINCIPAL_VK, at=T0)
 
 
+class TestRevalidationConcurrency:
+    """The uniqueness scan, the state update and the evidence record must be
+    atomic: otherwise simultaneous requests can pass the scan before either
+    records, and two valid instructions can apply out of order."""
+
+    def test_same_instruction_race_exactly_one_wins(self):
+        import threading
+        for _ in range(20):
+            log = EvidenceLog()
+            m = make(revalidate_after_days=7)
+            instr = instruction_for(m, T0 + 8 * DAY)
+            barrier = threading.Barrier(8)
+            outcomes = []
+
+            def racer():
+                barrier.wait()
+                try:
+                    revalidate(m, instr, expected_public_key=PRINCIPAL_VK,
+                               at=T0 + 8 * DAY, evidence_log=log)
+                    outcomes.append("ok")
+                except LifecycleError:
+                    outcomes.append("rejected")
+
+            threads = [threading.Thread(target=racer) for _ in range(8)]
+            for t in threads: t.start()
+            for t in threads: t.join()
+            assert outcomes.count("ok") == 1, outcomes
+            assert outcomes.count("rejected") == 7
+            records = [r for r in log.records if r.event == "REVALIDATED"]
+            assert len(records) == 1
+
+    def test_rewind_race_newer_state_always_wins(self):
+        # Two different valid instructions race: the older must NEVER
+        # overwrite the newer state, regardless of completion order.
+        import threading
+        for _ in range(20):
+            log = EvidenceLog()
+            m = make(revalidate_after_days=7)
+            t = T0 + 8 * DAY
+            older = instruction_for(m, t + 1000)
+            newer = instruction_for(m, t + 2000)
+            barrier = threading.Barrier(2)
+
+            def apply_instr(instr):
+                barrier.wait()
+                try:
+                    revalidate(m, instr, expected_public_key=PRINCIPAL_VK,
+                               at=t + 2000, evidence_log=log)
+                except LifecycleError:
+                    pass
+
+            # older starts first so it often acquires the lock first; the
+            # invariant must hold either way
+            t1 = threading.Thread(target=apply_instr, args=(older,))
+            t2 = threading.Thread(target=apply_instr, args=(newer,))
+            t1.start(); t2.start(); t1.join(); t2.join()
+            assert m.revalidated_at == t + 2000, (
+                f"rewind through race: state {m.revalidated_at}, expected {t + 2000}")
+
+
 class TestRefundDispute:
     def _settled(self, m, log=None):
         enforce(m, "merchant", 50_000, "USD", at=T0, tx_id="t1", evidence_log=log)

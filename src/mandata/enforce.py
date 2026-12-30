@@ -724,13 +724,16 @@ def revalidate(
     # 5. freshness
     if now > instruction.instruction_expires_at:
         raise LifecycleError("revalidation instruction expired")
-    # 6. monotonicity
-    current_signal = mandate.revalidated_at or mandate.issued_at
-    if instruction.revalidated_at <= current_signal:
-        raise LifecycleError("revalidation not newer than current signal")
-
+    # Check 6 is state-dependent, so it must be evaluated inside the lock:
+    # read outside, two different valid instructions could both pass against
+    # the same stale signal and the LAST writer would win rather than the
+    # NEWER one — the rewind attack succeeding through a race.
     log = evidence_log or _DEFAULT_LOG
     with mandate._lock:
+        # 6. monotonicity
+        current_signal = mandate.revalidated_at or mandate.issued_at
+        if instruction.revalidated_at <= current_signal:
+            raise LifecycleError("revalidation not newer than current signal")
         # 7. uniqueness — the evidence chain is the replay registry
         for rec in log.records:
             if (
