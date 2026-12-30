@@ -69,6 +69,7 @@ class EvidenceLog:
         clamped: bool = False,
         requested_amount: int | None = None,
         effective_cap: int | None = None,
+        artifact_digest: str = "",
     ) -> EvidenceRecord:
         if event not in EVENTS:
             raise ValueError(f"unknown evidence event {event!r}")
@@ -91,6 +92,7 @@ class EvidenceLog:
                 clamped=clamped,
                 requested_amount=requested_amount,
                 effective_cap=effective_cap,
+                artifact_digest=artifact_digest,
             )
             if self._signing_key is not None:
                 sig = self._signing_key.sign(record.hash.encode()).signature.hex()

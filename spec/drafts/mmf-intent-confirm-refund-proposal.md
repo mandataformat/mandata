@@ -100,7 +100,7 @@ lp_fields("MMF-REVALIDATION-1", revalidation_id, mandate_id, principal,
 
 | Field | Meaning |
 |---|---|
-| `revalidation_id` | content-addressed identifier: `rv_` + the first 32 hex chars of SHA-256 over `lp_fields("MMF-REVALIDATION-1", mandate_id, principal, revalidated_at, instruction_expires_at)`. Because the id is a digest of everything the instruction asserts, the evidence chain's hashed `reference` field commits to the content of what was authorised — not to a random nonce. The signature is excluded from the digest because Ed25519 is deterministic: exactly one valid signature exists per key and message, so binding the content binds the signature |
+| `revalidation_id` | content-addressed identifier: `rv_` + the full SHA-256 hex of `lp_fields("MMF-REVALIDATION-1", mandate_id, principal, revalidated_at, instruction_expires_at)`. Because the id is a digest of everything the instruction asserts, the evidence chain's hashed `reference` field commits to the content of what was authorised — not to a random nonce. The signature is deliberately excluded from the id digest: the id identifies the authorised content, while the artifact commitment below binds the complete signed instruction. These are distinct properties, and neither relies on signature uniqueness — deterministic signing describes how a conforming signer behaves, not what a verifier can establish about a presented signature |
 | `mandate_id` | the mandate this instruction renews — message binding. Mandates are immutable artifacts, so the identifier pins the version: any change of terms is a reissuance under a new id, never an edit in place |
 | `principal` | MUST equal `mandate.principal` |
 | `revalidated_at` | the fresh principal-signal time, chosen at signing |
@@ -142,20 +142,32 @@ pass monotonicity against the same stale signal, the last writer winning
 rather than the newer one. The linearisation point of a revalidation is
 inside the critical section: a revocation observed there rejects; one
 landing after applies to an already-renewed mandate, which is the correct
-ordering. The evidence append MUST precede the state update, so a
+ordering. `revoke()` itself MUST be synchronised on the same lock, so
+revocation and revalidation serialise in a total order rather than merely
+racing an unsynchronised flag write; whichever enters its critical section
+first linearises first. The evidence append MUST precede the state update, so a
 persistence failure leaves nothing applied — the reverse order could renew
 the mandate with no record of who authorised it, the exact gap this design
 exists to close.
 
-The `REVALIDATED` evidence record binds the authorisation verifiably:
-`reference` carries the content-addressed `revalidation_id` (hashed into the
-chain), and the advisory `detail` carries the complete signed instruction as
-canonical JSON — sorted keys, numbers in canonical form. Because Ed25519 is
-deterministic and the id digests the content, an assessor needs nothing
-outside the chain: parse the artifact, recompute the id and compare against
-`reference`, verify the signature over the canonical payload against the
-pinned principal key. The chain then establishes *who authorised the
-renewal, at what principal-signed time* — not merely that renewal occurred.
+The `REVALIDATED` evidence record binds the authorisation verifiably, in
+two parts. `reference` carries the content-addressed `revalidation_id`, and
+the record's `artifact_digest` carries the full SHA-256 of the complete
+canonical signed instruction — `lp_fields("MMF-REVALIDATION-1",
+revalidation_id, mandate_id, principal, revalidated_at,
+instruction_expires_at, signature)`. Both are hashed into the record, so the
+chain commits byte-for-byte to the artifact as presented: replacing any bit
+of it, content or signature, is detectable regardless of how the signature
+was produced. The advisory `detail` carries the complete signed instruction
+as canonical JSON (sorted keys, numbers in canonical form), so an assessor
+needs nothing outside the chain: parse the artifact, recompute the id and
+the artifact digest and compare both against the record, then verify the
+signature over the canonical payload against the pinned principal key. The
+chain then establishes *who authorised the renewal, at what
+principal-signed time* — not merely that renewal occurred. The assessor
+still needs the trusted principal key and an authenticated chain head from
+independent sources; the evidence binds the artifact, it does not conjure
+the trust anchors.
 
 The same caller-anonymity argument applies to every principal-side act
 in this draft — `confirm()` and `reject()` append evidence *naming* the

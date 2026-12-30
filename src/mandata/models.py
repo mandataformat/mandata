@@ -276,7 +276,11 @@ class Mandate:
         return out, None
 
     def revoke(self) -> None:
-        self.revoked = True
+        # Synchronised on the same lock as every state-dependent enforcement
+        # check, so revocation and revalidation serialise in a total order:
+        # whichever enters its critical section first linearises first.
+        with self._lock:
+            self.revoked = True
 
     def record(self, at: float, amount: int, tx_id: str | None = None) -> None:
         self._state.record(self.mandate_id, at, amount, tx_id or uuid.uuid4().hex)
@@ -365,6 +369,11 @@ class EvidenceRecord:
     clamped: bool = False
     requested_amount: int | None = None
     effective_cap: int | None = None
+    # Intent/confirm draft: set on a REVALIDATED record — the full SHA-256
+    # commitment to the complete canonical signed instruction. Hashed into
+    # the record, so the chain commits byte-for-byte to the artifact as
+    # presented; "" on every other record, which serialise identically.
+    artifact_digest: str = ""
 
     @property
     def reason(self) -> str:
@@ -409,6 +418,8 @@ class EvidenceRecord:
         # so every existing record hash stays byte-identical.
         if self.clamped:
             fields += ["true", str(self.requested_amount), str(self.effective_cap)]
+        if self.artifact_digest:
+            fields.append(self.artifact_digest)
         fields.append(self.prev_hash)
         return lp_fields(*fields)
 

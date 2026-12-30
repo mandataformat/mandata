@@ -767,7 +767,7 @@ def revalidate(
         # no authority is silently extended without its record. The reverse
         # order could leave the mandate renewed with no evidence of who
         # authorised it — the exact gap this design exists to close.
-        from .revalidation import instruction_json
+        from .revalidation import artifact_digest_for, instruction_json
         log.append(
             mandate_id=mandate.mandate_id,
             agent=mandate.agent,
@@ -782,6 +782,7 @@ def revalidate(
             currency="",
             status="",
             reference=instruction.revalidation_id,
+            artifact_digest=artifact_digest_for(instruction),
         )
         mandate.revalidated_at = instruction.revalidated_at
 

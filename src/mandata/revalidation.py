@@ -37,8 +37,9 @@ def revalidation_id_for(
     of everything the instruction asserts, so the evidence chain's hashed
     ``reference`` field commits to the instruction's content — not to a
     random nonce that says nothing about it. The signature is excluded from
-    the digest because Ed25519 is deterministic: exactly one valid signature
-    exists per key and message, so binding the content binds the signature.
+    the digest: the id identifies the authorised content, while a separate
+    artifact commitment binds the complete signed instruction — two distinct
+    properties, neither relying on signature uniqueness.
     """
     digest = hashlib.sha256(
         lp_fields(
@@ -49,7 +50,7 @@ def revalidation_id_for(
             canonical_number(instruction_expires_at),
         ).encode()
     ).hexdigest()
-    return "rv_" + digest[:32]
+    return "rv_" + digest
 
 
 def revalidation_payload(
@@ -123,6 +124,27 @@ def sign_revalidation(
         instruction_expires_at=instruction_expires_at,
         signature=sig,
     )
+
+
+def artifact_digest_for(instruction: RevalidationInstruction) -> str:
+    """Full SHA-256 commitment to the complete canonical signed instruction —
+    every content field plus the signature itself. This is the evidence
+    commitment carried in the REVALIDATED record's hashed payload. It does
+    not rely on any signature-uniqueness property: the chain commits
+    byte-for-byte to the artifact as presented, so replacing any bit of it —
+    content or signature — is detectable regardless of how the signature
+    was produced."""
+    return hashlib.sha256(
+        lp_fields(
+            PROFILE_REVALIDATION,
+            instruction.revalidation_id,
+            instruction.mandate_id,
+            instruction.principal,
+            canonical_number(instruction.revalidated_at),
+            canonical_number(instruction.instruction_expires_at),
+            instruction.signature,
+        ).encode()
+    ).hexdigest()
 
 
 def instruction_json(instruction: RevalidationInstruction) -> str:

@@ -1,6 +1,8 @@
 """MMF intent/confirm/refund draft — scope bounds, CONFIRM verdict,
 revalidation, post-settlement reversals and receipts."""
 
+import dataclasses
+
 import pytest
 
 from mandata import (
@@ -278,6 +280,89 @@ class TestRevalidate:
             apply(m, instruction_for(m, T0), at=T0)
 
 
+class OrchestratedLock:
+    """Test double replacing a mandate lock: acquire() blocks each caller at
+    a per-thread gate until the test releases it, so the ordering of
+    concurrent critical sections is chosen deterministically rather than
+    left to the scheduler."""
+
+    def __init__(self):
+        import threading
+        self._real = threading.Lock()
+        self._slots = {}
+        self._reg = threading.Lock()
+
+    def acquire(self):
+        import threading
+        ident = threading.get_ident()
+        with self._reg:
+            self._slots.setdefault(ident, [threading.Event(), threading.Event(),
+                                           threading.current_thread().name])
+        arrived, go, _ = self._slots[ident]
+        arrived.set()
+        assert go.wait(timeout=5), "orchestration deadlock"
+        return self._real.acquire()
+
+    def release(self):
+        self._real.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.release()
+
+    def wait_for_arrivals(self, count):
+        import time as _time
+        deadline = _time.time() + 5
+        while len(self._slots) < count:
+            assert _time.time() < deadline, "racers never arrived"
+            _time.sleep(0.001)
+
+    def release_named(self, name):
+        for arrived, go, slot_name in self._slots.values():
+            if slot_name == name:
+                go.set()
+                return
+        raise AssertionError(f"no racer named {name}")
+
+
+def assessor_verify(rec, principal_vk):
+    """The independent-assessor procedure: verify a revalidation using ONLY
+    what the evidence chain carries plus the verifier-pinned principal key.
+    Nothing in memory, nothing from the gate operator."""
+    import json
+
+    from mandata.revalidation import (
+        RevalidationInstruction,
+        artifact_digest_for,
+        revalidation_id_for,
+        verify_revalidation_signature,
+    )
+    artifact = json.loads(rec.detail)
+    reconstructed = RevalidationInstruction(
+        revalidation_id=artifact["revalidation_id"],
+        mandate_id=artifact["mandate_id"],
+        principal=artifact["principal"],
+        revalidated_at=float(artifact["revalidated_at"]),
+        instruction_expires_at=float(artifact["instruction_expires_at"]),
+        signature=artifact["signature"],
+    )
+    # the id commits to the content; reference commits the chain to the id
+    assert reconstructed.revalidation_id == revalidation_id_for(
+        reconstructed.mandate_id, reconstructed.principal,
+        reconstructed.revalidated_at, reconstructed.instruction_expires_at,
+    ), "id does not commit to the artifact content"
+    assert rec.reference == reconstructed.revalidation_id
+    # the full commitment binds every bit of the artifact as presented
+    assert rec.artifact_digest == artifact_digest_for(reconstructed)
+    assert len(rec.artifact_digest) == 64, "full SHA-256, untruncated"
+    # and the signature on the RECONSTRUCTED artifact verifies
+    assert verify_revalidation_signature(reconstructed, principal_vk)
+    return reconstructed
+
+
 class TestSignedRevalidation:
     """Draft 2.3.1: the seven verification rules, in order, plus the attack
     shapes they exist to stop. Every rejection must leave NO evidence and
@@ -293,15 +378,7 @@ class TestSignedRevalidation:
         rec = log.records[-1]
         assert rec.event == "REVALIDATED"
         assert rec.reference == instr.revalidation_id
-        # the chain carries the complete signed instruction: an assessor can
-        # verify the authorisation from the evidence alone
-        import json
-        artifact = json.loads(rec.detail)
-        assert artifact["signature"] == instr.signature
-        assert artifact["revalidated_at"] == instr.revalidated_at
-        assert artifact["revalidation_id"] == instr.revalidation_id
-        from mandata.revalidation import verify_revalidation_signature
-        assert verify_revalidation_signature(instr, PRINCIPAL_VK)
+        assessor_verify(rec, PRINCIPAL_VK)
 
     def test_agent_cannot_revalidate_itself(self):
         # The attack the design exists to stop: the constrained party signs
@@ -417,6 +494,60 @@ class TestSignedRevalidation:
         with pytest.raises(LifecycleError, match="principal-signed"):
             revalidate(m, None, expected_public_key=PRINCIPAL_VK, at=T0)
 
+    def test_assessor_rejects_modified_artifact_signature(self):
+        log = EvidenceLog()
+        m = make(revalidate_after_days=7)
+        revalidate(m, instruction_for(m, T0 + 8 * DAY),
+                   expected_public_key=PRINCIPAL_VK, at=T0 + 8 * DAY,
+                   evidence_log=log)
+        import json
+        rec = log.records[-1]
+        artifact = json.loads(rec.detail)
+        artifact["signature"] = "00" + artifact["signature"][2:]
+        rec = dataclasses.replace(rec, detail=json.dumps(artifact))
+        from mandata.revalidation import RevalidationInstruction, verify_revalidation_signature
+        reconstructed = RevalidationInstruction(
+            revalidation_id=artifact["revalidation_id"],
+            mandate_id=artifact["mandate_id"],
+            principal=artifact["principal"],
+            revalidated_at=float(artifact["revalidated_at"]),
+            instruction_expires_at=float(artifact["instruction_expires_at"]),
+            signature=artifact["signature"],
+        )
+        assert not verify_revalidation_signature(reconstructed, PRINCIPAL_VK)
+        # and the modified artifact no longer matches the chain commitment
+        from mandata.revalidation import artifact_digest_for
+        assert artifact_digest_for(reconstructed) != rec.artifact_digest
+
+    def test_assessor_rejects_modified_artifact_content(self):
+        log = EvidenceLog()
+        m = make(revalidate_after_days=7)
+        revalidate(m, instruction_for(m, T0 + 8 * DAY),
+                   expected_public_key=PRINCIPAL_VK, at=T0 + 8 * DAY,
+                   evidence_log=log)
+        import json
+        artifact = json.loads(log.records[-1].detail)
+        artifact["revalidated_at"] = artifact["revalidated_at"] + 3600
+        from mandata.revalidation import revalidation_id_for
+        recomputed = revalidation_id_for(
+            artifact["mandate_id"], artifact["principal"],
+            float(artifact["revalidated_at"]),
+            float(artifact["instruction_expires_at"]),
+        )
+        assert recomputed != artifact["revalidation_id"], (
+            "modified content must break the id commitment")
+
+    def test_assessor_rejects_missing_artifact(self):
+        log = EvidenceLog()
+        m = make(revalidate_after_days=7)
+        revalidate(m, instruction_for(m, T0 + 8 * DAY),
+                   expected_public_key=PRINCIPAL_VK, at=T0 + 8 * DAY,
+                   evidence_log=log)
+        rec = dataclasses.replace(log.records[-1], detail="")
+        import json as _json
+        with pytest.raises(_json.JSONDecodeError):
+            assessor_verify(rec, PRINCIPAL_VK)
+
     def test_failed_evidence_append_leaves_nothing_applied(self):
         # failure atomicity: evidence is appended BEFORE the state update, so
         # a persistence failure cannot leave the mandate silently renewed
@@ -437,6 +568,79 @@ class TestSignedRevalidation:
         assert not log.records
         log.append = original_append
 
+    def test_revoke_first_revalidation_rejected(self):
+        # deterministic linearisation, direction one: revocation enters its
+        # critical section first, so the revalidation observes the revoked
+        # state inside the lock and rejects — no evidence, no renewal.
+        import threading
+        log = EvidenceLog()
+        m = make(revalidate_after_days=7)
+        t = T0 + 8 * DAY
+        instr = instruction_for(m, t)
+        gate = OrchestratedLock()
+        m._lock = gate
+        outcomes = {}
+
+        def revoker():
+            threading.current_thread().name = "revoker"
+            m.revoke()
+            outcomes["revoked"] = True
+
+        def revalidator():
+            threading.current_thread().name = "revalidator"
+            try:
+                revalidate(m, instr, expected_public_key=PRINCIPAL_VK,
+                           at=t, evidence_log=log)
+                outcomes["revalidated"] = True
+            except LifecycleError as e:
+                outcomes["revalidation_error"] = str(e)
+
+        t1 = threading.Thread(target=revoker)
+        t2 = threading.Thread(target=revalidator)
+        t1.start(); t2.start()
+        gate.wait_for_arrivals(2)
+        gate.release_named("revoker")
+        t1.join(timeout=5)
+        gate.release_named("revalidator")
+        t2.join(timeout=5)
+        assert outcomes.get("revoked") is True
+        assert "mandate revoked" in outcomes.get("revalidation_error", "")
+        assert m.revalidated_at is None
+        assert not [r for r in log.records if r.event == "REVALIDATED"]
+
+    def test_revalidate_first_then_revocation_applies_to_renewed_mandate(self):
+        # direction two: the revalidation linearises first and succeeds;
+        # the revocation then applies to an already-renewed mandate. Both
+        # outcomes are correct — the ordering, not the scheduler, decides.
+        import threading
+        log = EvidenceLog()
+        m = make(revalidate_after_days=7)
+        t = T0 + 8 * DAY
+        instr = instruction_for(m, t)
+        gate = OrchestratedLock()
+        m._lock = gate
+
+        def revalidator():
+            threading.current_thread().name = "revalidator"
+            revalidate(m, instr, expected_public_key=PRINCIPAL_VK,
+                       at=t, evidence_log=log)
+
+        def revoker():
+            threading.current_thread().name = "revoker"
+            m.revoke()
+
+        t1 = threading.Thread(target=revalidator)
+        t2 = threading.Thread(target=revoker)
+        t1.start(); t2.start()
+        gate.wait_for_arrivals(2)
+        gate.release_named("revalidator")
+        t1.join(timeout=5)
+        gate.release_named("revoker")
+        t2.join(timeout=5)
+        assert m.revalidated_at == t, "revalidation linearised first"
+        assert m.revoked is True, "revocation then applied"
+        assert len([r for r in log.records if r.event == "REVALIDATED"]) == 1
+
     def test_deterministic_rewind_ordering(self):
         # The controlled reproduction the barrier test cannot guarantee under
         # the GIL: an orchestrated lock holds BOTH racers at acquisition until
@@ -446,36 +650,6 @@ class TestSignedRevalidation:
         # applies last and the state rewinds, failing this test; against the
         # corrected ordering the in-lock re-evaluation rejects it.
         import threading
-
-        class OrchestratedLock:
-            def __init__(self):
-                self._real = threading.Lock()
-                self._slots = {}
-                self._reg = threading.Lock()
-
-            def slot(self, name):
-                with self._reg:
-                    return self._slots[name]
-
-            def acquire(self):
-                ident = threading.get_ident()
-                with self._reg:
-                    self._slots.setdefault(ident, [threading.Event(), threading.Event(),
-                                                   threading.current_thread().name])
-                arrived, go, _ = self._slots[ident]
-                arrived.set()
-                assert go.wait(timeout=5), "orchestration deadlock"
-                return self._real.acquire()
-
-            def release(self):
-                self._real.release()
-
-            def __enter__(self):
-                self.acquire()
-                return self
-
-            def __exit__(self, *exc):
-                self.release()
 
         log = EvidenceLog()
         m = make(revalidate_after_days=7)
@@ -498,15 +672,10 @@ class TestSignedRevalidation:
         t_old.start(); t_new.start()
         # wait until both racers have arrived at the lock — every pre-lock
         # check complete on both sides — then release newer first
-        import time as _time
-        deadline = _time.time() + 5
-        while len(gate._slots) < 2:
-            assert _time.time() < deadline, "racers never arrived"
-            _time.sleep(0.001)
-        slots_by_name = {v[2]: v for v in gate._slots.values()}
-        slots_by_name["newer"][1].set()
+        gate.wait_for_arrivals(2)
+        gate.release_named("newer")
         t_new.join(timeout=5)
-        slots_by_name["older"][1].set()
+        gate.release_named("older")
         t_old.join(timeout=5)
         assert m.revalidated_at == t + 2000, (
             f"deterministic rewind: state {m.revalidated_at}, expected {t + 2000}")
