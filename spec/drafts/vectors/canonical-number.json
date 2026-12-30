@@ -130,5 +130,11 @@
   "input": "-1e-7",
   "expected": "-0.0000001",
   "note": "negative exponent expansion"
+ },
+ {
+  "id": "CN23",
+  "input": "1000000000000000128",
+  "expected": "1000000000000000100",
+  "note": "large exactly-representable integer \u2014 the exact decimal digits (\u2026128) differ from the shortest round-trip rendering (\u2026100) because both parse to the identical binary64 value. The canonical form is shortest round-trip: a property of the double value, not of the input's lexical exactness or the caller's numeric type"
  }
 ]

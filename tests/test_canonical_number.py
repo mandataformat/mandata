@@ -100,6 +100,25 @@ def test_integer_domain_is_the_double_domain():
             canonical_number(x)
 
 
+def test_int_and_float_inputs_render_identically():
+    """The canonical form is a property of the binary64 VALUE, not of which
+    Python type the caller passed: 1000000000000000128 as int and as float
+    are the identical double and must produce identical bytes — str(x) would
+    render the exact integer digits where shortest round-trip renders …100."""
+    x = 1000000000000000128
+    assert canonical_number(x) == canonical_number(float(x)) == "1000000000000000100"
+    # the agreement is uniform, not specific to the reviewed value: sweep
+    # exactly-representable integers across the exponent range
+    import random
+    random.seed(7)
+    for _ in range(300):
+        v = random.randint(-(2**53), 2**53)
+        assert canonical_number(v) == canonical_number(float(v))
+    # integer-valued floats in the fractional range likewise agree
+    for v in (2.0, 100.0, -7.0, 1700000000.0):
+        assert canonical_number(int(v)) == canonical_number(v)
+
+
 def test_v0428_defect_would_have_been_caught():
     """Mutation verification for the regression test itself: the old
     Decimal-based implementation MUST fail the invariance test — otherwise

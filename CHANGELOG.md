@@ -1,3 +1,44 @@
+## [0.4.29] — 30 December 2026: canonicalisation correctness patch
+
+- **Corrective patch release — canonical number rendering is now independent
+  of ambient decimal precision (both the defect and this fix verified by
+  independent external review).** All releases since v0.3.0 rendered
+  canonical numbers through `Decimal.normalize()`, which rounds to the
+  *ambient* decimal-context precision of the host application. An
+  application that changed `decimal.getcontext().prec` for its own
+  arithmetic — accounting software is the realistic case — silently altered
+  every canonical rendering Mandata produced: the same timestamp yielded
+  `1798600000.1234567` at the default precision and `1798600000.12` at
+  precision 12, so signatures and evidence hashes produced in one
+  environment could fail verification in another. The implementation is now
+  pure string manipulation over the shortest-round-trip representation —
+  the identical algorithm in both reference implementations — and depends
+  only on the input value.
+- **Compatibility, stated precisely.** Under Python's default decimal
+  precision the corrected output is byte-identical to the previous output
+  across 6,529 differential test values, so artifacts produced under the
+  default precision are unaffected. Artifacts produced in environments that
+  *did* alter the decimal precision may contain renderings the corrected
+  implementation will not reproduce; such artifacts are not rewritten —
+  historical evidence chains and signatures retain their original bytes and
+  hashes — and operators who suspect a non-default-precision environment
+  should treat verification failures of artifacts produced there as a
+  compatibility-reconciliation matter, not evidence of tampering.
+- **Integer rendering unified.** Integers exactly representable as IEEE-754
+  doubles now render through the same shortest-round-trip path as floats;
+  previously `str(x)` rendered exact integer digits, which diverge from
+  shortest round-trip above 2⁵³ (`1000000000000000128` vs `…100`). Within
+  the frozen specification's amount bound (2⁵³−1) the paths never diverged,
+  so this is a conformance correction in the draft-domain canonical rule,
+  not a payment-enforcement fix. Integers not exactly representable as
+  doubles are now rejected rather than rendered. Conformance vector CN23
+  pins the divergent value across both implementations.
+- Regression coverage: rendering across decimal precisions 6–100, integer
+  domain boundary at 2⁵³, int/float path agreement sweep, and a
+  meta-mutation test proving the invariance test fails against the old
+  implementation. TypeScript was never affected (no configurable decimal
+  context exists); its conformance harness now covers the same 23 vectors.
+
 ## [0.4.28] — 29 December 2026: verifier hardening; experimental PQ profile
 
 - **Security hardening (both implementations), the driver of this release.**

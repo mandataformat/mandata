@@ -108,9 +108,13 @@ def canonical_number(x: float) -> str:
                 raise ValueError(f"non-canonicalizable number: {x!r}")
         except OverflowError as exc:
             raise ValueError(f"non-canonicalizable number: {x!r}") from exc
-        return str(x)
     if not math.isfinite(float(x)):
         raise ValueError(f"non-canonicalizable number: {x!r}")
+    # ints fall through to the same shortest-round-trip rendering as floats:
+    # the canonical form is a property of the binary64 VALUE, not of which
+    # Python type the caller happened to pass — str(x) would render the
+    # exact integer digits where repr renders the shortest round-trip ones,
+    # and the two diverge above 2^53 (1000000000000000128 vs ...100)
     s = repr(float(x))
     if "e" in s or "E" in s:
         s = _expand_exponent(s)

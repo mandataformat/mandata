@@ -123,6 +123,15 @@ Two environment-independence requirements complete the rule:
    meaning, since a JavaScript implementation cannot hold them distinctly
    at all. This is consistent with the frozen specification's amount bound
    of 2⁵³−1 and is the reason that bound exists.
+8. **The canonical form is a property of the value, not of the input's type
+   or lexical exactness.** An integer input, once validated as exactly
+   representable, renders through the identical shortest-round-trip path as
+   a floating-point input — never through exact integer digit expansion.
+   Above 2⁵³ the two diverge: the exactly-representable integer
+   1000000000000000128 has exact digits ending …128, but the shortest
+   decimal that round-trips to the same double ends …100, and the latter is
+   canonical because it is what every double-only implementation produces.
+   Vector CN23 pins the divergence.
 
 Vector file `spec/drafts/vectors/canonical-number.json` pins the rule
 across the divergence surface: exponent expansion in both directions to
