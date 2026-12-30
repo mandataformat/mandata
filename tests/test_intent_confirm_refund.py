@@ -568,6 +568,124 @@ class TestSignedRevalidation:
         assert not log.records
         log.append = original_append
 
+    def test_sqlite_persistence_roundtrip(self, tmp_path):
+        # The evidence commitment must survive persistence: close, reopen,
+        # and the reconstructed record carries the same digest, the same
+        # hash, and a verifiable chain — otherwise the commitment exists
+        # only until the first restart.
+        from mandata.state import SQLiteStore
+        db = tmp_path / "evidence.db"
+        store = SQLiteStore(db)
+        log = EvidenceLog(store=store)
+        m = make(revalidate_after_days=7)
+        instr = instruction_for(m, T0 + 8 * DAY)
+        revalidate(m, instr, expected_public_key=PRINCIPAL_VK,
+                   at=T0 + 8 * DAY, evidence_log=log)
+        original = log.records[-1]
+        assert original.artifact_digest, "commitment recorded in memory"
+        original_hash = original.hash
+        head_before = log.head_hash
+        store._conn.close()
+
+        store2 = SQLiteStore(db)
+        log2 = EvidenceLog(store=store2)
+        reloaded = [r for r in log2.records if r.event == "REVALIDATED"]
+        assert len(reloaded) == 1
+        rec = reloaded[0]
+        assert rec.artifact_digest == original.artifact_digest, (
+            "the commitment must survive persistence")
+        assert rec.hash == original_hash, (
+            "record hash must be identical after reconstruction — "
+            "otherwise the chain itself breaks on restart")
+        assert log2.head_hash == head_before
+        assert log2.verify_chain()
+        # and the assessor procedure verifies the RELOADED artifact
+        assessor_verify(rec, PRINCIPAL_VK)
+        store2._conn.close()
+
+    def test_sqlite_records_without_digest_keep_original_hashes(self, tmp_path):
+        # backward compatibility: a plain DECISION record persisted and
+        # reloaded hashes byte-identically, digest column present or not.
+        from mandata.state import SQLiteStore
+        db = tmp_path / "plain.db"
+        store = SQLiteStore(db)
+        log = EvidenceLog(store=store)
+        m = make()
+        enforce(m, "merchant", 50_000, "USD", at=T0, tx_id="t-plain",
+                evidence_log=log)
+        original_hash = log.records[-1].hash
+        assert not log.records[-1].artifact_digest
+        store._conn.close()
+
+        store2 = SQLiteStore(db)
+        log2 = EvidenceLog(store=store2)
+        assert log2.records[-1].hash == original_hash
+        assert log2.verify_chain()
+        store2._conn.close()
+
+    def test_restart_cannot_rewind_signal(self):
+        # The chain is the durable record of past signals: after a restart
+        # the in-memory flag is gone, but an older validly-signed instruction
+        # must still fail monotonicity against what the chain carries.
+        log = EvidenceLog()
+        m = make(revalidate_after_days=7)
+        newer = instruction_for(m, T0 + 10 * DAY)
+        revalidate(m, newer, expected_public_key=PRINCIPAL_VK,
+                   at=T0 + 10 * DAY, evidence_log=log)
+        # simulate restart: a fresh object for the SAME mandate — the
+        # in-memory flag gone — sharing the durable evidence chain
+        m2 = make(revalidate_after_days=7)
+        m2.mandate_id = m.mandate_id
+        assert m2.revalidated_at is None
+        # the instruction must still be inside its freshness window at
+        # evaluation time, or freshness correctly rejects it first
+        older = instruction_for(m2, T0 + 9 * DAY, ttl=3 * DAY)
+        with pytest.raises(LifecycleError, match="not newer"):
+            revalidate(m2, older, expected_public_key=PRINCIPAL_VK,
+                       at=T0 + 10 * DAY, evidence_log=log)
+        # and a genuinely newer instruction still applies after restart
+        newer2 = instruction_for(m2, T0 + 11 * DAY)
+        revalidate(m2, newer2, expected_public_key=PRINCIPAL_VK,
+                   at=T0 + 11 * DAY, evidence_log=log)
+        assert m2.revalidated_at == T0 + 11 * DAY
+
+    def test_sqlite_migration_preserves_predigest_rows(self, tmp_path):
+        # a database written before the column existed: the migration adds
+        # it, existing rows reconstruct with empty digests and unchanged
+        # hashes, and new digest-carrying records append alongside them
+        import sqlite3
+        db = tmp_path / "old.db"
+        conn = sqlite3.connect(str(db))
+        conn.execute(
+            "CREATE TABLE evidence ("
+            "seq INTEGER PRIMARY KEY AUTOINCREMENT, event TEXT, tx_id TEXT, "
+            "mandate_id TEXT, agent TEXT, payee TEXT, amount INTEGER, "
+            "currency TEXT, allowed INTEGER, check_id TEXT, status TEXT, "
+            "ts REAL, prev_hash TEXT, hash TEXT, detail TEXT, reference TEXT, "
+            "signature TEXT)"
+        )
+        conn.commit()
+        conn.close()
+
+        from mandata.state import SQLiteStore
+        store = SQLiteStore(db)  # migration runs here
+        cols = {r[1] for r in store._conn.execute("PRAGMA table_info(evidence)")}
+        assert "artifact_digest" in cols, "migration must add the column"
+        log = EvidenceLog(store=store)
+        m = make(revalidate_after_days=7)
+        revalidate(m, instruction_for(m, T0 + 8 * DAY),
+                   expected_public_key=PRINCIPAL_VK, at=T0 + 8 * DAY,
+                   evidence_log=log)
+        store._conn.close()
+
+        store2 = SQLiteStore(db)
+        log2 = EvidenceLog(store=store2)
+        rec = next(r for r in log2.records if r.event == "REVALIDATED")
+        assert rec.artifact_digest
+        assessor_verify(rec, PRINCIPAL_VK)
+        assert log2.verify_chain()
+        store2._conn.close()
+
     def test_revoke_first_revalidation_rejected(self):
         # deterministic linearisation, direction one: revocation enters its
         # critical section first, so the revalidation observes the revoked

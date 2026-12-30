@@ -748,21 +748,35 @@ def revalidate(
         # 1 (state-dependent half). revocation is mutable; expiry is not
         if mandate.revoked:
             raise LifecycleError("mandate revoked")
+        # One scan serves both state-dependent checks: the evidence chain is
+        # the replay registry AND the durable record of past signals. The
+        # in-memory revalidated_at flag does not survive a restart; the chain
+        # does. Monotonicity is therefore measured against the later of the
+        # flag and the newest signal the chain carries — otherwise an older
+        # validly-signed instruction could rewind the clock across a restart.
+        replayed = False
+        chain_signal = 0.0
+        for rec in log.records:
+            if rec.event != "REVALIDATED" or rec.mandate_id != mandate.mandate_id:
+                continue
+            if getattr(rec, "reference", "") == instruction.revalidation_id:
+                replayed = True
+            try:
+                import json
+                artifact = json.loads(rec.detail)
+                chain_signal = max(chain_signal, float(artifact["revalidated_at"]))
+            except (ValueError, KeyError, TypeError):
+                pass  # pre-ratification prose detail — no parseable artifact
         # 6. monotonicity
-        current_signal = mandate.revalidated_at or mandate.issued_at
+        current_signal = max(mandate.revalidated_at or mandate.issued_at, chain_signal)
         if instruction.revalidated_at <= current_signal:
             raise LifecycleError("revalidation not newer than current signal")
         # 7. uniqueness — the evidence chain is the replay registry. With
         # content-addressed ids this fires only on a digest collision (or a
         # non-conforming signer); exact re-application is already excluded by
         # monotonicity. It stays as the collision backstop.
-        for rec in log.records:
-            if (
-                rec.event == "REVALIDATED"
-                and rec.mandate_id == mandate.mandate_id
-                and getattr(rec, "reference", "") == instruction.revalidation_id
-            ):
-                raise LifecycleError("revalidation replayed")
+        if replayed:
+            raise LifecycleError("revalidation replayed")
         # Evidence before state: if the append fails, nothing is applied and
         # no authority is silently extended without its record. The reverse
         # order could leave the mandate renewed with no evidence of who

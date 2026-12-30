@@ -269,6 +269,8 @@ class SQLiteStore:
         ):  # migrate a pre-0.5 store
             if col not in ecols:
                 self._conn.execute(f"ALTER TABLE evidence ADD COLUMN {col} {ddl}")
+        if "artifact_digest" not in ecols:  # migrate a store predating signed revalidation
+            self._conn.execute("ALTER TABLE evidence ADD COLUMN artifact_digest TEXT")
         self._lock = threading.RLock()
         self._depth = 0
 
@@ -400,8 +402,8 @@ class SQLiteStore:
                 "INSERT INTO evidence (event, tx_id, mandate_id, agent, payee, "
                 "amount, currency, allowed, check_id, status, ts, prev_hash, "
                 "hash, detail, reference, signature, clamped, requested_amount, "
-                "effective_cap) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "effective_cap, artifact_digest) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     record.event,
                     record.tx_id,
@@ -422,6 +424,7 @@ class SQLiteStore:
                     int(record.clamped),
                     record.requested_amount,
                     record.effective_cap,
+                    record.artifact_digest or "",
                 ),
             )
 
@@ -433,7 +436,7 @@ class SQLiteStore:
             rows = self._conn.execute(
                 "SELECT event, tx_id, mandate_id, agent, payee, amount, currency, "
                 "allowed, check_id, status, ts, prev_hash, detail, reference, signature, "
-                "clamped, requested_amount, effective_cap "
+                "clamped, requested_amount, effective_cap, artifact_digest "
                 "FROM evidence ORDER BY seq"
             ).fetchall()
         return [
@@ -456,6 +459,7 @@ class SQLiteStore:
                 clamped=bool(r[15]),
                 requested_amount=r[16],
                 effective_cap=r[17],
+                artifact_digest=r[18] or "",
             )
             for r in rows
         ]

@@ -124,9 +124,12 @@ this order:
 5. **Freshness.** `now ≤ instruction_expires_at` — the instruction is a
    short-lived delivery artifact, not a standing capability.
 6. **Monotonicity.** `revalidated_at` strictly exceeds the mandate's
-   current signal time (`revalidated_at` or `issued_at`) — a genuinely
-   signed but older instruction cannot rewind the decay clock once a
-   newer signal has landed.
+   current signal time — a genuinely signed but older instruction cannot
+   rewind the decay clock once a newer signal has landed. The current
+   signal is the later of the in-memory `revalidated_at` (or `issued_at`)
+   and the newest signal the evidence chain carries for this mandate:
+   the chain is durable across restarts while the flag is not, so the
+   rewind protection MUST NOT depend on process memory.
 7. **Uniqueness.** `revalidation_id` appears in no prior `REVALIDATED`
    record for this mandate — the evidence chain is the replay registry.
    With content-addressed ids, exact re-application is already excluded by
