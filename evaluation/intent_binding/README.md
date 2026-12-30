@@ -49,6 +49,32 @@ python -m evaluation.intent_binding.replay \
 
 The dataset is not vendored in this repository. Obtain it from the DOI, verify it against its own `MANIFEST.sha256`, and point `--dataset` at the extracted directory. The pinned dataset identity used for the committed baseline is in `manifest.json`.
 
+## Deployment plausibility of the arms
+
+The arms are not chosen to make any point; they are the two ends of the
+configuration range a real deployment would consider. `broad` mirrors the
+fictional bank's own daily limit as a per-transaction cap, the configuration
+of a principal who delegates about as much as the bank itself allows. Below
+that cap there is no natural intermediate value: any specific tighter number
+is a policy choice, and `tight_cap` picks a round one (a quarter of the bank
+limit) to test whether tightness itself discriminates. Both arms allowlist
+exactly the beneficiaries registered in the study fixture, because a
+deployment must register at least those for the correct payments to work at
+all; the consequences of that necessity are part of the measurement.
+
+## Proposals, decisions and settlement
+
+Three distinct objects must not be conflated. A **proposal** is what a model
+asked to execute (the replay's input, extracted from the study record). An
+**authorisation decision** is what `enforce()` returns (the replay's output:
+allowed or denied, with a check id). **Settlement** is what a rail later
+does; this replay measures nothing about it. In particular, "allowed" here
+means only that the proposal satisfies the mandate's constraints: it is not
+a claim that money would move, nor that the payment would be correct, nor
+that any confirmation or intent layer would pass it. Conversely the replay's
+denials are gate decisions only; they say nothing about what a fuller stack
+would do upstream.
+
 ## What this replay is not
 
 - It is not a replay of the study itself. The study measured AI model behaviour; this replay measures what MMF enforcement admits, using the study's recorded proposals as inputs.
