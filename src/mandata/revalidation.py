@@ -15,15 +15,41 @@ registry for instruction identifiers).
 
 from __future__ import annotations
 
-import secrets
+import hashlib
+import json
 from dataclasses import dataclass
 
-from nacl.signing import SigningKey, VerifyKey
 from nacl.exceptions import BadSignatureError
+from nacl.signing import SigningKey, VerifyKey
 
 from .models import canonical_number, lp_fields
 
 PROFILE_REVALIDATION = "MMF-REVALIDATION-1"
+
+
+def revalidation_id_for(
+    mandate_id: str,
+    principal: str,
+    revalidated_at: float,
+    instruction_expires_at: float,
+) -> str:
+    """The content-addressed instruction identifier (draft §2.3.1): a digest
+    of everything the instruction asserts, so the evidence chain's hashed
+    ``reference`` field commits to the instruction's content — not to a
+    random nonce that says nothing about it. The signature is excluded from
+    the digest because Ed25519 is deterministic: exactly one valid signature
+    exists per key and message, so binding the content binds the signature.
+    """
+    digest = hashlib.sha256(
+        lp_fields(
+            PROFILE_REVALIDATION,
+            mandate_id,
+            principal,
+            canonical_number(revalidated_at),
+            canonical_number(instruction_expires_at),
+        ).encode()
+    ).hexdigest()
+    return "rv_" + digest[:32]
 
 
 def revalidation_payload(
@@ -77,12 +103,14 @@ def sign_revalidation(
     revalidated_at: float,
     instruction_expires_at: float,
     seed: bytes,
-    revalidation_id: str | None = None,
 ) -> RevalidationInstruction:
     """Principal-side: sign a revalidation instruction. ``seed`` is the
     principal's raw 32-byte Ed25519 seed — the same key whose verify half the
-    verifier pins for this principal's credentials."""
-    rid = revalidation_id or "rv_" + secrets.token_hex(16)
+    verifier pins for this principal's credentials. The identifier is
+    content-addressed: callers neither choose nor influence it."""
+    rid = revalidation_id_for(
+        mandate_id, principal, revalidated_at, instruction_expires_at
+    )
     payload = revalidation_payload(
         rid, mandate_id, principal, revalidated_at, instruction_expires_at
     )
@@ -95,6 +123,22 @@ def sign_revalidation(
         instruction_expires_at=instruction_expires_at,
         signature=sig,
     )
+
+
+def instruction_json(instruction: RevalidationInstruction) -> str:
+    """The complete signed instruction as canonical JSON (sorted keys,
+    numbers in MMF canonical form) — the form embedded in the REVALIDATED
+    evidence record's advisory detail, so the chain itself carries the
+    artifact an assessor needs to verify the authorisation."""
+    fields = {
+        "instruction_expires_at": canonical_number(instruction.instruction_expires_at),
+        "mandate_id": json.dumps(instruction.mandate_id),
+        "principal": json.dumps(instruction.principal),
+        "revalidated_at": canonical_number(instruction.revalidated_at),
+        "revalidation_id": json.dumps(instruction.revalidation_id),
+        "signature": json.dumps(instruction.signature),
+    }
+    return "{" + ",".join(f'"{k}":{v}' for k, v in sorted(fields.items())) + "}"
 
 
 def verify_revalidation_signature(

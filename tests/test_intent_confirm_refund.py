@@ -46,12 +46,12 @@ ATTACKER_SEED = bytes.fromhex("02" * 32)
 
 def instruction_for(m, revalidated_at, ttl=3600.0, seed=PRINCIPAL_SEED, **kw):
     """A validly-formed signed instruction; kwargs override individual fields."""
-    args = dict(
-        mandate_id=m.mandate_id,
-        principal="alice",
-        revalidated_at=revalidated_at,
-        instruction_expires_at=revalidated_at + ttl,
-    )
+    args = {
+        "mandate_id": m.mandate_id,
+        "principal": "alice",
+        "revalidated_at": revalidated_at,
+        "instruction_expires_at": revalidated_at + ttl,
+    }
     args.update(kw)
     return sign_revalidation(seed=seed, **args)
 
@@ -293,7 +293,15 @@ class TestSignedRevalidation:
         rec = log.records[-1]
         assert rec.event == "REVALIDATED"
         assert rec.reference == instr.revalidation_id
-        assert instr.signature[:16] in rec.detail
+        # the chain carries the complete signed instruction: an assessor can
+        # verify the authorisation from the evidence alone
+        import json
+        artifact = json.loads(rec.detail)
+        assert artifact["signature"] == instr.signature
+        assert artifact["revalidated_at"] == instr.revalidated_at
+        assert artifact["revalidation_id"] == instr.revalidation_id
+        from mandata.revalidation import verify_revalidation_signature
+        assert verify_revalidation_signature(instr, PRINCIPAL_VK)
 
     def test_agent_cannot_revalidate_itself(self):
         # The attack the design exists to stop: the constrained party signs
@@ -369,27 +377,192 @@ class TestSignedRevalidation:
         with pytest.raises(LifecycleError, match="not newer|replayed"):
             apply(m, instr, at=T0 + 8 * DAY + 10)
 
-    def test_uniqueness_independent_of_monotonicity(self):
-        # isolate rule 7: a NEWER revalidated_at but a REUSED id must still
-        # be rejected as replayed.
+    def test_copied_id_on_different_content_rejected(self):
+        # the forgery shape content-addressing exists to stop: a valid id
+        # lifted onto different content, re-signed by the real principal key
+        # (as a confused or coerced signer might produce). The id is a digest
+        # of the content, so the mismatch is detected before any state check.
         log = EvidenceLog()
         m = make(revalidate_after_days=7)
         instr = instruction_for(m, T0 + 8 * DAY)
-        revalidate(m, instr, expected_public_key=PRINCIPAL_VK, at=T0 + 8 * DAY,
-                   evidence_log=log)
-        # forge a copy: same id, newer timestamp, validly re-signed
         copy = instruction_for(m, T0 + 9 * DAY)
         copy.revalidation_id = instr.revalidation_id
-        from mandata.revalidation import revalidation_payload
         copy.signature = _SK(PRINCIPAL_SEED).sign(copy.payload()).signature.hex()
-        with pytest.raises(LifecycleError, match="replayed"):
+        with pytest.raises(LifecycleError, match="id does not match"):
             revalidate(m, copy, expected_public_key=PRINCIPAL_VK, at=T0 + 9 * DAY,
+                       evidence_log=log)
+        assert m.revalidated_at is None
+        assert not log.records
+
+    def test_uniqueness_replay_registry(self):
+        # rule 7 with content-addressed ids fires on a digest collision or a
+        # non-conforming signer — simulated here by a chain already carrying
+        # the id, with the mandate signal not yet advanced (so monotonicity
+        # passes and uniqueness is the rule that must fire).
+        log = EvidenceLog()
+        m = make(revalidate_after_days=7)
+        instr = instruction_for(m, T0 + 8 * DAY)
+        log.append(
+            mandate_id=m.mandate_id, agent=m.agent, payee="", amount=None,
+            allowed=True, check="REVALIDATED", timestamp=T0 + 7 * DAY,
+            detail="prior application", event="REVALIDATED",
+            reference=instr.revalidation_id,
+        )
+        with pytest.raises(LifecycleError, match="replayed"):
+            revalidate(m, instr, expected_public_key=PRINCIPAL_VK, at=T0 + 8 * DAY,
                        evidence_log=log)
 
     def test_unsigned_call_rejected(self):
         m = make(revalidate_after_days=7)
         with pytest.raises(LifecycleError, match="principal-signed"):
             revalidate(m, None, expected_public_key=PRINCIPAL_VK, at=T0)
+
+    def test_failed_evidence_append_leaves_nothing_applied(self):
+        # failure atomicity: evidence is appended BEFORE the state update, so
+        # a persistence failure cannot leave the mandate silently renewed
+        # with no record of who authorised it.
+        log = EvidenceLog()
+        m = make(revalidate_after_days=7)
+        instr = instruction_for(m, T0 + 8 * DAY)
+        original_append = log.append
+
+        def exploding_append(*a, **kw):
+            raise OSError("store write failed")
+
+        log.append = exploding_append
+        with pytest.raises(OSError, match="store write failed"):
+            revalidate(m, instr, expected_public_key=PRINCIPAL_VK,
+                       at=T0 + 8 * DAY, evidence_log=log)
+        assert m.revalidated_at is None, "state must not change without its evidence"
+        assert not log.records
+        log.append = original_append
+
+    def test_deterministic_rewind_ordering(self):
+        # The controlled reproduction the barrier test cannot guarantee under
+        # the GIL: an orchestrated lock holds BOTH racers at acquisition until
+        # each has arrived — so both completed every pre-lock check — then
+        # releases NEWER first and OLDER second. Against the original
+        # ordering (monotonicity read outside the lock) the older instruction
+        # applies last and the state rewinds, failing this test; against the
+        # corrected ordering the in-lock re-evaluation rejects it.
+        import threading
+
+        class OrchestratedLock:
+            def __init__(self):
+                self._real = threading.Lock()
+                self._slots = {}
+                self._reg = threading.Lock()
+
+            def slot(self, name):
+                with self._reg:
+                    return self._slots[name]
+
+            def acquire(self):
+                ident = threading.get_ident()
+                with self._reg:
+                    self._slots.setdefault(ident, [threading.Event(), threading.Event(),
+                                                   threading.current_thread().name])
+                arrived, go, _ = self._slots[ident]
+                arrived.set()
+                assert go.wait(timeout=5), "orchestration deadlock"
+                return self._real.acquire()
+
+            def release(self):
+                self._real.release()
+
+            def __enter__(self):
+                self.acquire()
+                return self
+
+            def __exit__(self, *exc):
+                self.release()
+
+        log = EvidenceLog()
+        m = make(revalidate_after_days=7)
+        t = T0 + 8 * DAY
+        older = instruction_for(m, t + 1000)
+        newer = instruction_for(m, t + 2000)
+        gate = OrchestratedLock()
+        m._lock = gate
+
+        def racer(instr, name):
+            threading.current_thread().name = name
+            try:
+                revalidate(m, instr, expected_public_key=PRINCIPAL_VK,
+                           at=t + 2000, evidence_log=log)
+            except LifecycleError:
+                pass
+
+        t_old = threading.Thread(target=racer, args=(older, "older"))
+        t_new = threading.Thread(target=racer, args=(newer, "newer"))
+        t_old.start(); t_new.start()
+        # wait until both racers have arrived at the lock — every pre-lock
+        # check complete on both sides — then release newer first
+        import time as _time
+        deadline = _time.time() + 5
+        while len(gate._slots) < 2:
+            assert _time.time() < deadline, "racers never arrived"
+            _time.sleep(0.001)
+        slots_by_name = {v[2]: v for v in gate._slots.values()}
+        slots_by_name["newer"][1].set()
+        t_new.join(timeout=5)
+        slots_by_name["older"][1].set()
+        t_old.join(timeout=5)
+        assert m.revalidated_at == t + 2000, (
+            f"deterministic rewind: state {m.revalidated_at}, expected {t + 2000}")
+
+
+def _race_same_instruction_once():
+    import threading
+    log = EvidenceLog()
+    m = make(revalidate_after_days=7)
+    instr = instruction_for(m, T0 + 8 * DAY)
+    barrier = threading.Barrier(8)
+    outcomes = []
+
+    def racer():
+        barrier.wait()
+        try:
+            revalidate(m, instr, expected_public_key=PRINCIPAL_VK,
+                       at=T0 + 8 * DAY, evidence_log=log)
+            outcomes.append("ok")
+        except LifecycleError:
+            outcomes.append("rejected")
+
+    threads = [threading.Thread(target=racer) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    return outcomes, log
+
+
+def _race_rewind_once():
+    import threading
+    log = EvidenceLog()
+    m = make(revalidate_after_days=7)
+    t = T0 + 8 * DAY
+    older = instruction_for(m, t + 1000)
+    newer = instruction_for(m, t + 2000)
+    barrier = threading.Barrier(2)
+
+    def apply_instr(instr):
+        barrier.wait()
+        try:
+            revalidate(m, instr, expected_public_key=PRINCIPAL_VK,
+                       at=t + 2000, evidence_log=log)
+        except LifecycleError:
+            pass
+
+    # older starts first so it often acquires the lock first; the
+    # invariant must hold either way
+    t1 = threading.Thread(target=apply_instr, args=(older,))
+    t2 = threading.Thread(target=apply_instr, args=(newer,))
+    t1.start()
+    t2.start()
+    t1.join()
+    t2.join()
+    return m, t
 
 
 class TestRevalidationConcurrency:
@@ -398,26 +571,8 @@ class TestRevalidationConcurrency:
     records, and two valid instructions can apply out of order."""
 
     def test_same_instruction_race_exactly_one_wins(self):
-        import threading
         for _ in range(20):
-            log = EvidenceLog()
-            m = make(revalidate_after_days=7)
-            instr = instruction_for(m, T0 + 8 * DAY)
-            barrier = threading.Barrier(8)
-            outcomes = []
-
-            def racer():
-                barrier.wait()
-                try:
-                    revalidate(m, instr, expected_public_key=PRINCIPAL_VK,
-                               at=T0 + 8 * DAY, evidence_log=log)
-                    outcomes.append("ok")
-                except LifecycleError:
-                    outcomes.append("rejected")
-
-            threads = [threading.Thread(target=racer) for _ in range(8)]
-            for t in threads: t.start()
-            for t in threads: t.join()
+            outcomes, log = _race_same_instruction_once()
             assert outcomes.count("ok") == 1, outcomes
             assert outcomes.count("rejected") == 7
             records = [r for r in log.records if r.event == "REVALIDATED"]
@@ -426,28 +581,8 @@ class TestRevalidationConcurrency:
     def test_rewind_race_newer_state_always_wins(self):
         # Two different valid instructions race: the older must NEVER
         # overwrite the newer state, regardless of completion order.
-        import threading
         for _ in range(20):
-            log = EvidenceLog()
-            m = make(revalidate_after_days=7)
-            t = T0 + 8 * DAY
-            older = instruction_for(m, t + 1000)
-            newer = instruction_for(m, t + 2000)
-            barrier = threading.Barrier(2)
-
-            def apply_instr(instr):
-                barrier.wait()
-                try:
-                    revalidate(m, instr, expected_public_key=PRINCIPAL_VK,
-                               at=t + 2000, evidence_log=log)
-                except LifecycleError:
-                    pass
-
-            # older starts first so it often acquires the lock first; the
-            # invariant must hold either way
-            t1 = threading.Thread(target=apply_instr, args=(older,))
-            t2 = threading.Thread(target=apply_instr, args=(newer,))
-            t1.start(); t2.start(); t1.join(); t2.join()
+            m, t = _race_rewind_once()
             assert m.revalidated_at == t + 2000, (
                 f"rewind through race: state {m.revalidated_at}, expected {t + 2000}")
 

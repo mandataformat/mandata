@@ -12,7 +12,6 @@ import json
 from pathlib import Path
 
 import pytest
-
 from nacl.signing import SigningKey as _SK
 
 from mandata import (
@@ -20,7 +19,6 @@ from mandata import (
     EvidenceLog,
     LifecycleError,
     Mandate,
-    sign_revalidation,
     claim,
     confirm,
     dispute,
@@ -30,6 +28,7 @@ from mandata import (
     resolve_dispute,
     revalidate,
     settle,
+    sign_revalidation,
     void,
 )
 

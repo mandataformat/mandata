@@ -100,7 +100,7 @@ lp_fields("MMF-REVALIDATION-1", revalidation_id, mandate_id, principal,
 
 | Field | Meaning |
 |---|---|
-| `revalidation_id` | unique identifier (`rv_` + 128-bit hex); replay protection |
+| `revalidation_id` | content-addressed identifier: `rv_` + the first 32 hex chars of SHA-256 over `lp_fields("MMF-REVALIDATION-1", mandate_id, principal, revalidated_at, instruction_expires_at)`. Because the id is a digest of everything the instruction asserts, the evidence chain's hashed `reference` field commits to the content of what was authorised — not to a random nonce. The signature is excluded from the digest because Ed25519 is deterministic: exactly one valid signature exists per key and message, so binding the content binds the signature |
 | `mandate_id` | the mandate this instruction renews — message binding. Mandates are immutable artifacts, so the identifier pins the version: any change of terms is a reissuance under a new id, never an edit in place |
 | `principal` | MUST equal `mandate.principal` |
 | `revalidated_at` | the fresh principal-signal time, chosen at signing |
@@ -115,7 +115,10 @@ this order:
 2. **Signature.** The instruction signature verifies against the
    verifier-pinned principal Ed25519 key. Keys are trust inputs from
    verifier configuration, never from the instruction itself.
-3. **Binding.** `mandate_id` and `principal` match the mandate exactly.
+3. **Binding.** `mandate_id` and `principal` match the mandate exactly, and
+   the recomputed content-addressed `revalidation_id` equals the instruction's
+   — an id lifted onto different content is rejected as `revalidation id does
+   not match instruction content` before any state check runs.
 4. **No post-dating.** `revalidated_at ≤ now` — a principal cannot zero
    out future decay by signing a signal dated ahead of time.
 5. **Freshness.** `now ≤ instruction_expires_at` — the instruction is a
@@ -126,10 +129,33 @@ this order:
    newer signal has landed.
 7. **Uniqueness.** `revalidation_id` appears in no prior `REVALIDATED`
    record for this mandate — the evidence chain is the replay registry.
+   With content-addressed ids, exact re-application is already excluded by
+   monotonicity and id-copying by the binding check, so in a conforming
+   implementation this fires only on a digest collision or a non-conforming
+   signer. It stays as the collision backstop.
 
-The `REVALIDATED` evidence record carries `revalidation_id` and the
-instruction signature hash, so the chain now establishes *who authorised
-the renewal*, verifiably — not merely that renewal occurred.
+**Atomicity.** The state-dependent checks — revocation, monotonicity,
+uniqueness — MUST be evaluated atomically with the evidence append and the
+state update. Read outside such a critical section, revocation could land
+between check and update, and two different valid instructions could both
+pass monotonicity against the same stale signal, the last writer winning
+rather than the newer one. The linearisation point of a revalidation is
+inside the critical section: a revocation observed there rejects; one
+landing after applies to an already-renewed mandate, which is the correct
+ordering. The evidence append MUST precede the state update, so a
+persistence failure leaves nothing applied — the reverse order could renew
+the mandate with no record of who authorised it, the exact gap this design
+exists to close.
+
+The `REVALIDATED` evidence record binds the authorisation verifiably:
+`reference` carries the content-addressed `revalidation_id` (hashed into the
+chain), and the advisory `detail` carries the complete signed instruction as
+canonical JSON — sorted keys, numbers in canonical form. Because Ed25519 is
+deterministic and the id digests the content, an assessor needs nothing
+outside the chain: parse the artifact, recompute the id and compare against
+`reference`, verify the signature over the canonical payload against the
+pinned principal key. The chain then establishes *who authorised the
+renewal, at what principal-signed time* — not merely that renewal occurred.
 
 The same caller-anonymity argument applies to every principal-side act
 in this draft — `confirm()` and `reject()` append evidence *naming* the

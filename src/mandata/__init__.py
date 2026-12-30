@@ -15,14 +15,14 @@ from .enforce import (
     void,
 )
 from .evidence import EvidenceLog
-from .revalidation import (
-    RevalidationInstruction,
-    sign_revalidation,
-)
 from .models import CHECKS, EVENTS, Bounds, Decision, EvidenceRecord, Mandate, canonical_number
 from .money import from_minor, register_currency, to_minor
 from .railkey import rail_idempotency_key
 from .receipt import render_receipt
+from .revalidation import (
+    RevalidationInstruction,
+    sign_revalidation,
+)
 from .revocation import HTTPRegistry, InMemoryRegistry, RevocationRegistry
 from .state import InMemoryStore, SQLiteStore, StateStore, TxRecord
 
@@ -39,6 +39,7 @@ __all__ = [
     "InMemoryStore",
     "LifecycleError",
     "Mandate",
+    "RevalidationInstruction",
     "RevocationRegistry",
     "SQLiteStore",
     "StateStore",
@@ -57,9 +58,8 @@ __all__ = [
     "render_receipt",
     "resolve_dispute",
     "revalidate",
-    "RevalidationInstruction",
-    "sign_revalidation",
     "settle",
+    "sign_revalidation",
     "to_minor",
     "void",
 ]

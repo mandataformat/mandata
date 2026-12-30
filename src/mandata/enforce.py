@@ -713,28 +713,49 @@ def revalidate(
     # 2. signature, against the verifier-pinned key only
     if not verify_revalidation_signature(instruction, expected_public_key):
         raise LifecycleError("invalid revalidation signature")
-    # 3. binding
+    # 3. binding — to this mandate, to this principal, and internally: the
+    # content-addressed id must be the digest of the content it names, or the
+    # evidence chain would commit to an identifier that says nothing about
+    # what was authorised.
     if instruction.mandate_id != mandate.mandate_id:
         raise LifecycleError("instruction is for a different mandate")
     if instruction.principal != mandate.principal:
         raise LifecycleError("instruction is from a different principal")
+    from .revalidation import revalidation_id_for
+    if instruction.revalidation_id != revalidation_id_for(
+        instruction.mandate_id,
+        instruction.principal,
+        instruction.revalidated_at,
+        instruction.instruction_expires_at,
+    ):
+        raise LifecycleError("revalidation id does not match instruction content")
     # 4. no post-dating
     if instruction.revalidated_at > now:
         raise LifecycleError("revalidation post-dated")
     # 5. freshness
     if now > instruction.instruction_expires_at:
         raise LifecycleError("revalidation instruction expired")
-    # Check 6 is state-dependent, so it must be evaluated inside the lock:
-    # read outside, two different valid instructions could both pass against
-    # the same stale signal and the LAST writer would win rather than the
-    # NEWER one — the rewind attack succeeding through a race.
+    # Every state-dependent check is evaluated inside the lock, atomically
+    # with the evidence append and the state update: read outside, revocation
+    # could land between check and update, and two different valid
+    # instructions could both pass monotonicity against the same stale signal
+    # — the last writer winning rather than the newer one. The linearisation
+    # point of the revalidation is inside this critical section: a revocation
+    # that lands before it is observed here and rejects; one that lands after
+    # it applies to an already-renewed mandate, which is the correct ordering.
     log = evidence_log or _DEFAULT_LOG
     with mandate._lock:
+        # 1 (state-dependent half). revocation is mutable; expiry is not
+        if mandate.revoked:
+            raise LifecycleError("mandate revoked")
         # 6. monotonicity
         current_signal = mandate.revalidated_at or mandate.issued_at
         if instruction.revalidated_at <= current_signal:
             raise LifecycleError("revalidation not newer than current signal")
-        # 7. uniqueness — the evidence chain is the replay registry
+        # 7. uniqueness — the evidence chain is the replay registry. With
+        # content-addressed ids this fires only on a digest collision (or a
+        # non-conforming signer); exact re-application is already excluded by
+        # monotonicity. It stays as the collision backstop.
         for rec in log.records:
             if (
                 rec.event == "REVALIDATED"
@@ -742,7 +763,11 @@ def revalidate(
                 and getattr(rec, "reference", "") == instruction.revalidation_id
             ):
                 raise LifecycleError("revalidation replayed")
-        mandate.revalidated_at = instruction.revalidated_at
+        # Evidence before state: if the append fails, nothing is applied and
+        # no authority is silently extended without its record. The reverse
+        # order could leave the mandate renewed with no evidence of who
+        # authorised it — the exact gap this design exists to close.
+        from .revalidation import instruction_json
         log.append(
             mandate_id=mandate.mandate_id,
             agent=mandate.agent,
@@ -751,16 +776,14 @@ def revalidate(
             allowed=True,
             check="REVALIDATED",
             timestamp=now,
-            detail=(
-                f"mandate {mandate.mandate_id} revalidated by signed instruction "
-                f"{instruction.revalidation_id} (sig {instruction.signature[:16]}…)"
-            ),
+            detail=instruction_json(instruction),
             tx_id="",
             event="REVALIDATED",
             currency="",
             status="",
             reference=instruction.revalidation_id,
         )
+        mandate.revalidated_at = instruction.revalidated_at
 
 
 def refund(
