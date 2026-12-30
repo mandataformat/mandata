@@ -13,11 +13,14 @@ from pathlib import Path
 
 import pytest
 
+from nacl.signing import SigningKey as _SK
+
 from mandata import (
     Bounds,
     EvidenceLog,
     LifecycleError,
     Mandate,
+    sign_revalidation,
     claim,
     confirm,
     dispute,
@@ -32,6 +35,9 @@ from mandata import (
 
 SPEC = Path(__file__).parent.parent / "spec" / "drafts" / "vectors"
 INTENT = json.loads((SPEC / "intent-core.json").read_text())["vectors"]
+
+HARNESS_SEED = bytes.fromhex("01" * 32)
+HARNESS_VK = _SK(HARNESS_SEED).verify_key.encode().hex()
 
 DECISION_KEYS = {"allowed", "check", "status", "replayed"}
 
@@ -114,7 +120,18 @@ def test_intent_vector(v):
             elif "reject" in step:
                 tx = reject(m, step["reject"], evidence_log=log, at=step["at"])
             elif "revalidate" in step:
-                revalidate(m, evidence_log=log, at=step["at"])
+                # draft 2.3.1: the harness principal signs an instruction for
+                # this exact step — revalidated_at and a one-hour freshness
+                # window anchored at the step time, fixed test seed.
+                instr = sign_revalidation(
+                    mandate_id=m.mandate_id,
+                    principal=m.principal,
+                    revalidated_at=step["at"],
+                    instruction_expires_at=step["at"] + 3600.0,
+                    seed=HARNESS_SEED,
+                )
+                revalidate(m, instr, expected_public_key=HARNESS_VK,
+                           evidence_log=log, at=step["at"])
                 tx = None
             elif "refund" in step:
                 r = step["refund"]

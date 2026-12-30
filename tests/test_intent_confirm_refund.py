@@ -34,6 +34,32 @@ def make(**bounds_kw):
     return Mandate("alice", "agent-1", Bounds(**bounds_kw), issued_at=T0)
 
 
+# Principal key material for signed revalidation instructions (draft 2.3.1).
+from nacl.signing import SigningKey as _SK
+
+from mandata import sign_revalidation
+
+PRINCIPAL_SEED = bytes.fromhex("01" * 32)
+PRINCIPAL_VK = _SK(PRINCIPAL_SEED).verify_key.encode().hex()
+ATTACKER_SEED = bytes.fromhex("02" * 32)
+
+
+def instruction_for(m, revalidated_at, ttl=3600.0, seed=PRINCIPAL_SEED, **kw):
+    """A validly-formed signed instruction; kwargs override individual fields."""
+    args = dict(
+        mandate_id=m.mandate_id,
+        principal="alice",
+        revalidated_at=revalidated_at,
+        instruction_expires_at=revalidated_at + ttl,
+    )
+    args.update(kw)
+    return sign_revalidation(seed=seed, **args)
+
+
+def apply(m, instr, at):
+    return revalidate(m, instr, expected_public_key=PRINCIPAL_VK, at=at)
+
+
 class TestScopeBounds:
     def test_category_inside_scope_allowed(self):
         m = make(merchant_categories=["7011"])
@@ -180,7 +206,7 @@ class TestConfidenceDecay:
         m = make(confirm_above=40_000, decay_halflife_days=7)
         d = enforce(m, "merchant", 30_000, "USD", at=T0 + 8 * DAY)
         assert d.status == PENDING_CONFIRM
-        revalidate(m, at=T0 + 8 * DAY)
+        apply(m, instruction_for(m, T0 + 8 * DAY), at=T0 + 8 * DAY)
         d = enforce(m, "merchant", 30_000, "USD", at=T0 + 8 * DAY)
         assert d.check == "WITHIN"
 
@@ -236,7 +262,7 @@ class TestRevalidate:
         m = make(revalidate_after_days=7)
         d = enforce(m, "merchant", 10_000, "USD", at=T0 + 8 * DAY)
         assert not d.allowed
-        revalidate(m, at=T0 + 8 * DAY)
+        apply(m, instruction_for(m, T0 + 8 * DAY), at=T0 + 8 * DAY)
         d = enforce(m, "merchant", 10_000, "USD", at=T0 + 8 * DAY)
         assert d.allowed
 
@@ -249,7 +275,121 @@ class TestRevalidate:
     def test_revalidate_requires_bound(self):
         m = make()
         with pytest.raises(LifecycleError, match="revalidate_after_days"):
-            revalidate(m, at=T0)
+            apply(m, instruction_for(m, T0), at=T0)
+
+
+class TestSignedRevalidation:
+    """Draft 2.3.1: the seven verification rules, in order, plus the attack
+    shapes they exist to stop. Every rejection must leave NO evidence and
+    NO state change — a rejected revalidation never happened."""
+
+    def test_valid_instruction_revalidates_and_binds_evidence(self):
+        log = EvidenceLog()
+        m = make(revalidate_after_days=7)
+        instr = instruction_for(m, T0 + 8 * DAY)
+        revalidate(m, instr, expected_public_key=PRINCIPAL_VK, at=T0 + 8 * DAY,
+                   evidence_log=log)
+        assert m.revalidated_at == T0 + 8 * DAY
+        rec = log.records[-1]
+        assert rec.event == "REVALIDATED"
+        assert rec.reference == instr.revalidation_id
+        assert instr.signature[:16] in rec.detail
+
+    def test_agent_cannot_revalidate_itself(self):
+        # The attack the design exists to stop: the constrained party signs
+        # its own renewal. The key is valid Ed25519 — it is just not the
+        # principal's, and the verifier's trust input is verifier-side.
+        m = make(decay_halflife_days=7, confirm_above=40_000)
+        forged = instruction_for(m, T0 + 8 * DAY, seed=ATTACKER_SEED)
+        with pytest.raises(LifecycleError, match="invalid revalidation signature"):
+            apply(m, forged, at=T0 + 8 * DAY)
+        assert m.revalidated_at is None or m.revalidated_at != T0 + 8 * DAY
+
+    def test_revoked_mandate_rejected(self):
+        m = make(revalidate_after_days=7)
+        m.revoked = True
+        with pytest.raises(LifecycleError, match="mandate revoked"):
+            apply(m, instruction_for(m, T0 + 8 * DAY), at=T0 + 8 * DAY)
+
+    def test_expired_mandate_rejected(self):
+        m = make(revalidate_after_days=7, expires_in_days=10)
+        with pytest.raises(LifecycleError, match="mandate expired"):
+            apply(m, instruction_for(m, T0 + 11 * DAY), at=T0 + 11 * DAY)
+
+    def test_wrong_mandate_binding_rejected(self):
+        m = make(revalidate_after_days=7)
+        other = make(revalidate_after_days=7)
+        instr = instruction_for(other, T0 + 8 * DAY)
+        with pytest.raises(LifecycleError, match="different mandate"):
+            apply(m, instr, at=T0 + 8 * DAY)
+
+    def test_wrong_principal_rejected(self):
+        m = make(revalidate_after_days=7)
+        instr = instruction_for(m, T0 + 8 * DAY, principal="mallory")
+        with pytest.raises(LifecycleError, match="different principal"):
+            apply(m, instr, at=T0 + 8 * DAY)
+
+    def test_postdated_signal_rejected(self):
+        # A principal cannot zero out future decay by signing a signal
+        # dated ahead of time.
+        m = make(revalidate_after_days=7)
+        instr = instruction_for(m, T0 + 9 * DAY)
+        with pytest.raises(LifecycleError, match="post-dated"):
+            apply(m, instr, at=T0 + 8 * DAY)
+
+    def test_stale_instruction_rejected(self):
+        # Freshness: signed at T0+8d with a one-hour window, presented a day
+        # later — the instruction is a delivery artifact, not a capability.
+        m = make(revalidate_after_days=7)
+        instr = instruction_for(m, T0 + 8 * DAY, ttl=3600.0)
+        with pytest.raises(LifecycleError, match="instruction expired"):
+            apply(m, instr, at=T0 + 9 * DAY)
+
+    def test_rewind_attack_rejected(self):
+        # The replay shape unique IDs alone do not close: the principal signs
+        # instruction A and then B thirty minutes later. B lands first. A —
+        # genuine signature, never used, still inside its freshness window —
+        # must NOT rewind the clock. Tight timeline by design: freshness is
+        # checked before monotonicity, so the test must keep A presentable.
+        m = make(decay_halflife_days=7, confirm_above=40_000)
+        t = T0 + 8 * DAY
+        a = instruction_for(m, t)
+        b = instruction_for(m, t + 1800)
+        apply(m, b, at=t + 1800)
+        with pytest.raises(LifecycleError, match="not newer"):
+            apply(m, a, at=t + 1800)
+        assert m.revalidated_at == t + 1800
+
+    def test_exact_replay_rejected(self):
+        m = make(revalidate_after_days=7)
+        instr = instruction_for(m, T0 + 8 * DAY)
+        apply(m, instr, at=T0 + 8 * DAY)
+        # same instruction again — but also craft a copy re-signed with a
+        # newer timestamp to isolate the uniqueness rule from monotonicity
+        with pytest.raises(LifecycleError, match="not newer|replayed"):
+            apply(m, instr, at=T0 + 8 * DAY + 10)
+
+    def test_uniqueness_independent_of_monotonicity(self):
+        # isolate rule 7: a NEWER revalidated_at but a REUSED id must still
+        # be rejected as replayed.
+        log = EvidenceLog()
+        m = make(revalidate_after_days=7)
+        instr = instruction_for(m, T0 + 8 * DAY)
+        revalidate(m, instr, expected_public_key=PRINCIPAL_VK, at=T0 + 8 * DAY,
+                   evidence_log=log)
+        # forge a copy: same id, newer timestamp, validly re-signed
+        copy = instruction_for(m, T0 + 9 * DAY)
+        copy.revalidation_id = instr.revalidation_id
+        from mandata.revalidation import revalidation_payload
+        copy.signature = _SK(PRINCIPAL_SEED).sign(copy.payload()).signature.hex()
+        with pytest.raises(LifecycleError, match="replayed"):
+            revalidate(m, copy, expected_public_key=PRINCIPAL_VK, at=T0 + 9 * DAY,
+                       evidence_log=log)
+
+    def test_unsigned_call_rejected(self):
+        m = make(revalidate_after_days=7)
+        with pytest.raises(LifecycleError, match="principal-signed"):
+            revalidate(m, None, expected_public_key=PRINCIPAL_VK, at=T0)
 
 
 class TestRefundDispute:

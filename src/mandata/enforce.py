@@ -675,20 +675,23 @@ def _confirm_transition(mandate, tx_id, target, evidence_log, store, at, clock) 
 
 def revalidate(
     mandate: Mandate,
+    instruction=None,
+    expected_public_key: str = "",
     evidence_log: EvidenceLog | None = None,
     at: float | None = None,
     clock: Callable[[], float] = time.time,
 ) -> None:
-    """Record a fresh principal signal on a mandate (MMF revalidation draft).
+    """Apply a principal-signed revalidation instruction (draft §2.3.1).
 
-    A mandate whose bounds set ``revalidate_after_days`` stops authorizing —
-    and stops dispatching pending claims — once its last signal ages past
-    the interval. ``revalidate()`` renews the signal and writes the
-    REVALIDATED record that makes the renewal auditable. The signal is
-    mandate-local state like ``revoked``: persistence across restarts comes
-    from the evidence chain, not the flag.
+    Revalidation extends effective spending authority, so the renewal is an
+    artifact signed by the principal, not a bare call. Seven checks run in
+    the spec'd order; any failure raises ``LifecycleError`` with the stable
+    reason string the draft names, and nothing is recorded — a rejected
+    revalidation leaves no evidence because it changed no state.
     """
-    at = clock() if at is None else at
+    from .revalidation import verify_revalidation_signature
+
+    now = clock() if at is None else at
     if (
         mandate.bounds.revalidate_after_days is None
         and mandate.bounds.decay_halflife_days is None
@@ -697,9 +700,46 @@ def revalidate(
             f"mandate {mandate.mandate_id} declares neither "
             "revalidate_after_days nor decay_halflife_days"
         )
+    if instruction is None:
+        raise LifecycleError(
+            "revalidation requires a principal-signed instruction (draft 2.3.1)"
+        )
+
+    # 1. mandate live
+    if mandate.revoked:
+        raise LifecycleError("mandate revoked")
+    if mandate.expires_at is not None and now > mandate.expires_at:
+        raise LifecycleError("mandate expired")
+    # 2. signature, against the verifier-pinned key only
+    if not verify_revalidation_signature(instruction, expected_public_key):
+        raise LifecycleError("invalid revalidation signature")
+    # 3. binding
+    if instruction.mandate_id != mandate.mandate_id:
+        raise LifecycleError("instruction is for a different mandate")
+    if instruction.principal != mandate.principal:
+        raise LifecycleError("instruction is from a different principal")
+    # 4. no post-dating
+    if instruction.revalidated_at > now:
+        raise LifecycleError("revalidation post-dated")
+    # 5. freshness
+    if now > instruction.instruction_expires_at:
+        raise LifecycleError("revalidation instruction expired")
+    # 6. monotonicity
+    current_signal = mandate.revalidated_at or mandate.issued_at
+    if instruction.revalidated_at <= current_signal:
+        raise LifecycleError("revalidation not newer than current signal")
+
     log = evidence_log or _DEFAULT_LOG
     with mandate._lock:
-        mandate.revalidated_at = at
+        # 7. uniqueness — the evidence chain is the replay registry
+        for rec in log.records:
+            if (
+                rec.event == "REVALIDATED"
+                and rec.mandate_id == mandate.mandate_id
+                and getattr(rec, "reference", "") == instruction.revalidation_id
+            ):
+                raise LifecycleError("revalidation replayed")
+        mandate.revalidated_at = instruction.revalidated_at
         log.append(
             mandate_id=mandate.mandate_id,
             agent=mandate.agent,
@@ -707,12 +747,16 @@ def revalidate(
             amount=None,
             allowed=True,
             check="REVALIDATED",
-            timestamp=at,
-            detail=f"mandate {mandate.mandate_id} revalidated by principal",
+            timestamp=now,
+            detail=(
+                f"mandate {mandate.mandate_id} revalidated by signed instruction "
+                f"{instruction.revalidation_id} (sig {instruction.signature[:16]}…)"
+            ),
             tx_id="",
             event="REVALIDATED",
             currency="",
             status="",
+            reference=instruction.revalidation_id,
         )
 
 

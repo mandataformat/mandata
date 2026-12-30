@@ -15,6 +15,10 @@ from .enforce import (
     void,
 )
 from .evidence import EvidenceLog
+from .revalidation import (
+    RevalidationInstruction,
+    sign_revalidation,
+)
 from .models import CHECKS, EVENTS, Bounds, Decision, EvidenceRecord, Mandate, canonical_number
 from .money import from_minor, register_currency, to_minor
 from .railkey import rail_idempotency_key
@@ -53,6 +57,8 @@ __all__ = [
     "render_receipt",
     "resolve_dispute",
     "revalidate",
+    "RevalidationInstruction",
+    "sign_revalidation",
     "settle",
     "to_minor",
     "void",

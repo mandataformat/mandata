@@ -82,6 +82,63 @@ Distinct from `expires_in_days`: mandate remains valid but
 records a fresh principal signal (evidence: `REVALIDATED`). Answers
 preference drift without revoking and reissuing mandates.
 
+### 2.3.1 Revalidation is a signed instruction, not a bare call
+
+Revalidation extends effective spending authority — it restores decayed
+confirmation thresholds and renews stale mandates — so it receives the
+same security treatment as granting authority in the first place. A bare
+`revalidate(mandate)` carries nothing that identifies its caller: the
+party the decay constrains could, if it reached the call, reset the decay
+it is meant to suffer, and a `REVALIDATED` record would establish only
+that revalidation occurred, not who authorised it. The instruction is
+therefore an artifact, signed by the principal:
+
+```
+lp_fields("MMF-REVALIDATION-1", revalidation_id, mandate_id, principal,
+          revalidated_at, instruction_expires_at)
+```
+
+| Field | Meaning |
+|---|---|
+| `revalidation_id` | unique identifier (`rv_` + 128-bit hex); replay protection |
+| `mandate_id` | the mandate this instruction renews — message binding. Mandates are immutable artifacts, so the identifier pins the version: any change of terms is a reissuance under a new id, never an edit in place |
+| `principal` | MUST equal `mandate.principal` |
+| `revalidated_at` | the fresh principal-signal time, chosen at signing |
+| `instruction_expires_at` | freshness window: the instruction is presentable only until this time |
+| `signature` | Ed25519 over the canonical fields, verified against the principal's trusted key — the same pinning model as credentials |
+
+`revalidate(mandate, instruction, expected_public_key)` MUST verify, in
+this order:
+
+1. **Mandate live.** Not revoked, not expired — revalidating a dead
+   mandate is meaningless.
+2. **Signature.** The instruction signature verifies against the
+   verifier-pinned principal Ed25519 key. Keys are trust inputs from
+   verifier configuration, never from the instruction itself.
+3. **Binding.** `mandate_id` and `principal` match the mandate exactly.
+4. **No post-dating.** `revalidated_at ≤ now` — a principal cannot zero
+   out future decay by signing a signal dated ahead of time.
+5. **Freshness.** `now ≤ instruction_expires_at` — the instruction is a
+   short-lived delivery artifact, not a standing capability.
+6. **Monotonicity.** `revalidated_at` strictly exceeds the mandate's
+   current signal time (`revalidated_at` or `issued_at`) — a genuinely
+   signed but older instruction cannot rewind the decay clock once a
+   newer signal has landed.
+7. **Uniqueness.** `revalidation_id` appears in no prior `REVALIDATED`
+   record for this mandate — the evidence chain is the replay registry.
+
+The `REVALIDATED` evidence record carries `revalidation_id` and the
+instruction signature hash, so the chain now establishes *who authorised
+the renewal*, verifiably — not merely that renewal occurred.
+
+The same caller-anonymity argument applies to every principal-side act
+in this draft — `confirm()` and `reject()` append evidence *naming* the
+principal rather than proving them. The signed-instruction mechanism
+generalises to those acts unchanged; revalidation is specified first
+because decay makes it the one the constrained party profits from
+forging. PQ signing of instructions follows the credential profile when
+that profile is adopted.
+
 ### 2.4 Post-settlement evidence: `refund()` and `dispute()`
 
 - `refund(mandate, tx_id, amount, reason=None)` — requires SETTLED;
