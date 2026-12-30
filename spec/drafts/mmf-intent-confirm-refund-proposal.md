@@ -328,10 +328,27 @@ belongs inside identity is a question for the intent-binding layer
 
 Backwards compatibility: requests that carry no scope context are
 byte-identical in behaviour to v0.3.24 — replay and conflict semantics
-are unchanged on the frozen surface. Stores migrate with nullable
-columns; legacy rows carry NULL context, and a retry that newly adds
-context to such a transaction conflicts, which is the fail-safe
-direction.
+are unchanged on the frozen surface.
+
+**Migration of pre-identity stores.** Legacy rows carry NULL context,
+which is ambiguous between "the request carried none" and "context
+influenced the decision but was never recorded" — the draft scope
+features shipped in the Python package before identity covered them, so
+the second case can exist in principle in long-lived SQLite stores. Rows
+therefore carry an `identity_version` (0 for migrated rows, 1 for
+identity-aware writes). The policy is precise about where the ambiguity
+is security-relevant: on chains declaring scope bounds, a version-0
+authorization cannot be claimed — the caller re-presents the request
+under a fresh tx_id for an identity-aware decision; on scope-free chains
+legacy rows are unaffected, because context could not have influenced
+their decisions either way. Replay semantics for legacy rows are
+unchanged (a context-free retry replays; a context-carrying retry
+conflicts), with the enforcement point deliberately at claim: replay can
+reveal nothing new, but dispatch is where substitution would become a
+payment. In-flight authorizations are typically minutes old, so the
+expected blast radius of the re-authorization requirement is empty in
+practice; it exists for correctness of the worst case, not the expected
+one.
 
 ## 3. Conformance vector plan
 

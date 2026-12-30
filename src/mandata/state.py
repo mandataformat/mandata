@@ -73,6 +73,12 @@ class TxRecord:
     # adding context on retry is a substitution too.
     merchant_category: str | None = None
     merchant_geo: str | None = None
+    # 0 = written before request identity covered scope context (a legacy
+    # migration row: NULL context is ambiguous between "the request carried
+    # none" and "context was never recorded"). 1 = written by identity-aware
+    # code, NULL meaningfully means no context. The distinction is load-bearing
+    # at claim time only for scope-declaring chains; see enforce.claim().
+    identity_version: int = 1
 
     @property
     def authorized_amount(self) -> int | None:
@@ -276,6 +282,7 @@ class SQLiteStore:
             ("dispute_state", "TEXT NOT NULL DEFAULT ''"),
             ("merchant_category", "TEXT"),
             ("merchant_geo", "TEXT"),
+            ("identity_version", "INTEGER NOT NULL DEFAULT 0"),
         ):  # migrate a pre-0.5 store
             if col not in tcols:
                 self._conn.execute(f"ALTER TABLE txs ADD COLUMN {col} {ddl}")
@@ -363,8 +370,8 @@ class SQLiteStore:
             row = self._conn.execute(
                 "SELECT tx_id, mandate_id, payee, amount, currency, allowed, check_id, "
                 "status, clamped, requested_amount, effective_amount, effective_cap, "
-                "decided_at, refunded_amount, dispute_state, merchant_category, merchant_geo "
-                "FROM txs WHERE tx_id = ?",
+                "decided_at, refunded_amount, dispute_state, merchant_category, merchant_geo, "
+                "identity_version FROM txs WHERE tx_id = ?",
                 (tx_id,),
             ).fetchone()
         if row is None:
@@ -372,7 +379,8 @@ class SQLiteStore:
         return TxRecord(*row[:5], bool(row[5]), row[6], row[7],
                         bool(row[8]), row[9], row[10], row[11],
                         row[12], row[13], row[14] or "",
-                        merchant_category=row[15], merchant_geo=row[16])
+                        merchant_category=row[15], merchant_geo=row[16],
+                        identity_version=row[17])
 
     def put_tx(self, tx: TxRecord) -> None:
         with self._lock:
@@ -380,8 +388,9 @@ class SQLiteStore:
                 "INSERT OR REPLACE INTO txs "
                 "(tx_id, mandate_id, payee, amount, currency, allowed, check_id, "
                 "status, clamped, requested_amount, effective_amount, effective_cap, "
-                "decided_at, refunded_amount, dispute_state, merchant_category, merchant_geo) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "decided_at, refunded_amount, dispute_state, merchant_category, merchant_geo, "
+                "identity_version) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     tx.tx_id,
                     tx.mandate_id,
@@ -400,6 +409,7 @@ class SQLiteStore:
                     tx.dispute_state,
                     tx.merchant_category,
                     tx.merchant_geo,
+                    tx.identity_version,
                 ),
             )
 

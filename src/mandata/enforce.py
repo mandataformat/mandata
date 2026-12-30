@@ -359,6 +359,26 @@ def claim(
                 f"authorized transaction {tx_id} ({tx.merchant_category!r}, {tx.merchant_geo!r})"
             )
             cause = "BINDING"
+        elif tx.identity_version == 0 and any(
+            node.bounds.merchant_categories or node.bounds.geo_scope for node in chain
+        ):
+            # Legacy-migration fail-closed (issue #74): a pre-identity row's
+            # NULL context cannot be distinguished between "the request
+            # carried none" and "context influenced the decision but was
+            # never recorded". On a scope-declaring chain the second case is
+            # security-relevant, so the authorization cannot dispatch: the
+            # caller must re-present the request under a fresh tx_id and
+            # obtain an identity-aware decision. Scope-free chains are
+            # unaffected because context could not have influenced their
+            # decisions. Rows in terminal or post-claim states never reach
+            # this branch.
+            err = (
+                f"transaction {tx_id} was authorized before request identity covered "
+                "scope context and the chain declares scope bounds; its context "
+                "provenance is unknowable. Re-present the request under a new tx_id "
+                "for a fresh identity-aware authorization"
+            )
+            cause = "LEGACY_IDENTITY"
         else:
             for node in chain:
                 if node.revoked:

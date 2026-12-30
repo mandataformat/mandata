@@ -154,3 +154,93 @@ def test_sqlite_context_survives_restart(tmp_path):
     assert not d.allowed and d.check == "TX_CONFLICT"
     d2 = enforce(m2, "tesco", 500, "GBP", at=T0 + 130, merchant_category="5411", tx_id="TX-10")
     assert d2.replayed and d2.allowed
+
+def insert_legacy_row(db_path, tx_id, mandate_id, payee="tesco", amount=500,
+                      currency="GBP", status="AUTHORIZED"):
+    """Write a row exactly as pre-identity code would have: no context
+    columns populated, no identity version. Simulates a pre-fix database."""
+    import sqlite3
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        "INSERT OR REPLACE INTO txs (tx_id, mandate_id, payee, amount, currency, "
+        "allowed, check_id, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        (tx_id, mandate_id, payee, amount, currency, 1, "WITHIN", status),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_legacy_row_on_scope_declaring_chain_cannot_claim(tmp_path):
+    from mandata.enforce import LifecycleError
+    db = tmp_path / "legacy.db"
+    store = SQLiteStore(db)  # creates migrated schema
+    m = make_in_store(store, merchant_categories=["5411"])
+    insert_legacy_row(db, "TX-L1", m.mandate_id)
+    with pytest.raises(LifecycleError) as exc:
+        claim(m, "TX-L1", "tesco", 500, "GBP", at=T0 + 90)
+    assert "identity" in str(exc.value).lower() and "new tx_id" in str(exc.value), (
+        "a pre-identity authorization on a scope-declaring chain must require "
+        "re-authorization: NULL context provenance is unknowable"
+    )
+
+
+def test_legacy_row_on_scope_free_chain_claims_normally(tmp_path):
+    db = tmp_path / "legacy2.db"
+    store = SQLiteStore(db)
+    m = make_in_store(store)  # no scope bounds anywhere
+    insert_legacy_row(db, "TX-L2", m.mandate_id)
+    rec = claim(m, "TX-L2", "tesco", 500, "GBP", at=T0 + 90)
+    assert rec.status == "CLAIMED", (
+        "context could not have influenced a scope-free decision, so legacy "
+        "rows there are unaffected"
+    )
+
+
+def test_new_row_on_scope_declaring_chain_unaffected(tmp_path):
+    db = tmp_path / "fresh.db"
+    store = SQLiteStore(db)
+    m = make_in_store(store, merchant_categories=["5411"])
+    enforce(m, "tesco", 500, "GBP", at=T0 + 60, merchant_category="5411", tx_id="TX-N1")
+    rec = claim(m, "TX-N1", "tesco", 500, "GBP", merchant_category="5411", at=T0 + 90)
+    assert rec.status == "CLAIMED"
+
+
+def test_legacy_row_reads_back_version_zero(tmp_path):
+    db = tmp_path / "legacy3.db"
+    store = SQLiteStore(db)
+    m = make_in_store(store)
+    insert_legacy_row(db, "TX-L3", m.mandate_id)
+    tx = store.get_tx("TX-L3")
+    assert tx.identity_version == 0
+    assert tx.merchant_category is None and tx.merchant_geo is None
+
+
+def test_migrated_schema_preserves_existing_rows(tmp_path):
+    """Opening a pre-migration database adds columns without touching data."""
+    import sqlite3
+    db = tmp_path / "old.db"
+    conn = sqlite3.connect(db)
+    # The realistic pre-identity schema: every column through the pre-#76
+    # migration set (dispute_state), none of the identity columns.
+    conn.execute(
+        "CREATE TABLE txs (tx_id TEXT PRIMARY KEY, mandate_id TEXT, payee TEXT, "
+        "amount INTEGER, currency TEXT, allowed INTEGER, check_id TEXT, status TEXT, "
+        "clamped INTEGER NOT NULL DEFAULT 0, requested_amount INTEGER, "
+        "effective_amount INTEGER, effective_cap INTEGER, "
+        "decided_at REAL NOT NULL DEFAULT 0, refunded_amount INTEGER NOT NULL DEFAULT 0, "
+        "dispute_state TEXT NOT NULL DEFAULT '')"
+    )
+    conn.execute(
+        "INSERT INTO txs (tx_id, mandate_id, payee, amount, currency, allowed, check_id, status) "
+        "VALUES ('TX-OLD', 'm1', 'tesco', 500, 'GBP', 1, 'WITHIN', 'AUTHORIZED')"
+    )
+    conn.execute(
+        "CREATE TABLE spend (mandate_id TEXT, ts REAL, amount INTEGER, tx_id TEXT, "
+        "released INTEGER NOT NULL DEFAULT 0)"
+    )
+    conn.commit()
+    conn.close()
+    store = SQLiteStore(db)  # migration runs here
+    tx = store.get_tx("TX-OLD")
+    assert tx is not None and tx.payee == "tesco" and tx.identity_version == 0
+
