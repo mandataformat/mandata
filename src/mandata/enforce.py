@@ -72,6 +72,7 @@ def enforce(
     tx_id: str | None = None,
     merchant_category: str | None = None,
     merchant_geo: str | None = None,
+    action_kind: str | None = None,
     context_hash: str | None = None,
 ) -> Decision:
     """Evaluate a proposed transaction against its mandate (MMF §5).
@@ -106,6 +107,7 @@ def enforce(
     _check_scalars(
         tx_id=tx_id, payee=payee, currency=currency,
         merchant_category=merchant_category, merchant_geo=merchant_geo,
+        action_kind=action_kind,
         context_hash=context_hash,
         mandate_id=mandate.mandate_id, agent=mandate.agent,
     )
@@ -189,6 +191,7 @@ def enforce(
                 principal_key,
                 merchant_category,
                 merchant_geo,
+                action_kind,
                 ledger,
                 log,
             )
@@ -1110,7 +1113,7 @@ def _spend(node: Mandate, store, at: float, window_days: int | None) -> tuple[in
 
 def _evaluate(
     mandate, chain, payee, amount, currency, at, store, registry, credential, key,
-    merchant_category=None, merchant_geo=None, ledger=None, log=None,
+    merchant_category=None, merchant_geo=None, action_kind=None, ledger=None, log=None,
 ):
     """Return (allowed, check_id, advisory_detail, effective_amount, effective_cap).
 
@@ -1216,6 +1219,35 @@ def _evaluate(
         if node.bounds.allowed_payees and payee not in node.bounds.allowed_payees:
             return False, "PAYEE", f"payee '{payee}' not in allowed set", None, None
 
+    # Operation-kind scope (MMF operation-kind draft): when a mandate
+    # declares the permitted operation kinds, the rail must supply the
+    # request's kind. Missing context fails closed as SCOPE_UNVERIFIED
+    # unless the leaf opts to park it for confirmation; a supplied kind
+    # outside the declared set denies as ACTION_KIND. Evaluated before the
+    # merchant envelope: operation kind is the coarsest scope dimension.
+    for node in chain:
+        if node.bounds.action_kinds:
+            if action_kind is None:
+                if not mandate.bounds.confirm_unscoped:
+                    return (
+                        False,
+                        "SCOPE_UNVERIFIED",
+                        (
+                            f"{_label(node, mandate)} declares action_kinds "
+                            "but the request carries no action_kind context"
+                        ),
+                        None,
+                        None,
+                    )
+            elif action_kind not in node.bounds.action_kinds:
+                return (
+                    False,
+                    "ACTION_KIND",
+                    f"operation kind {action_kind!r} outside {_label(node, mandate)} scope",
+                    None,
+                    None,
+                )
+
     # Intent scope (MMF confirm draft): when a mandate declares the merchant
     # envelope, the rail must supply it. Missing context fails closed as
     # SCOPE_UNVERIFIED unless the leaf opts to park it for confirmation.
@@ -1286,7 +1318,8 @@ def _evaluate(
     unscoped = (
         b.confirm_unscoped
         and ((b.merchant_categories and merchant_category is None)
-             or (b.geo_scope and merchant_geo is None))
+             or (b.geo_scope and merchant_geo is None)
+             or (b.action_kinds and action_kind is None))
     )
     if unscoped:
         return (
