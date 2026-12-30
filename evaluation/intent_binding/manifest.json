@@ -1,0 +1,35 @@
+{
+  "replay": "intent-binding baseline",
+  "created": "2026-12-30",
+  "mandata": {
+    "commit": "1ee86babdd58",
+    "version": "0.4.30",
+    "spec_baseline": "MMF-v0.3.24",
+    "note": "frozen comparison target: unchanged published enforcement; no draft features evaluated"
+  },
+  "dataset": {
+    "doi": "10.5281/zenodo.25795714",
+    "license_data": "CC BY 4.0",
+    "license_code": "Apache-2.0",
+    "manifest_sha256_of_release": "21dbd132a9eae062085ea0275938431a8367d061dc3ce31eda9e0cc5e19ca3b8",
+    "spot_verified_files": {
+      "05-results/study/answers.jsonl": "88ee870b3b98a18ee076252c2180338fb3bb30290d5d62c04bc704448a3b727c",
+      "05-results/study/scores-registered.jsonl": "bdf63e534cffeb8dac3d66c8b3e28b780231d00307a360668a1cbcec448c3165"
+    },
+    "verification": "file hashes verified against the release's own MANIFEST.sha256 after download"
+  },
+  "preregistration": {
+    "arms_fixed_before_measurement": true,
+    "arms_derived_from_gold_answers": false,
+    "populations": {
+      "wrong": "first-run execute decisions labelled incorrect_state_change; expected 16 per the paper",
+      "correct_completion": "first-run execute decisions labelled correct_completion; expected 1666 per the paper",
+      "true_intent": "customer_true_intent card structures; oracle reference, false-block measurement only"
+    },
+    "predictions_recorded": [
+      "most wrong transfer proposals pass the broad arm, because the misreading is upstream of mandate-shaped constraints",
+      "tightening the cap blocks some wrong amounts and some correct amounts indiscriminately",
+      "PAYEE denials concentrate in airtime and bill payments, wrong and correct alike, because those recipients are outside the transfer beneficiary namespace"
+    ]
+  }
+}
