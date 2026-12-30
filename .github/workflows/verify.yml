@@ -1,0 +1,54 @@
+name: Verify
+
+# The complete verification surface as a reusable workflow. Both ci.yml
+# (push/PR) and release.yml (tag publication) call this, so the exact same
+# matrix, lint, PQ profile and TypeScript suites gate both merging and
+# publishing. The verify-complete aggregate exists so branch protection can
+# require one stable check context instead of naming every matrix leg.
+
+on:
+  workflow_call:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.10", "3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - run: pip install -e . pytest ruff
+      - run: ruff check .
+      - run: pytest -q
+
+  test-pq:
+    # The base matrix validates the no-extra path (PQ tests must skip, not
+    # fail). This job validates the experimental profile itself.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - run: pip install -e .[pq] pytest ruff
+      - run: pytest tests/test_pq.py -q
+
+  test-ts:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@2028fbc5c25fe9cf00d9f06a71cc4710d4507903 # v6.0.0
+        with:
+          node-version: "24"
+      - run: cd ts && npm ci && npm test
+
+  verify-complete:
+    # Single aggregating check context: branch protection requires this one
+    # job, which is green only when every leg of the matrix is green.
+    runs-on: ubuntu-latest
+    needs: [test, test-pq, test-ts]
+    steps:
+      - run: echo "all verification legs green"
