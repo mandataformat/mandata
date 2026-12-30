@@ -106,6 +106,24 @@ to positional notation**:
 5. NaN and ±infinity are not canonicalizable; producing them is an error,
    never a payload.
 
+Two environment-independence requirements complete the rule:
+
+6. **The rendering depends only on the input value.** It MUST NOT consult
+   ambient, configurable numeric state — decimal-context precision, rounding
+   modes, locale — because a hash that changes with the host application's
+   arithmetic settings fails independent verification in exactly the way
+   canonicalisation exists to prevent. (The Python reference implementation
+   before this correction routed through `Decimal.normalize()`, which rounds
+   to the ambient context precision: an accounting application that lowered
+   `getcontext().prec` for its own arithmetic silently altered every hash
+   Mandata produced. Regression tests now render across precision settings.)
+7. **The canonical domain is the set of IEEE-754 double values.** Integer
+   inputs render only when exactly representable as a double. Larger
+   integers are non-canonicalizable — they have no cross-implementation
+   meaning, since a JavaScript implementation cannot hold them distinctly
+   at all. This is consistent with the frozen specification's amount bound
+   of 2⁵³−1 and is the reason that bound exists.
+
 Vector file `spec/drafts/vectors/canonical-number.json` pins the rule
 across the divergence surface: exponent expansion in both directions to
 the extremes of the double range, negative zero, shortest-round-trip

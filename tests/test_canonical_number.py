@@ -55,3 +55,72 @@ def test_mutation_exponent_form_is_caught():
 def test_mutation_trailing_zero_is_caught():
     assert canonical_number(100.0) != "100.0"
     assert canonical_number(0.5) != "0.50"
+
+
+def test_output_invariant_under_decimal_precision_changes():
+    """Regression for the v0.4.28 defect: the implementation routed through
+    Decimal.normalize(), which rounds to the ambient decimal-context
+    precision — an application changing getcontext().prec for its own
+    arithmetic silently altered every hash Mandata produced. Canonicalisation
+    must depend only on the input value."""
+    import decimal
+
+    samples = [
+        1798600000.1234567,  # the reviewer's reproduction case
+        49.99, 1e-7, 0.1, 1 / 3, 1700000000.5, 1e21, 1e-21,
+        0.30000000000000004, 123456789.12345679, 1.5e-10,
+    ]
+    baseline = {x: canonical_number(x) for x in samples}
+    original_prec = decimal.getcontext().prec
+    try:
+        for prec in (6, 12, 17, 20, 50, 100):
+            decimal.getcontext().prec = prec
+            for x in samples:
+                assert canonical_number(x) == baseline[x], (
+                    f"canonical_number({x!r}) changed under precision {prec}: "
+                    f"{canonical_number(x)!r} != {baseline[x]!r}"
+                )
+    finally:
+        decimal.getcontext().prec = original_prec
+
+
+def test_integer_domain_is_the_double_domain():
+    """Integers render only when exactly representable as IEEE-754 doubles —
+    anything larger has no cross-implementation meaning because JavaScript
+    cannot hold it distinctly at all (spec/drafts §3.0)."""
+    # exactly representable: render exactly
+    assert canonical_number(2**53) == "9007199254740992"
+    assert canonical_number(2**53 - 1) == "9007199254740991"
+    assert canonical_number(-(2**53)) == "-9007199254740992"
+    assert canonical_number(0) == "0"
+    # beyond the double domain: reject, never render different bytes
+    import pytest
+    for x in (2**53 + 1, 10**25, 10**400, -(2**53) - 1):
+        with pytest.raises(ValueError):
+            canonical_number(x)
+
+
+def test_v0428_defect_would_have_been_caught():
+    """Mutation verification for the regression test itself: the old
+    Decimal-based implementation MUST fail the invariance test — otherwise
+    the test proves nothing."""
+    import decimal
+    from decimal import Decimal
+
+    def old_impl(x):
+        d = Decimal(repr(float(x))).normalize()
+        s = format(d, "f")
+        return "0" if s in ("-0", "") else s
+
+    x = 1798600000.1234567
+    original_prec = decimal.getcontext().prec
+    try:
+        decimal.getcontext().prec = 28
+        baseline = old_impl(x)
+        decimal.getcontext().prec = 12
+        assert old_impl(x) != baseline, (
+            "the old implementation no longer exhibits the defect — "
+            "the regression test's premise is gone and it should be re-derived"
+        )
+    finally:
+        decimal.getcontext().prec = original_prec

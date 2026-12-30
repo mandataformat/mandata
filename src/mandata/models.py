@@ -4,11 +4,11 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from decimal import Decimal
 
 from .money import is_minor_amount
 
@@ -87,12 +87,56 @@ def canonical_number(x: float) -> str:
 
     Shortest round-trip decimal, no exponent, no trailing zeros:
     100.0 -> "100", 49.990 -> "49.99", 1e-7 -> "0.0000001".
+
+    Pure string manipulation over Python's shortest-round-trip repr — the
+    same algorithm as the TypeScript implementation — so the output depends
+    only on the input value. (An earlier version routed through
+    ``Decimal.normalize()``, which rounds to the *ambient* decimal-context
+    precision: an application that changed ``decimal.getcontext().prec`` for
+    its own arithmetic silently altered every hash Mandata produced.)
+
+    The canonical domain is the set of IEEE-754 double values. Integer
+    inputs render only when exactly representable as a double — anything
+    larger has no cross-implementation meaning, since JavaScript cannot hold
+    it distinctly at all.
     """
-    if isinstance(x, bool) or not math.isfinite(float(x)):
+    if isinstance(x, bool):
+        raise TypeError(f"non-canonicalizable number: {x!r}")
+    if isinstance(x, int):
+        try:
+            if float(x) != x:
+                raise ValueError(f"non-canonicalizable number: {x!r}")
+        except OverflowError as exc:
+            raise ValueError(f"non-canonicalizable number: {x!r}") from exc
+        return str(x)
+    if not math.isfinite(float(x)):
         raise ValueError(f"non-canonicalizable number: {x!r}")
-    d = Decimal(x if isinstance(x, int) else repr(float(x))).normalize()
-    s = format(d, "f")
+    s = repr(float(x))
+    if "e" in s or "E" in s:
+        s = _expand_exponent(s)
+    # shortest round-trip digits never carry fractional trailing zeros in the
+    # mantissa, but integral floats render as "100.0" — strip the fraction's
+    # trailing zeros and a bare trailing point
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
     return "0" if s in ("-0", "") else s
+
+
+def _expand_exponent(s: str) -> str:
+    """Expand scientific notation positionally: '1e-07' -> '0.0000001',
+    '1e+21' -> '1000000000000000000000'. Mirrors expandExponent in
+    ts/src/canonical.ts line for line."""
+    m = re.fullmatch(r"(-?)(\d+)(?:\.(\d+))?[eE]([+-]?\d+)", s)
+    sign, intpart, fracpart, exponent = m.groups()
+    digits = intpart + (fracpart or "")
+    point = len(intpart) + int(exponent)
+    if point <= 0:
+        out = "0." + "0" * (-point) + digits
+    elif point >= len(digits):
+        out = digits + "0" * (point - len(digits))
+    else:
+        out = digits[:point] + "." + digits[point:]
+    return sign + out
 
 
 def _is_finite_number(x) -> bool:
