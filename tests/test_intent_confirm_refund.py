@@ -816,6 +816,85 @@ class TestSignedRevalidation:
                     credential=cred, principal_key=PRINCIPAL_VK)
         store._conn.close()
 
+    def test_cross_mandate_substitution_rejected(self):
+        # a GENUINE signed renewal for mandate A, embedded in a record
+        # labeled for mandate B: valid signature, valid artifact — but the
+        # binding is wrong, so B must gain nothing and the evidence hard-fails
+        log = EvidenceLog()
+        m_a = make(revalidate_after_days=7)
+        m_b = make(revalidate_after_days=7)
+        genuine_for_a = instruction_for(m_a, T0 + 100 * DAY, ttl=200 * DAY)
+        from mandata.revalidation import artifact_digest_for, instruction_json
+        log.append(
+            mandate_id=m_b.mandate_id, agent=m_b.agent, payee="", amount=None,
+            allowed=True, check="REVALIDATED", timestamp=T0,
+            detail=instruction_json(genuine_for_a), event="REVALIDATED",
+            reference=genuine_for_a.revalidation_id,
+            artifact_digest=artifact_digest_for(genuine_for_a),
+        )
+        instr = instruction_for(m_b, T0 + 8 * DAY, ttl=3 * DAY)
+        with pytest.raises(LifecycleError, match="different mandate"):
+            revalidate(m_b, instr, expected_public_key=PRINCIPAL_VK,
+                       at=T0 + 8 * DAY + 100, evidence_log=log)
+
+    def test_shared_log_multi_principal_isolation(self):
+        # Alice and Bob renew through the same shared evidence log. Bob's
+        # genuine renewal must neither break Alice's operations (his key is
+        # not hers) nor contribute any authority to her mandate.
+        log = EvidenceLog()
+        BOB_SEED = bytes.fromhex("03" * 32)
+        alice = make(revalidate_after_days=7)
+        bob = make(revalidate_after_days=7)
+        # Bob's genuine renewal, signed with Bob's key, sits in the shared log
+        bob_instr = instruction_for(bob, T0 + 9 * DAY, seed=BOB_SEED)
+        from nacl.signing import SigningKey as _SK2
+
+        from mandata.enforce import revalidate as _revalidate
+        bob_vk = _SK2(BOB_SEED).verify_key.encode().hex()
+        _revalidate(bob, bob_instr, expected_public_key=bob_vk,
+                    at=T0 + 9 * DAY, evidence_log=log)
+        # Alice's renewal and enforcement proceed unaffected
+        _revalidate(alice, instruction_for(alice, T0 + 8 * DAY),
+                    expected_public_key=PRINCIPAL_VK, at=T0 + 8 * DAY,
+                    evidence_log=log)
+        from mandata.credentials import issue_credential
+        cred = issue_credential(alice, _SK(PRINCIPAL_SEED))
+        decision = enforce(alice, "merchant", 1000, "USD", at=T0 + 9 * DAY,
+                           evidence_log=log, tx_id="alice-tx",
+                           credential=cred, principal_key=PRINCIPAL_VK)
+        assert decision.allowed, f"cross-principal interference: {decision.reason}"
+
+    def test_sqlite_restart_claim_enforces_recovered_renewal(self, tmp_path):
+        # dispatch after restart: claim() must enforce the chain-recovered
+        # renewal state — a mandate whose renewal only exists in the chain
+        # is dispatchable within its renewed window, not falsely stale
+        from mandata.state import SQLiteStore
+        db = tmp_path / "claim-restart.db"
+        store = SQLiteStore(db)
+        log = EvidenceLog(store=store)
+        m = make(revalidate_after_days=7)
+        revalidate(m, instruction_for(m, T0 + 10 * DAY),
+                   expected_public_key=PRINCIPAL_VK, at=T0 + 10 * DAY,
+                   evidence_log=log)
+        # authorize a transaction before the restart
+        enforce(m, "merchant", 1000, "USD", at=T0 + 10 * DAY, tx_id="tx-claim",
+                evidence_log=log, store=store)
+        store._conn.close()
+
+        # restart, then claim at T0+14d — stale by issue time (14 > 7),
+        # live by the recovered renewal at T0+10d (14 < 17)
+        store2 = SQLiteStore(db)
+        log2 = EvidenceLog(store=store2)
+        m2 = make(revalidate_after_days=7)
+        m2.mandate_id = m.mandate_id
+        m2._state = store2
+        assert m2.revalidated_at is None
+        tx = claim(m2, "tx-claim", "merchant", 1000, "USD",
+                   evidence_log=log2, store=store2, at=T0 + 14 * DAY,
+                   principal_key=PRINCIPAL_VK)
+        assert tx.status == "CLAIMED", "dispatch must honor the recovered renewal"
+        store2._conn.close()
+
     def test_revoke_first_revalidation_rejected(self):
         # deterministic linearisation, direction one: revocation enters its
         # critical section first, so the revalidation observes the revoked

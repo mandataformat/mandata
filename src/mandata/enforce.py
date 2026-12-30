@@ -350,7 +350,7 @@ def claim(
                         cause = "EXPIRED"
                         break
             recovered = (
-                _recovered_signals(log, principal_key) if principal_key else {}
+                _recovered_signals(chain, log, principal_key) if principal_key else {}
             )
             if err is None:
                 for node in chain:
@@ -720,6 +720,11 @@ def _authenticate_evidence_artifact(rec, key: str):
         raise LifecycleError(
             "unauthenticatable revalidation evidence: id commitment mismatch"
         )
+    if instr.mandate_id != rec.mandate_id:
+        raise LifecycleError(
+            "unauthenticatable revalidation evidence: instruction is for a "
+            "different mandate than the record carrying it"
+        )
     if artifact_digest_for(instr) != rec.artifact_digest:
         raise LifecycleError(
             "unauthenticatable revalidation evidence: artifact commitment mismatch"
@@ -731,17 +736,27 @@ def _authenticate_evidence_artifact(rec, key: str):
     return instr
 
 
-def _recovered_signals(log, key: str) -> dict:
-    """Newest authenticated principal signal per mandate, from the evidence
-    chain — the durable part of revalidation state. Empty when no key is
-    pinned, because no signed revalidation could ever have been applied."""
+def _recovered_signals(chain, log, key: str) -> dict:
+    """Newest authenticated principal signal per mandate in the authority
+    chain being evaluated, from the evidence chain — the durable part of
+    revalidation state. Records for mandates outside the chain are not
+    theirs to judge: a shared log holds many principals' evidence, and
+    authenticating a stranger's valid record against this key would reject
+    genuine evidence and break isolation. Empty when no key is pinned,
+    because no signed revalidation could ever have been applied."""
     if not key:
         return {}
+    principals = {node.mandate_id: node.principal for node in chain}
     signals: dict[str, float] = {}
     for rec in log.records:
-        if rec.event != "REVALIDATED":
+        if rec.event != "REVALIDATED" or rec.mandate_id not in principals:
             continue
         instr = _authenticate_evidence_artifact(rec, key)
+        if instr.principal != principals[rec.mandate_id]:
+            raise LifecycleError(
+                "unauthenticatable revalidation evidence: instruction is from "
+                "a different principal than the mandate it renews"
+            )
         signals[rec.mandate_id] = max(
             signals.get(rec.mandate_id, 0.0), instr.revalidated_at
         )
@@ -841,6 +856,11 @@ def revalidate(
             # instruction is authenticated against its commitments and the
             # pinned key — corruption raises rather than silently vanishing
             instr = _authenticate_evidence_artifact(rec, expected_public_key)
+            if instr.principal != mandate.principal:
+                raise LifecycleError(
+                    "unauthenticatable revalidation evidence: instruction is "
+                    "from a different principal than the mandate it renews"
+                )
             chain_signal = max(chain_signal, instr.revalidated_at)
         # 6. monotonicity
         current_signal = max(mandate.revalidated_at or mandate.issued_at, chain_signal)
@@ -1100,7 +1120,7 @@ def _evaluate(
     # process memory: after a restart the in-memory flag is gone, and a
     # mandate renewed before the restart must keep the benefit of that
     # renewal — while forged evidence raises rather than granting it.
-    recovered = _recovered_signals(log, key) if log is not None else {}
+    recovered = _recovered_signals(chain, log, key) if log is not None else {}
 
     for node in chain:
         interval = node.bounds.revalidate_after_days

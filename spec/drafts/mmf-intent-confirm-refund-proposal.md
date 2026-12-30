@@ -150,6 +150,20 @@ all, so the absence of a key correctly means there is nothing to recover.
 Key rotation interacts with this rule and is future work: artifacts
 signed under a retired key will fail authentication until the rotation
 profile defines how historical keys remain verifiable.
+
+**Identity binding and principal isolation.** Authentication also binds
+identity: the mandate named inside the signed instruction must equal the
+mandate the evidence record claims, and the principal inside the
+instruction must equal the mandate's own principal — a genuine renewal
+for one mandate contributes nothing to another, however valid its
+signature. Recovery is scoped to the authority chain under evaluation:
+a shared evidence log holds many principals' records, and records for
+mandates outside the chain are not this evaluation's to judge — scanning
+them against this chain's pinned key would reject genuine evidence and
+break the isolation between principals sharing infrastructure. (Within a
+chain, the single pinned key authenticates every node, matching the
+credential model's existing one-key-per-evaluation shape; cross-principal
+delegation chains are beyond both models today.)
 7. **Uniqueness.** `revalidation_id` appears in no prior `REVALIDATED`
    record for this mandate — the evidence chain is the replay registry.
    With content-addressed ids, exact re-application is already excluded by
