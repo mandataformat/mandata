@@ -298,6 +298,169 @@ def main() -> None:
     )
     print(f"wrote {len(policy_vectors)} policy vectors")
 
+    generate_coverage_vectors()
+
+
+
+
+
+def generate_coverage_vectors() -> None:
+    """PQ-E: checkpoint coverage — the vector group exercising draft §3.3's
+    recomputation, which the cross-verification vectors cannot because they
+    carry no chain.
+
+    The chain is real: five evidence records with correct linkage, generated
+    through the reference implementation's own canonical serialization, with
+    each record's expected hash pinned so implementations verify their
+    reconstruction before they verify coverage. The checkpoint carries a
+    fractional timestamp — canonical-number rendering is exercised in situ.
+    Mutations are structured operations, not pre-mutated copies, so both
+    harnesses apply the identical tamper to the identical bytes.
+    """
+    import hashlib
+    import sys
+    sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+    from mandata.models import EvidenceRecord
+    from mandata.pq import CONTEXT_CHECKPOINT, checkpoint_payload
+
+    # five deterministic records — a small but real enforcement history:
+    # two authorizations, a claim, a denial, a settle
+    seeds = [
+        {"mandate_id": "m-root", "agent": "procurement-bot", "payee": "tesco.com",
+             "amount": 1200, "allowed": True, "check": "OK", "status": "AUTHORIZED",
+             "currency": "GBP", "tx_id": "tx-001", "event": "DECISION",
+             "timestamp": 1700000000.125},
+        {"mandate_id": "m-root", "agent": "procurement-bot", "payee": "amazon.co.uk",
+             "amount": 3400, "allowed": True, "check": "OK", "status": "AUTHORIZED",
+             "currency": "GBP", "tx_id": "tx-002", "event": "DECISION",
+             "timestamp": 1700000100.25},
+        {"mandate_id": "m-root", "agent": "procurement-bot", "payee": "tesco.com",
+             "amount": 1200, "allowed": True, "check": "CLAIM", "status": "CLAIMED",
+             "currency": "GBP", "tx_id": "tx-001", "event": "CLAIM",
+             "reference": "camt.053-entry-0001", "timestamp": 1700000200.375},
+        {"mandate_id": "m-root", "agent": "procurement-bot", "payee": "unknown-shop.example",
+             "amount": 500, "allowed": False, "check": "PAYEE", "status": "DENIED",
+             "currency": "GBP", "tx_id": "tx-003", "event": "DECISION",
+             "timestamp": 1700000300.5},
+        {"mandate_id": "m-root", "agent": "procurement-bot", "payee": "amazon.co.uk",
+             "amount": 3400, "allowed": True, "check": "SETTLE", "status": "SETTLED",
+             "currency": "GBP", "tx_id": "tx-002", "event": "SETTLE",
+             "reference": "camt.053-entry-0002", "timestamp": 1700000400.625},
+    ]
+    prev = "0" * 64
+    chain = []
+    for seed in seeds:
+        rec = EvidenceRecord(prev_hash=prev, detail="", **seed)
+        chain.append({
+            **{k: seed[k] for k in (
+                "mandate_id", "agent", "payee", "amount", "currency",
+                "allowed", "check", "status", "tx_id", "event", "timestamp")},
+            "reference": seed.get("reference", ""),
+            "expected_prev_hash": prev,
+            "expected_hash": rec.hash,
+        })
+        prev = rec.hash
+
+    # checkpoint over all five — fractional timestamp exercises the
+    # canonical-number rule inside a real signed payload
+    cp_ts = 1700000500.5
+    payload = checkpoint_payload(chain[-1]["expected_hash"], len(chain), cp_ts)
+    pq_pk, pq_sk = ML_DSA_87.key_derive(bytes.fromhex(PQ_SEED_HEX))
+    pq_sig = ML_DSA_87.sign(pq_sk, payload, ctx=CONTEXT_CHECKPOINT, deterministic=True).hex()
+
+    # payload hash pinned so implementations can verify payload construction
+    # before they verify the signature over it
+    vector = {
+        "id": "PQ-E",
+        "kind": "pq-checkpoint-coverage",
+        "status": "EXPERIMENTAL",
+        "note": (
+            "Coverage means recomputation (draft 3.3): a conforming implementation MUST recompute "
+            "the hash chain over the first record_count records and require it to end at head_hash. "
+            "The chain below is real — correct linkage, pinned per-record hashes. Each case applies "
+            "the structured mutation to the pristine chain or checkpoint and states the coverage "
+            "verdict. Signature validity is out of scope here: these vectors test the recomputation "
+            "logic, not signature verification (pq-credential-sign.json covers that). The checkpoint "
+            "signature is nevertheless valid and deterministic, so the positive case is end-to-end."
+        ),
+        "ed25519_seed_hex": ED_SEED_HEX,
+        "mldsa87_seed_hex": PQ_SEED_HEX,
+        "mldsa87_public_key_hex": pq_pk.hex(),
+        "chain": chain,
+        "checkpoint": {
+            "head_hash": chain[-1]["expected_hash"],
+            "record_count": len(chain),
+            "timestamp": cp_ts,
+            "payload_hex": payload.hex(),
+            "payload_sha256": hashlib.sha256(payload).hexdigest(),
+            "mldsa87_signature_deterministic": pq_sig,
+        },
+        "cases": [
+            {
+                "id": "PQ-E01",
+                "mutation": {"op": "none"},
+                "expected_coverage": True,
+                "note": "Pristine chain, pristine checkpoint — coverage MUST verify.",
+            },
+            {
+                "id": "PQ-E02",
+                "mutation": {"op": "set_field", "index": 1, "field": "amount", "value": 3401},
+                "expected_coverage": False,
+                "note": (
+                    "Content of a middle record altered. The recomputed hash of record 1 no longer "
+                    "matches the prev_hash carried by record 2 — linkage breaks. History cannot be "
+                    "rewritten without breaking coverage."
+                ),
+            },
+            {
+                "id": "PQ-E03",
+                "mutation": {"op": "truncate", "length": 4},
+                "expected_coverage": False,
+                "note": (
+                    "Chain shorter than record_count. Coverage MUST fail rather than verify a "
+                    "truncated prefix — the checkpoint's claim about how much history it covers "
+                    "is itself binding."
+                ),
+            },
+            {
+                "id": "PQ-E04",
+                "mutation": {"op": "swap", "a": 1, "b": 2},
+                "expected_coverage": False,
+                "note": (
+                    "Two records reordered. Every record carries its position implicitly in its "
+                    "prev_hash, so reordering breaks linkage at the first swapped boundary — "
+                    "history cannot be resequenced."
+                ),
+            },
+            {
+                "id": "PQ-E05",
+                "mutation": {"op": "checkpoint_count", "value": 6},
+                "expected_coverage": False,
+                "note": (
+                    "Checkpoint claims more records than the chain holds. The count is part of "
+                    "the signed claim; a chain too short to satisfy it MUST fail coverage."
+                ),
+            },
+            {
+                "id": "PQ-E06",
+                "mutation": {"op": "set_field", "index": 4, "field": "payee", "value": "attacker.example"},
+                "expected_coverage": False,
+                "note": (
+                    "Content of the final covered record altered. No subsequent linkage can catch "
+                    "this — the terminal recomputed hash itself must differ from head_hash. The "
+                    "case exists because an implementation that checks linkage but forgets the "
+                    "final comparison passes E02–E05 and fails here."
+                ),
+            },
+        ],
+    }
+    # directory convention: every pq-*.json file is a list of entries, so the
+    # generic parametrized consumer can iterate it; the coverage entry is a
+    # single group object consumed by the dedicated harnesses
+    (ROOT / "pq-checkpoint-coverage.json").write_text(
+        json.dumps([vector], indent=1) + "\n"
+    )
+    print(f"wrote coverage vector file with {len(vector['cases'])} cases over a {len(chain)}-record chain")
 
 if __name__ == "__main__":
     main()

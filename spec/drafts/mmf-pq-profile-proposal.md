@@ -279,7 +279,16 @@ performance claim is made here.
 
 Published since this draft opened: `canonical-number.json` (CN01–CN22) —
 the fractional-canonicalisation conformance Lev's review found missing,
-cross-verified byte-identically by both reference implementations.
+cross-verified byte-identically by both reference implementations — and
+`pq-checkpoint-coverage.json` (PQ-E01–E06), closing the gap Lev identified
+in the cross-verification vectors: they carried a checkpoint but no chain,
+so §3.3's recomputation was never exercised. The PQ-E chain is real —
+correct linkage, per-record pinned hashes, a checkpoint whose fractional
+timestamp exercises the canonical-number rule inside a live signed payload —
+and the mutations are structured so both harnesses tamper identical bytes.
+Each negative case targets a specific implementation defect: E06 exists
+because an implementation that checks linkage but forgets the terminal
+head-hash comparison passes E02–E05.
 
 Draft IDs only. Concrete values need a working implementation, because
 known-answer vectors must come from a real signer. All vectors use fixed seeds.
