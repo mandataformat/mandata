@@ -1,0 +1,134 @@
+[
+ {
+  "id": "CN01",
+  "input": "100",
+  "expected": "100",
+  "note": "integral float \u2014 trailing .0 dropped"
+ },
+ {
+  "id": "CN02",
+  "input": "2",
+  "expected": "2",
+  "note": "integer-valued double renders without fraction"
+ },
+ {
+  "id": "CN03",
+  "input": "49.99",
+  "expected": "49.99",
+  "note": "simple fraction"
+ },
+ {
+  "id": "CN04",
+  "input": "0.5",
+  "expected": "0.5",
+  "note": "exact binary fraction"
+ },
+ {
+  "id": "CN05",
+  "input": "0.1",
+  "expected": "0.1",
+  "note": "inexact decimal \u2014 shortest round-trip"
+ },
+ {
+  "id": "CN06",
+  "input": "0.30000000000000004",
+  "expected": "0.30000000000000004",
+  "note": "float arithmetic artifact \u2014 all 17 significant digits retained"
+ },
+ {
+  "id": "CN07",
+  "input": "0.3333333333333333",
+  "expected": "0.3333333333333333",
+  "note": "one third"
+ },
+ {
+  "id": "CN08",
+  "input": "1700000000.5",
+  "expected": "1700000000.5",
+  "note": "realistic fractional epoch timestamp"
+ },
+ {
+  "id": "CN09",
+  "input": "1e-7",
+  "expected": "0.0000001",
+  "note": "small value \u2014 exponent expanded, no scientific notation"
+ },
+ {
+  "id": "CN10",
+  "input": "1.5e-10",
+  "expected": "0.00000000015",
+  "note": "smaller exponent expansion"
+ },
+ {
+  "id": "CN11",
+  "input": "1e-21",
+  "expected": "0.000000000000000000001",
+  "note": "JS/Python exponent threshold region"
+ },
+ {
+  "id": "CN12",
+  "input": "5e-324",
+  "expected": "0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005",
+  "note": "minimum positive double \u2014 deepest expansion"
+ },
+ {
+  "id": "CN13",
+  "input": "1e21",
+  "expected": "1000000000000000000000",
+  "note": "large value \u2014 exponent expanded"
+ },
+ {
+  "id": "CN14",
+  "input": "9007199254740991",
+  "expected": "9007199254740991",
+  "note": "maximum safe integer"
+ },
+ {
+  "id": "CN15",
+  "input": "1.7976931348623157e308",
+  "expected": "179769313486231570000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000",
+  "note": "maximum finite double"
+ },
+ {
+  "id": "CN16",
+  "input": "1e15",
+  "expected": "1000000000000000",
+  "note": "trillion boundary"
+ },
+ {
+  "id": "CN17",
+  "input": "1e16",
+  "expected": "10000000000000000",
+  "note": "ten-quadrillion boundary"
+ },
+ {
+  "id": "CN18",
+  "input": "123456789.12345679",
+  "expected": "123456789.12345679",
+  "note": "17 significant digits"
+ },
+ {
+  "id": "CN19",
+  "input": "-0.0",
+  "expected": "0",
+  "note": "negative zero is canonically zero"
+ },
+ {
+  "id": "CN20",
+  "input": "-0.5",
+  "expected": "-0.5",
+  "note": "negative fraction \u2014 sign retained"
+ },
+ {
+  "id": "CN21",
+  "input": "-1234.25",
+  "expected": "-1234.25",
+  "note": "negative multi-digit fraction"
+ },
+ {
+  "id": "CN22",
+  "input": "-1e-7",
+  "expected": "-0.0000001",
+  "note": "negative exponent expansion"
+ }
+]

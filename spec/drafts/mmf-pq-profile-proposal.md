@@ -79,6 +79,40 @@ credentials, which is why section 3.3 treats them separately.
 
 ## 3. Proposed profile
 
+### 3.0 The canonical-number rule, stated normatively
+
+The frozen specification renders numbers in credentials, bounds hashes and
+checkpoint payloads "in the canonical number form of §5.6" — but §5.6 never
+states the form, and every published vector uses integral values where any
+reasonable rule coincides. Since real `issued_at` and `expires_at` values
+are fractional epoch seconds, two implementations can agree on every
+published vector and still diverge on the first fractional timestamp they
+sign. This section states the rule; it is a codification of what the
+reference implementations already do, not new semantics, and it applies to
+every canonical-number use the frozen specification references.
+
+A canonical number is the **shortest-round-trip decimal rendering, expanded
+to positional notation**:
+
+1. Render the IEEE-754 double with the shortest decimal digit sequence that
+   round-trips to the identical double (the rendering both Python's `repr`
+   and JavaScript's `Number.prototype.toString` produce).
+2. Expand any exponent notation into plain positional decimal — `1e-7`
+   becomes `0.0000001`, `1e21` becomes `1` followed by 21 zeros. Scientific
+   notation never appears in a canonical payload.
+3. No trailing zeros in the fraction (the shortest round-trip form never
+   carries them), no leading zeros in the integer part, no leading `+`.
+4. Negative zero renders as `0`.
+5. NaN and ±infinity are not canonicalizable; producing them is an error,
+   never a payload.
+
+Vector file `spec/drafts/vectors/canonical-number.json` pins the rule
+across the divergence surface: exponent expansion in both directions to
+the extremes of the double range, negative zero, shortest-round-trip
+artifacts such as `0.30000000000000004`, and realistic fractional epoch
+timestamps. Inputs are decimal strings; every correctly-rounded parser
+recovers the identical double, so the vectors are exact in every language.
+
 ### 3.1 Algorithms
 
 | Role | Algorithm | Standard |
@@ -242,6 +276,10 @@ time is to be measured with `benchmarks/` once an implementation exists. No
 performance claim is made here.
 
 ## 6. Vector plan
+
+Published since this draft opened: `canonical-number.json` (CN01–CN22) —
+the fractional-canonicalisation conformance Lev's review found missing,
+cross-verified byte-identically by both reference implementations.
 
 Draft IDs only. Concrete values need a working implementation, because
 known-answer vectors must come from a real signer. All vectors use fixed seeds.
