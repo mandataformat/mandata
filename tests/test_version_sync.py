@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parent.parent
 
 def pyproject_version():
     text = (ROOT / "pyproject.toml").read_text()
-    m = re.search(r'^version = "([^"]+)"', text, re.M)
+    m = re.search(r'^version = "([^"]+)"', text, re.MULTILINE)
     assert m, "no version field in pyproject.toml"
     return m.group(1)
 
