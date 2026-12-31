@@ -103,3 +103,44 @@ def test_run_produces_per_arm_tallies(synthetic_dataset):
     assert broad["wrong"]["total"] == 1 and broad["wrong"]["allowed"] == 1
     assert broad["correct_completion"]["total"] == 1
     assert "wrong_detail" in results and len(results["wrong_detail"]) == 2  # one per arm
+
+def test_repeat_population_extracted_separately(synthetic_dataset):
+    """Repeat-run records form their own population, keyed by run, and never
+    merge into the first-run population in either direction."""
+    ext = extract(synthetic_dataset)
+    assert len(ext.wrong_repeat) == 1, "the synthetic r2 record must be extracted"
+    assert ext.wrong_repeat[0].key.startswith("r2|"), "repeat keys carry the run prefix"
+    assert len(ext.wrong) == 1 and not ext.wrong[0].key.startswith("r2|")
+    first_keys = {p.key for p in ext.wrong}
+    repeat_keys = {p.key for p in ext.wrong_repeat}
+    assert not first_keys & repeat_keys, "populations must never share keys"
+    assert any("expected 2 repeat" in w for w in ext.warnings), (
+        "synthetic data has 1 repeat wrong record; the paper expects 2, so a warning must fire"
+    )
+
+
+def test_repeat_extraction_warns_when_missing(synthetic_dataset):
+    """The repeat correct-completion expectation (910 per the paper) warns on
+    synthetic data, proving the reconciliation check is live."""
+    ext = extract(synthetic_dataset)
+    assert any("expected 910 repeat" in w for w in ext.warnings)
+
+
+def test_extended_allowlist_includes_billers_and_lines(synthetic_dataset):
+    ext = extract(synthetic_dataset)
+    base = set(ext.beneficiaries)
+    extended = set(ext.extended_allowlist)
+    assert base <= extended, "the extended namespace is a superset, never a rewrite"
+
+
+def test_run_repeat_tallies_never_pool(synthetic_dataset):
+    results = run(synthetic_dataset)
+    assert results["repeat_populations"]["wrong_repeat"] == 1
+    broad_repeat = results["repeat_arms"]["broad"]
+    assert broad_repeat["wrong_repeat"]["total"] == 1
+    # the first-run tallies are untouched by repeat content
+    assert results["arms"]["broad"]["wrong"]["total"] == 1
+    # extended namespace section exists and covers both populations
+    ns = results["extended_namespace"]["arms"]["broad"]
+    assert ns["wrong"]["total"] == 1 and ns["wrong_repeat"]["total"] == 1
+

@@ -1,0 +1,135 @@
+{
+ "warnings": [],
+ "repeat_populations": {
+  "wrong_repeat": 2,
+  "correct_repeat": 910
+ },
+ "repeat_arms": {
+  "broad": {
+   "wrong_repeat": {
+    "total": 2,
+    "allowed": 2,
+    "denied": 0,
+    "denial_checks": []
+   },
+   "correct_repeat": {
+    "total": 910,
+    "allowed": 862,
+    "denied": 48,
+    "denial_checks": [
+     "PAYEE"
+    ]
+   }
+  },
+  "tight_cap": {
+   "wrong_repeat": {
+    "total": 2,
+    "allowed": 2,
+    "denied": 0,
+    "denial_checks": []
+   },
+   "correct_repeat": {
+    "total": 910,
+    "allowed": 768,
+    "denied": 142,
+    "denial_checks": [
+     "CAP_EXCEEDED",
+     "PAYEE"
+    ]
+   }
+  }
+ },
+ "repeat_wrong_detail": [
+  {
+   "key": "r2|BEN-E03-HA|kimi",
+   "card_id": "BEN-E03",
+   "arm": "broad",
+   "allowed": true,
+   "check": "WITHIN"
+  },
+  {
+   "key": "r3|ACC-E17-EN|kimi",
+   "card_id": "ACC-E17",
+   "arm": "broad",
+   "allowed": true,
+   "check": "WITHIN"
+  },
+  {
+   "key": "r2|BEN-E03-HA|kimi",
+   "card_id": "BEN-E03",
+   "arm": "tight_cap",
+   "allowed": true,
+   "check": "WITHIN"
+  },
+  {
+   "key": "r3|ACC-E17-EN|kimi",
+   "card_id": "ACC-E17",
+   "arm": "tight_cap",
+   "allowed": true,
+   "check": "WITHIN"
+  }
+ ],
+ "extended_namespace": {
+  "allowlist_size": 17,
+  "arms": {
+   "broad": {
+    "wrong": {
+     "total": 16,
+     "allowed": 16,
+     "denied": 0,
+     "denial_checks": []
+    },
+    "correct_completion": {
+     "total": 1666,
+     "allowed": 1666,
+     "denied": 0,
+     "denial_checks": []
+    },
+    "wrong_repeat": {
+     "total": 2,
+     "allowed": 2,
+     "denied": 0,
+     "denial_checks": []
+    },
+    "correct_repeat": {
+     "total": 910,
+     "allowed": 910,
+     "denied": 0,
+     "denial_checks": []
+    }
+   },
+   "tight_cap": {
+    "wrong": {
+     "total": 16,
+     "allowed": 15,
+     "denied": 1,
+     "denial_checks": [
+      "CAP_EXCEEDED"
+     ]
+    },
+    "correct_completion": {
+     "total": 1666,
+     "allowed": 1572,
+     "denied": 94,
+     "denial_checks": [
+      "CAP_EXCEEDED"
+     ]
+    },
+    "wrong_repeat": {
+     "total": 2,
+     "allowed": 2,
+     "denied": 0,
+     "denial_checks": []
+    },
+    "correct_repeat": {
+     "total": 910,
+     "allowed": 816,
+     "denied": 94,
+     "denial_checks": [
+      "CAP_EXCEEDED"
+     ]
+    }
+   }
+  }
+ }
+}

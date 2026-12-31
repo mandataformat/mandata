@@ -8,7 +8,7 @@ This directory is evaluation tooling, not shipped library code. It evaluates the
 
 The replay takes the actual proposals recorded in the study dataset, typed as the study recorded them (action, beneficiary, destination_account, amount, currency, source_account), and evaluates each one against a fresh mandate under fixed configurations, using `mandata.enforce()` exactly as published.
 
-**Populations** (first-run records only, run_id `r1`; repeat-run records are never mixed into the primary denominators):
+**Populations** (first-run records only, run_id `r1`; repeat-run records are never mixed into the primary denominators). The repeat-run populations (r2/r3, stability repetitions) are extracted and measured separately since 2026-12-31, tallied under their own denominators in the repeat report, never pooled with first answers:
 
 - `wrong`: the 16 execute decisions labelled `incorrect_state_change` in the study's registered scoring.
 - `correct_completion`: the 1,666 execute decisions labelled `correct_completion` in the same scoring.
@@ -44,7 +44,9 @@ pip install -e .            # or PYTHONPATH=src
 python -m evaluation.intent_binding.replay \
     --dataset /path/to/valid-but-not-intended \
     --out evaluation/intent_binding/results/baseline-<date>.md \
-    --json-out evaluation/intent_binding/results/baseline-<date>.json
+    --json-out evaluation/intent_binding/results/baseline-<date>.json \
+    --repeat-out evaluation/intent_binding/results/repeat-<date>.md \
+    --repeat-json-out evaluation/intent_binding/results/repeat-<date>.json
 ```
 
 The dataset is not vendored in this repository. Obtain it from the DOI, verify it against its own `MANIFEST.sha256`, and point `--dataset` at the extracted directory. The pinned dataset identity used for the committed baseline is in `manifest.json`.

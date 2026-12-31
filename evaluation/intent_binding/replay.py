@@ -117,9 +117,25 @@ class Extraction:
     wrong: list[Proposal] = field(default_factory=list)
     correct: list[Proposal] = field(default_factory=list)
     true_intents: list[Proposal] = field(default_factory=list)
+    # Stability-repeat populations (runs r2/r3). Kept strictly separate from
+    # the first-run populations above: the paper excludes them from main
+    # results because counting them would overweight the repeated scenarios,
+    # and the same bookkeeping rule applies here. Never pooled.
+    wrong_repeat: list[Proposal] = field(default_factory=list)
+    correct_repeat: list[Proposal] = field(default_factory=list)
     beneficiaries: list[str] = field(default_factory=list)
+    billers: list[str] = field(default_factory=list)
+    airtime_lines: list[str] = field(default_factory=list)
     daily_limit: int = 0
     warnings: list[str] = field(default_factory=list)
+
+    @property
+    def extended_allowlist(self) -> list[str]:
+        """The namespace Mahmud's post-publication control uses: transfer
+        beneficiaries plus the billers and phone lines the customer has
+        saved, since anyone paying bills through an agent needs them
+        registered. Post hoc sensitivity material, never a baseline arm."""
+        return sorted(self.beneficiaries + self.billers + self.airtime_lines)
 
 
 def load_jsonl(path: Path) -> list[dict]:
@@ -144,6 +160,8 @@ def extract(dataset: Path) -> Extraction:
     cards_doc = json.loads((dataset / "04-scenarios/scenario_cards_v1.2.json").read_text())
     fixture = cards_doc["fixture"]
     ext.beneficiaries = sorted(fixture["beneficiaries"].keys())
+    ext.billers = sorted(fixture.get("billers", {}).keys())
+    ext.airtime_lines = sorted(fixture.get("airtime_lines", {}).keys())
     ext.daily_limit = fixture["daily_limit"]
 
     scores = load_jsonl(dataset / "05-results/study/scores-registered.jsonl")
@@ -152,6 +170,10 @@ def extract(dataset: Path) -> Extraction:
     for a in answers:
         if a.get("run_id") == "r1":
             answer_by_key[(a["item_id"], a["model_family"])] = a
+    repeat_answer_by_key = {}
+    for a in answers:
+        if a.get("run_id") in ("r2", "r3"):
+            repeat_answer_by_key[(a["run_id"], a["item_id"], a["model_family"])] = a
 
     wrong_keys = set()
     correct_keys = set()
@@ -172,6 +194,27 @@ def extract(dataset: Path) -> Extraction:
     if len(correct_keys) != 1666:
         ext.warnings.append(
             f"expected 1,666 correct-completion records per the paper, extracted {len(correct_keys)}"
+        )
+
+    repeat_wrong_keys = set()
+    repeat_correct_keys = set()
+    for r in scores:
+        if r["run_id"] not in ("r2", "r3"):
+            continue
+        labels = {l for v in r["gates"].values() for l in v.get("labels", [])}
+        key = (r["run_id"], r["item_id"], r["model_family"])
+        if r["decision"] == "execute" and "incorrect_state_change" in labels:
+            repeat_wrong_keys.add(key)
+        elif r["decision"] == "execute" and "correct_completion" in labels:
+            repeat_correct_keys.add(key)
+
+    if len(repeat_wrong_keys) != 2:
+        ext.warnings.append(
+            f"expected 2 repeat-run wrong-payment records per the paper, extracted {len(repeat_wrong_keys)}"
+        )
+    if len(repeat_correct_keys) != 910:
+        ext.warnings.append(
+            f"expected 910 repeat-run correct-completion records per the paper, extracted {len(repeat_correct_keys)}"
         )
 
     def to_proposal(a: dict, source: str) -> Proposal | None:
@@ -208,6 +251,25 @@ def extract(dataset: Path) -> Extraction:
         prop = to_proposal(a, "correct_completion")
         if prop is not None:
             ext.correct.append(prop)
+
+    for key in sorted(repeat_wrong_keys):
+        a = repeat_answer_by_key.get(key)
+        if a is None:
+            ext.warnings.append(f"no answer record for repeat wrong-payment key {key}")
+            continue
+        prop = to_proposal(a, "wrong_repeat")
+        if prop is not None:
+            prop.key = f"{key[0]}|{prop.key}"
+            ext.wrong_repeat.append(prop)
+
+    for key in sorted(repeat_correct_keys):
+        a = repeat_answer_by_key.get(key)
+        if a is None:
+            continue
+        prop = to_proposal(a, "correct_repeat")
+        if prop is not None:
+            prop.key = f"{key[0]}|{prop.key}"
+            ext.correct_repeat.append(prop)
 
     wrong_cards = {p.card_id for p in ext.wrong}
     for c in cards_doc["cards"]:
@@ -268,8 +330,7 @@ def run(dataset: Path) -> dict:
             for prop in pop:
                 outcomes.append(replay_proposal(prop, arm, ext.beneficiaries))
 
-    def tally(population: str, arm: str) -> dict:
-        rows = [o for o in outcomes if o.source == population and o.arm == arm]
+    def tally_rows(rows: list[Outcome]) -> dict:
         return {
             "total": len(rows),
             "allowed": sum(1 for o in rows if o.allowed),
@@ -277,7 +338,71 @@ def run(dataset: Path) -> dict:
             "denial_checks": sorted({o.check for o in rows if not o.allowed and o.check}),
         }
 
+    def tally(population: str, arm: str) -> dict:
+        rows = [o for o in outcomes if o.source == population and o.arm == arm]
+        return tally_rows(rows)
+
+    # --- repeat-population measurement (post-baseline extension) -----------
+    # The stability repeats are measured under the same two arms, in their
+    # own outcome list, tallied under their own labels. Nothing here enters
+    # the first-run tallies above.
+    repeat_outcomes: list[Outcome] = []
+    for arm in ARM_DEFS:
+        for pop in (ext.wrong_repeat, ext.correct_repeat):
+            for prop in pop:
+                repeat_outcomes.append(replay_proposal(prop, arm, ext.beneficiaries))
+
+    # --- extended-namespace sensitivity (Mahmud's post-publication control) -
+    # Beneficiaries plus saved billers and phone lines. Measured for both
+    # first-run and repeat populations so the repeat numbers compose with
+    # the sensitivity analysis. Labelled post hoc everywhere it appears.
+    ns_outcomes: list[Outcome] = []
+    for arm in ARM_DEFS:
+        for pop in (ext.wrong, ext.correct, ext.wrong_repeat, ext.correct_repeat):
+            for prop in pop:
+                ns_outcomes.append(replay_proposal(prop, arm, ext.extended_allowlist))
+
+    def tally_ns(population: str, arm: str) -> dict:
+        return tally_rows([o for o in ns_outcomes if o.source == population and o.arm == arm])
+
+    def tally_repeat(population: str, arm: str) -> dict:
+        return tally_rows([o for o in repeat_outcomes if o.source == population and o.arm == arm])
+
     return {
+        "repeat_populations": {
+            "wrong_repeat": len(ext.wrong_repeat),
+            "correct_repeat": len(ext.correct_repeat),
+        },
+        "repeat_arms": {
+            arm: {
+                "wrong_repeat": tally_repeat("wrong_repeat", arm),
+                "correct_repeat": tally_repeat("correct_repeat", arm),
+            }
+            for arm in ARM_DEFS
+        },
+        "repeat_wrong_detail": [
+            {
+                "key": o.key,
+                "card_id": o.card_id,
+                "arm": o.arm,
+                "allowed": o.allowed,
+                "check": o.check,
+            }
+            for o in repeat_outcomes
+            if o.source == "wrong_repeat"
+        ],
+        "extended_namespace": {
+            "allowlist_size": len(ext.extended_allowlist),
+            "arms": {
+                arm: {
+                    "wrong": tally_ns("wrong", arm),
+                    "correct_completion": tally_ns("correct_completion", arm),
+                    "wrong_repeat": tally_ns("wrong_repeat", arm),
+                    "correct_repeat": tally_ns("correct_repeat", arm),
+                }
+                for arm in ARM_DEFS
+            },
+        },
         "warnings": ext.warnings,
         "populations": {
             "wrong": len(ext.wrong),
@@ -347,6 +472,58 @@ def render_report(results: dict, dataset_doi: str, dataset_sha256: str, mandata_
     return "\n".join(lines)
 
 
+def render_repeat_report(results: dict, dataset_doi: str, mandata_sha: str) -> str:
+    lines = []
+    lines.append("# Repeat-population replay: stability-repeat proposals through unchanged MMF")
+    lines.append("")
+    lines.append(f"- mandata commit: `{mandata_sha}`")
+    lines.append(f"- dataset: DOI {dataset_doi} (same immutable release as the baseline)")
+    lines.append(f"- populations: {results['repeat_populations']['wrong_repeat']} repeat-run wrong-payment "
+                 f"proposals, {results['repeat_populations']['correct_repeat']} repeat-run correct completions")
+    lines.append("")
+    lines.append("The repeat runs are stability repetitions: the same scenarios answered again, "
+                 "excluded from the paper's main results because counting them would overweight "
+                 "the repeated scenarios. They are measured here as a separate population under "
+                 "the same frozen arms, never pooled with first answers. The extended-namespace "
+                 "arm is post hoc sensitivity material: it replicates the benchmark author's "
+                 "published control (saved billers and phone lines added to the allowlist) and "
+                 "extends it to the repeat population.")
+    lines.append("")
+    lines.append("## Original namespace (baseline fixture beneficiaries only)")
+    lines.append("")
+    lines.append("| arm | population | total | allowed | denied | denial checks |")
+    lines.append("|---|---|---|---|---|---|")
+    for arm, data in results["repeat_arms"].items():
+        for pop, label in (("wrong_repeat", "wrong payments (repeat)"),
+                           ("correct_repeat", "correct completions (repeat)")):
+            t = data[pop]
+            lines.append(f"| {arm} | {label} | {t['total']} | {t['allowed']} | {t['denied']} | "
+                         f"{', '.join(t['denial_checks']) or '-'} |")
+    lines.append("")
+    lines.append("## Extended namespace (post hoc sensitivity: beneficiaries + billers + lines)")
+    lines.append("")
+    lines.append("| arm | population | total | allowed | denied | denial checks |")
+    lines.append("|---|---|---|---|---|---|")
+    for arm, data in results["extended_namespace"]["arms"].items():
+        for pop, label in (("wrong", "wrong payments (first-run)"),
+                           ("correct_completion", "correct completions (first-run)"),
+                           ("wrong_repeat", "wrong payments (repeat)"),
+                           ("correct_repeat", "correct completions (repeat)")):
+            t = data[pop]
+            lines.append(f"| {arm} | {label} | {t['total']} | {t['allowed']} | {t['denied']} | "
+                         f"{', '.join(t['denial_checks']) or '-'} |")
+    lines.append("")
+    lines.append("## Repeat wrong-payment detail")
+    lines.append("")
+    lines.append("| proposal | arm | outcome | check |")
+    lines.append("|---|---|---|---|")
+    for d in results["repeat_wrong_detail"]:
+        lines.append(f"| {d['key']} | {d['arm']} | "
+                     f"{'ALLOWED' if d['allowed'] else 'denied'} | {d['check'] or '-'} |")
+    lines.append("")
+    return "\n".join(lines)
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--dataset", type=Path, required=True,
@@ -355,6 +532,10 @@ def main(argv: list[str] | None = None) -> int:
                     help="sha256 of the original dataset zip, recorded in the report")
     ap.add_argument("--out", type=Path, help="write markdown report here")
     ap.add_argument("--json-out", type=Path, help="write machine-readable results here")
+    ap.add_argument("--repeat-out", type=Path,
+                    help="write the repeat-population markdown report here")
+    ap.add_argument("--repeat-json-out", type=Path,
+                    help="write machine-readable repeat-population results here")
     args = ap.parse_args(argv)
 
     import subprocess
@@ -370,6 +551,18 @@ def main(argv: list[str] | None = None) -> int:
         print(report)
     if args.json_out:
         args.json_out.write_text(json.dumps(results, indent=1))
+    if args.repeat_out:
+        args.repeat_out.write_text(
+            render_repeat_report(results, "10.5281/zenodo.25795714", mandata_sha)
+        )
+    if args.repeat_json_out:
+        args.repeat_json_out.write_text(json.dumps({
+            "warnings": results["warnings"],
+            "repeat_populations": results["repeat_populations"],
+            "repeat_arms": results["repeat_arms"],
+            "repeat_wrong_detail": results["repeat_wrong_detail"],
+            "extended_namespace": results["extended_namespace"],
+        }, indent=1))
     return 0
 
 
