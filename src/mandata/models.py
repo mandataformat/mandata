@@ -388,8 +388,10 @@ class Mandate:
         """Return (resolvable prefix, structural error or None).
 
         The error is set when an ancestor link cannot be resolved
-        (``parent_mandate_id`` set but no parent bound) or the chain is
-        cyclic — both deny with ``INVALID_CHAIN`` (MMF §5.1).
+        (``parent_mandate_id`` set but no parent bound), when the resolved
+        parent's identity differs from the declared ``parent_mandate_id``,
+        when a parent object is attached with no declared parent identity,
+        or the chain is cyclic — all deny with ``INVALID_CHAIN`` (MMF §5.1).
         """
         out, node, seen = [], self, set()
         while node is not None:
@@ -397,7 +399,20 @@ class Mandate:
                 return out, "cyclic delegation chain"
             seen.add(id(node))
             out.append(node)
-            if node._parent is None and node.parent_mandate_id:
+            if node._parent is not None:
+                # The resolved object must BE the declared parent. v0.6 signs
+                # parent_mandate_id into the credential, so enforcement has to
+                # verify the object hierarchy actually embodies that identity:
+                # a substituted ancestor would let evaluation run under the
+                # wrong revocation status, budget state and restrictions.
+                if not node.parent_mandate_id:
+                    return out, "attached parent without declared parent identity"
+                if node._parent.mandate_id != node.parent_mandate_id:
+                    return out, (
+                        f"resolved parent identity {node._parent.mandate_id} does not "
+                        f"match declared parent {node.parent_mandate_id}"
+                    )
+            elif node.parent_mandate_id:
                 return out, f"parent mandate {node.parent_mandate_id} unresolvable"
             node = node._parent
         return out, None

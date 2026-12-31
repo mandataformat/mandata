@@ -25,6 +25,7 @@ import {
   credentialPayload,
   canonicalMandateBytes,
   expiryMs,
+  issueCredential,
   delegate,
   enforce,
   lpFields,
@@ -51,6 +52,7 @@ const CORE = load("core.json").vectors;
 const DELEGATION = load("delegation.json").vectors;
 const LIFECYCLE = load("lifecycle.json").vectors;
 const MIGRATION = load("migration.json").vectors;
+const EXPIRY = load("expiry.json").vectors;
 const EVIDENCE = [...load("evidence.json").vectors, ...loadDraft("clamp-evidence.json").vectors];
 const CREDENTIAL: any[] = [...load("credential.json"), ...loadDraft("clamp-credential.json").vectors];
 // MMF v0.5 draft vectors — this gate implements clamp, so every one MUST pass.
@@ -111,14 +113,121 @@ function amountOf(tx: any): number {
   return JSON.parse(raw);
 }
 
-function run(m: MandateT, tx: any, log: EvidenceLog, registry?: RevocationRegistry) {
+function run(m: MandateT, tx: any, log: EvidenceLog, registry?: RevocationRegistry, cred?: any) {
   return enforce(m, tx.payee, amountOf(tx), {
     currency: tx.currency ?? null,
     at: tx.at,
     evidenceLog: log,
     registry,
     txId: tx.tx_id,
+    ...cred,
   });
+}
+
+/**
+ * The enforcement target of a step-sequenced vector: a single mandate, or
+ * the leaf of a delegation chain built by successive delegate() calls, plus
+ * credential options when the vector asks for genuine credentialed
+ * evaluation. The harness seed is fixed and test-only; signatures need no
+ * cross-language byte equality because each language issues and verifies
+ * its own credential over the identical mandate definition.
+ */
+function buildTarget(v: any): { leaf: MandateT; cred: any } {
+  const one = (spec: any, parent?: MandateT): MandateT => {
+    let m: MandateT;
+    if (parent === undefined) {
+      m = buildMandate(spec);
+    } else {
+      m = delegate(parent, spec.agent ?? "sub", buildBounds(spec.bounds ?? {}), spec.issued_at ?? parent.issuedAt);
+      if (spec.mandate_id !== undefined) m.mandateId = spec.mandate_id;
+    }
+    if (spec.revoked) m.revoke();
+    return m;
+  };
+  const chainSpecs = v.chain;
+  let leaf: MandateT;
+  let leafSpec: any;
+  if (chainSpecs) {
+    let parent: MandateT | undefined;
+    for (const spec of chainSpecs) {
+      leaf = one(spec, parent);
+      parent = leaf!;
+    }
+    leafSpec = chainSpecs[chainSpecs.length - 1];
+  } else {
+    leaf = one(v.mandate);
+    leafSpec = v.mandate;
+  }
+  const cred: any = {};
+  if (leafSpec.credential) {
+    const seedHex = "02".repeat(32);
+    cred.credential = issueCredential(leaf!, seedHex);
+    cred.principalKey = publicKeyHex(privateKeyFromSeedHex(seedHex));
+  }
+  return { leaf: leaf!, cred };
+}
+
+function assertTransition(step: any, expect: any, v: any, m: MandateT, log: EvidenceLog, registry: any) {
+  const before = log.records.length;
+  try {
+    let tx;
+    if ("claim" in step) {
+      const c = step.claim;
+      tx = claim(m, c.tx_id, c.payee, c.amount, c.currency, {
+        evidenceLog: log,
+        at: step.at,
+        registry,
+      });
+    } else if ("confirm" in step) {
+      tx = confirm(m, step.confirm, { evidenceLog: log, at: step.at });
+    } else if ("settle" in step) {
+      tx = settle(m, step.settle, { evidenceLog: log, at: step.at });
+    } else {
+      tx = void_(m, step.void, {
+        evidenceLog: log,
+        at: step.at,
+        cancellation: step.cancellation,
+      });
+    }
+    assert.ok(!expect.error, `${v.id}: expected rejection`);
+    assert.equal(tx.status, expect.status);
+  } catch (e) {
+    assert.ok(e instanceof LifecycleError, `${v.id}: unexpected error ${e}`);
+    assert.ok(expect.error, `${v.id}: unexpected rejection`);
+    assert.equal(log.records.length, before + 1);
+    const rec = log.records.at(-1)!;
+    assert.equal(rec.event, "REJECTED");
+    if ("check" in expect) assert.equal(rec.check, expect.check);
+  }
+}
+
+/**
+ * The shared step-sequence runner behind the migration and expiry corpora
+ * (spec/vectors/migration.json, spec/vectors/expiry.json), consumed
+ * identically by Python.
+ */
+function runStepVectors(v: any): void {
+  const { leaf: m, cred } = buildTarget(v);
+  const registry = buildRegistry(v.registry);
+  const log = new EvidenceLog();
+  for (const step of v.steps) {
+    if ("inject" in step) {
+      injectRow(m, step.inject);
+      continue;
+    }
+    const expect = step.expect;
+    if ("tx" in step) {
+      const d = run(m, step.tx, log, registry, cred);
+      assertDecision(d, expect, v.id);
+      continue;
+    }
+    assertTransition(step, expect, v, m, log, registry);
+  }
+  assert.deepEqual(
+    log.records.map((r) => r.event),
+    v.events,
+  );
+  assert.ok(log.verifyChain());
 }
 
 const FIELD: Record<string, string> = {
@@ -336,59 +445,11 @@ function injectRow(m: MandateT, row: any): void {
 }
 
 for (const v of MIGRATION) {
-  test(`migration ${v.id}: ${v.desc}`, () => {
-    const m = buildMandate(v.mandate);
-    const registry = buildRegistry(v.registry);
-    const log = new EvidenceLog();
-    for (const step of v.steps) {
-      if ("inject" in step) {
-        injectRow(m, step.inject);
-        continue;
-      }
-      const expect = step.expect;
-      if ("tx" in step) {
-        const d = run(m, step.tx, log);
-        assertDecision(d, expect, v.id);
-        continue;
-      }
-      const before = log.records.length;
-      try {
-        let tx;
-        if ("claim" in step) {
-          const c = step.claim;
-          tx = claim(m, c.tx_id, c.payee, c.amount, c.currency, {
-            evidenceLog: log,
-            at: step.at,
-            registry,
-          });
-        } else if ("confirm" in step) {
-          tx = confirm(m, step.confirm, { evidenceLog: log, at: step.at });
-        } else if ("settle" in step) {
-          tx = settle(m, step.settle, { evidenceLog: log, at: step.at });
-        } else {
-          tx = void_(m, step.void, {
-            evidenceLog: log,
-            at: step.at,
-            cancellation: step.cancellation,
-          });
-        }
-        assert.ok(!expect.error, `${v.id}: expected rejection`);
-        assert.equal(tx.status, expect.status);
-      } catch (e) {
-        assert.ok(e instanceof LifecycleError, `${v.id}: unexpected error ${e}`);
-        assert.ok(expect.error, `${v.id}: unexpected rejection`);
-        assert.equal(log.records.length, before + 1);
-        const rec = log.records.at(-1)!;
-        assert.equal(rec.event, "REJECTED");
-        if ("check" in expect) assert.equal(rec.check, expect.check);
-      }
-    }
-    assert.deepEqual(
-      log.records.map((r) => r.event),
-      v.events,
-    );
-    assert.ok(log.verifyChain());
-  });
+  test(`migration ${v.id}: ${v.desc}`, () => runStepVectors(v));
+}
+
+for (const v of EXPIRY) {
+  test(`expiry ${v.id}: ${v.desc}`, () => runStepVectors(v));
 }
 
 for (const v of EVIDENCE) {

@@ -71,9 +71,23 @@ export function credentialPayload(
  * existing authorization.
  */
 export function chainDigest(chain: Mandate[]): string {
+  // Digest of a full delegation chain's authority: SHA-256 over the
+  // count-prefixed concatenation of each node's canonical encoding plus a
+  // tagged entry carrying its effective expiry boundary, in chain order.
+  // The expiry entry is required because canonical issuance rounds upward
+  // (msCeil) while the effective expiry derives from the exact issuance
+  // timestamp and rounds downward: two issuance timestamps inside the same
+  // millisecond share canonical bytes yet can end authority one millisecond
+  // apart. Binding the derived boundary makes the digest commit to the full
+  // effective validity window, byte-identical to the Python implementation.
   const body = Buffer.concat([
     Buffer.from(String(chain.length) + ":", "ascii"),
-    ...chain.map((node) => canonicalMandateBytes(node)),
+    ...chain.map((node) =>
+      Buffer.concat([
+        canonicalMandateBytes(node),
+        entry("effective_expiry_ms", ...vInt(node.expiresAtMs())),
+      ]),
+    ),
   ]);
   return createHash("sha256").update(body).digest("hex");
 }

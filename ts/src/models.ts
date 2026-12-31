@@ -2,6 +2,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 
+import { expiryMsFrom, msFloor } from "./canon";
 import { canonicalNumber, lpFields } from "./canonical";
 import { ValueError } from "./errors";
 import { isMinorAmount } from "./money";
@@ -232,8 +233,20 @@ export class Mandate {
     return this.issuedAt + this.bounds.expiresInDays * 86400;
   }
 
+  /** The expiry boundary in canonical integer milliseconds: floored from
+   * exact issuance-plus-window arithmetic, the identical value the credential
+   * layer signs. One boundary definition across signing, verification and
+   * enforcement (MMF v0.6 timestamp rule). */
+  expiresAtMs(): number {
+    return expiryMsFrom(this.issuedAt, this.bounds.expiresInDays);
+  }
+
   isExpired(at?: number): boolean {
-    return (at ?? now()) > this.expiresAt;
+    // Exclusive expiry boundary with a floored verification clock, identical
+    // to Python: expired when floor(now_ms) >= expiry_ms. Flooring the clock
+    // can never accept beyond the floored expiry, and the exclusive boundary
+    // matches the credential validity window exactly.
+    return msFloor(at ?? now()) >= this.expiresAtMs();
   }
 
   /** This mandate followed by its resolved ancestors (leaf -> root). */
@@ -264,7 +277,22 @@ export class Mandate {
       if (seen.has(node)) return [out, "cyclic delegation chain"];
       seen.add(node);
       out.push(node);
-      if (node.parent === null && node.parentMandateId) {
+      if (node.parent !== null) {
+        // The resolved object must BE the declared parent. v0.6 signs
+        // parentMandateId into the credential, so enforcement has to verify
+        // the object hierarchy actually embodies that identity: a substituted
+        // ancestor would let evaluation run under the wrong revocation
+        // status, budget state and restrictions.
+        if (!node.parentMandateId) {
+          return [out, "attached parent without declared parent identity"];
+        }
+        if (node.parent.mandateId !== node.parentMandateId) {
+          return [
+            out,
+            `resolved parent identity ${node.parent.mandateId} does not match declared parent ${node.parentMandateId}`,
+          ];
+        }
+      } else if (node.parentMandateId) {
         return [out, `parent mandate ${node.parentMandateId} unresolvable`];
       }
       node = node.parent;

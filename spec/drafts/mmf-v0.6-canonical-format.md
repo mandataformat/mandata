@@ -265,6 +265,43 @@ is not new dispatch authority. Replayed decisions report the historical
 fact with an explicit dispatchable=false marker, so callers never implement
 the migration rules themselves.
 
+### 10.1 Chain resolution binds declared parent identity
+
+Because v0.6 signs `parent_mandate_id` into the credential, enforcement
+must verify the object hierarchy actually embodies the declared identity.
+Chain resolution rejects with INVALID_CHAIN, at every level of the chain:
+
+- a node whose resolved parent object's mandate id differs from its
+  declared `parent_mandate_id` (parent substitution);
+- a node with a parent object attached but no declared parent identity
+  (smuggled ancestry);
+- a node declaring a parent identity no parent object resolves to
+  (unresolvable reference, the pre-v0.6 rule);
+- a cyclic chain.
+
+Without the first two rules an agent controlling object assembly could
+attach a substituted ancestor and have enforcement evaluate the wrong
+revocation status, cumulative budget and restrictions while the credential
+still verifies, because the credential binds the declared identity rather
+than the object pointer.
+
+### 10.2 The continuity digest commits to the effective expiry boundary
+
+The chain digest is SHA-256 over the count-prefixed concatenation of each
+chain node's canonical encoding followed by a tagged entry carrying the
+node's effective expiry in integer milliseconds
+(`effective_expiry_ms`, tag `i`), in chain order. The expiry entry is
+required because canonical issuance rounds upward (`ms_ceil`) while the
+effective expiry derives from the exact issuance timestamp and rounds
+downward: two issuance timestamps inside the same millisecond share
+canonical mandate bytes yet can end authority one millisecond apart.
+Binding the derived boundary makes the digest commit to the full effective
+validity window, so no mutation invisible to the canonical form can move
+where authority ends. The expiry probe vectors use exactly representable
+binary fractions (`spec/vectors/expiry.json`), since decimal literals such
+as 87400.999 are not representable as doubles and would measure conversion
+noise rather than boundary semantics.
+
 ## 11. Checkpoint canonicalization assessment
 
 The post-quantum checkpoint payload (`lp_fields` over profile, the

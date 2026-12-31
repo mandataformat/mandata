@@ -64,6 +64,54 @@ def build_mandate(spec: dict) -> Mandate:
     return m
 
 
+def build_target(v: dict):
+    """The enforcement target of a step-sequenced vector: a single mandate,
+    or the leaf of a delegation chain built by successive delegate() calls,
+    plus credential kwargs when the vector asks for genuine credentialed
+    evaluation. The harness key is fixed and test-only; signatures need no
+    cross-language byte equality because each language issues and verifies
+    its own credential over the identical mandate definition."""
+    from nacl.signing import SigningKey
+
+    from mandata.credentials import issue_credential
+    from mandata.delegation import delegate
+
+    key = SigningKey(b"\x02" * 32)
+
+    def one(spec, parent=None):
+        if parent is None:
+            m = build_mandate(spec)
+        else:
+            child_bounds = build_bounds(spec.get("bounds", {}))
+            m = delegate(parent, spec.get("agent", "sub"), child_bounds,
+                         at=spec.get("issued_at", parent.issued_at))
+            if "mandate_id" in spec:
+                m.mandate_id = spec["mandate_id"]
+        if spec.get("revoked"):
+            m.revoke()
+        return m
+
+    chain_specs = v.get("chain")
+    if chain_specs:
+        nodes = []
+        parent = None
+        for spec in chain_specs:
+            node = one(spec, parent)
+            nodes.append(node)
+            parent = node
+        leaf = nodes[-1]
+    else:
+        leaf = one(v["mandate"])
+        nodes = [leaf]
+
+    cred_kwargs = {}
+    leaf_spec = chain_specs[-1] if chain_specs else v["mandate"]
+    if leaf_spec.get("credential"):
+        cred = issue_credential(leaf, key)
+        cred_kwargs = {"credential": cred, "principal_key": key.verify_key.encode().hex()}
+    return leaf, nodes, cred_kwargs
+
+
 def build_registry(spec: dict | None):
     if spec is None:
         return None
@@ -75,7 +123,7 @@ def build_registry(spec: dict | None):
     return reg
 
 
-def run(m, tx, log, registry=None):
+def run(m, tx, log, registry=None, **cred_kwargs):
     # "amount_json" carries the amount as raw JSON text, so lexical forms such
     # as 1.0, 1e0 and -0 reach the gate exactly as a wire parser would yield them.
     amount = json.loads(tx["amount_json"]) if "amount_json" in tx else tx["amount"]
@@ -88,6 +136,7 @@ def run(m, tx, log, registry=None):
         evidence_log=log,
         registry=registry,
         tx_id=tx.get("tx_id"),
+        **cred_kwargs,
     )
 
 
@@ -246,10 +295,11 @@ def _inject_row(m, chain, row):
     ))
 
 
-@pytest.mark.parametrize("v", MIGRATION, ids=[v["id"] for v in MIGRATION])
-def test_migration_vector(v):
-    """MMF v0.6 migration and continuity rules, shared with TypeScript."""
-    m = build_mandate(v["mandate"])
+def run_step_vectors(v):
+    """The shared step-sequence runner behind the migration and expiry
+    corpora (spec/vectors/migration.json, spec/vectors/expiry.json), consumed
+    identically by TypeScript."""
+    m, _chain_nodes, cred_kwargs = build_target(v)
     chain, err = m.resolve_chain()
     assert err is None
     registry = build_registry(v.get("registry"))
@@ -260,7 +310,8 @@ def test_migration_vector(v):
             continue
         expect = step["expect"]
         if "tx" in step:
-            d = run(m, step["tx"], log)
+            tx = dict(step["tx"])
+            d = run(m, tx, log, registry=registry, **cred_kwargs)
             got = {
                 "allowed": d.allowed,
                 "check": d.check,
@@ -296,6 +347,24 @@ def test_migration_vector(v):
             assert tx.status == expect["status"]
     assert [r.event for r in log.records] == v["events"]
     assert log.verify_chain()
+
+
+@pytest.mark.parametrize("v", MIGRATION, ids=[v["id"] for v in MIGRATION])
+def test_migration_vector(v):
+    """MMF v0.6 migration and continuity rules, shared with TypeScript."""
+    run_step_vectors(v)
+
+
+EXPIRY = json.loads((SPEC / "expiry.json").read_text())["vectors"]
+
+
+@pytest.mark.parametrize("v", EXPIRY, ids=[v["id"] for v in EXPIRY])
+def test_expiry_vector(v):
+    """MMF v0.6 expiry boundary semantics, exact and shared with TypeScript:
+    the exclusive integer-millisecond boundary, the floored verification
+    clock, fractional-issuance normalization, claim-time expiry and ancestor
+    expiry during dispatch."""
+    run_step_vectors(v)
 
 
 @pytest.mark.parametrize("v", EVIDENCE, ids=[v["id"] for v in EVIDENCE])

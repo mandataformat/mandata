@@ -57,14 +57,24 @@ def bounds_hash(mandate: Mandate) -> str:
 
 def chain_digest(chain) -> str:
     """Digest of a full delegation chain's authority: SHA-256 over the
-    count-prefixed concatenation of each node's canonical encoding, in chain
-    order. Stored with every authorization so dispatch can verify that the
+    count-prefixed concatenation of each node's canonical encoding plus a
+    tagged entry carrying its effective expiry boundary, in chain order.
+    Stored with every authorization so dispatch can verify that the
     authority the decision was made under is the authority still presented —
     a freshly issued credential for mutated authority must not legitimize an
-    existing authorization."""
+    existing authorization.
+
+    The expiry entry is required because canonical issuance rounds upward
+    (ms_ceil) while the effective expiry derives from the exact issuance
+    timestamp and rounds downward: two issuance timestamps inside the same
+    millisecond share canonical bytes yet can end authority one millisecond
+    apart. Binding the derived boundary makes the digest commit to the full
+    effective validity window, so no mutation invisible to the canonical
+    form can move where authority ends."""
     nodes = list(chain)
     body = str(len(nodes)).encode("ascii") + b":" + b"".join(
-        canonical_mandate_bytes(node) for node in nodes
+        canonical_mandate_bytes(node) + entry("effective_expiry_ms", *v_int(node.expires_at_ms()))
+        for node in nodes
     )
     return hashlib.sha256(body).hexdigest()
 
