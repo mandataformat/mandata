@@ -508,11 +508,15 @@ def render_report(results: dict, dataset_doi: str, dataset_sha256: str, mandata_
     lines = []
     lines.append("# Baseline replay: Yola intent-failure proposals through unchanged MMF")
     lines.append("")
+    if results.get("official") is False:
+        lines.append("**NON-OFFICIAL OUTPUT: generated in permissive mode, "
+                     "verification not enforced. Not valid as an evaluation result.**")
+        lines.append("")
     lines.append(f"- mandata commit: `{mandata_sha}`")
     prov = results.get("provenance")
     if prov:
         lines.append(f"- enforcement version: `{prov.get('enforcement_version', 'unrecorded')}`")
-        lines.append(f"- enforcement module: `{prov.get('enforcement_module', 'unrecorded')}`")
+        lines.append(f"- enforcement implementation: `{prov.get('enforce_implementation_file', 'unrecorded')}`")
         lines.append(f"- dataset identity verified: `{prov.get('dataset_identity_verified')}`")
         lines.append(f"- working tree dirty at generation: `{prov.get('working_tree_dirty')}`")
     lines.append(f"- dataset: DOI {dataset_doi}, sha256 `{dataset_sha256}`")
@@ -554,11 +558,15 @@ def render_repeat_report(results: dict, dataset_doi: str, mandata_sha: str) -> s
     lines = []
     lines.append("# Repeat-population replay: stability-repeat proposals through unchanged MMF")
     lines.append("")
+    if results.get("official") is False:
+        lines.append("**NON-OFFICIAL OUTPUT: generated in permissive mode, "
+                     "verification not enforced. Not valid as an evaluation result.**")
+        lines.append("")
     lines.append(f"- mandata commit: `{mandata_sha}`")
     prov = results.get("provenance")
     if prov:
         lines.append(f"- enforcement version: `{prov.get('enforcement_version', 'unrecorded')}`")
-        lines.append(f"- enforcement module: `{prov.get('enforcement_module', 'unrecorded')}`")
+        lines.append(f"- enforcement implementation: `{prov.get('enforce_implementation_file', 'unrecorded')}`")
         lines.append(f"- dataset identity verified: `{prov.get('dataset_identity_verified')}`")
         lines.append(f"- working tree dirty at generation: `{prov.get('working_tree_dirty')}`")
     lines.append(f"- dataset: DOI {dataset_doi} (same immutable release as the baseline)")
@@ -623,6 +631,25 @@ EXPECTED_DATASET_HASHES = {
 }
 
 
+def verify_enforcement_identity(enforce_file: Path, repo_root: Path) -> bool:
+    """True only when the enforcement module is part of the committed
+    implementation: inside the expected src/mandata package and tracked by
+    git. Anything else, including an ignored in-repo virtualenv or an
+    untracked overlay inside src, is not the declared evaluation target."""
+    import subprocess
+    expected_pkg = (repo_root / "src" / "mandata").resolve()
+    try:
+        enforce_file.relative_to(expected_pkg)
+    except ValueError:
+        return False
+    rel = enforce_file.relative_to(repo_root)
+    tracked = subprocess.run(
+        ["git", "ls-files", "--error-unmatch", str(rel)],
+        capture_output=True, text=True, cwd=repo_root, check=False,
+    )
+    return tracked.returncode == 0
+
+
 def provenance(dataset: Path) -> dict:
     """The identities a reproduced measurement must be able to verify, kept
     distinct: harness commit, loaded enforcement version, dataset identity
@@ -653,13 +680,22 @@ def provenance(dataset: Path) -> dict:
     # package elsewhere is refused rather than merely recorded.
     try:
         import inspect
-        enforce_file = Path(inspect.getsourcefile(enforce) or "").resolve()
+        source_file = inspect.getsourcefile(enforce)
+        if not source_file:
+            raise TypeError("enforce() source unavailable")
+        enforce_file = Path(source_file).resolve()
         repo_root = Path(subprocess.run(
             ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True
         ).stdout.strip()).resolve()
         prov["enforce_implementation_file"] = str(enforce_file)
         prov["repo_root"] = str(repo_root)
-        contained = enforce_file.is_relative_to(repo_root)
+        # Inside the repository is not the same as part of the committed
+        # implementation: an ignored in-repo virtualenv carrying an installed
+        # Mandata would pass a bare containment check while git reports a
+        # clean tree. The enforcement module must therefore live in the
+        # expected src/mandata package AND be tracked by git; with the
+        # positively verified clean tree, a tracked file is the committed one.
+        contained = verify_enforcement_identity(enforce_file, repo_root)
         prov["enforcement_contained_in_repo"] = contained
         package_dir = enforce_file.parent
         prov["enforcement_source_digest"] = hashlib.sha256(
@@ -717,7 +753,9 @@ def main(argv: list[str] | None = None) -> int:
                   "implementation cannot produce official results",
                   file=sys.stderr)
             return 2
-        if prov["working_tree_dirty"]:
+        if prov.get("working_tree_dirty") is not False:
+            # Only a positively verified clean tree may produce official
+            # results; unknown state (git failure) refuses exactly as dirtiness does.
             print(f"strict mode: working tree is dirty ({(prov.get('dirty_paths') or [])[:5]}); "
                   "official results require a clean tree measured before generation. "
                   "Commit the implementation first, then generate and commit outputs.",
@@ -731,6 +769,7 @@ def main(argv: list[str] | None = None) -> int:
 
     results = run(args.dataset)
     results["provenance"] = prov
+    results["official"] = not args.permissive
     if not args.permissive:
         def walk_tallies(node):
             if isinstance(node, dict):

@@ -310,12 +310,22 @@ def test_strict_main_refuses_dirty_tree(synthetic_dataset, monkeypatch, capsys):
 
 def test_strict_main_refuses_on_reconciliation_warnings(synthetic_dataset, monkeypatch, capsys):
     """The synthetic fixture has deliberately small populations, so strict
-    mode must refuse it: reduced denominators can never produce official output."""
+    mode must refuse it. The preceding verification gates are satisfied by
+    construction so this test isolates the reconciliation gate itself."""
     import evaluation.intent_binding.replay as replay_mod
+    real = replay_mod.provenance
+
+    def passing_prov(dataset):
+        p = real(dataset)
+        p["dataset_identity_verified"] = True
+        p["enforcement_contained_in_repo"] = True
+        p["working_tree_dirty"] = False
+        return p
+
+    monkeypatch.setattr(replay_mod, "provenance", passing_prov)
     rc = replay_mod.main(["--dataset", str(synthetic_dataset)])
     assert rc == 2
-    err = capsys.readouterr().err
-    assert "identity" in err or "reconciliation" in err
+    assert "reconciliation" in capsys.readouterr().err
 
 
 def test_extraction_failures_never_counted_as_denials():
@@ -325,10 +335,23 @@ def test_extraction_failures_never_counted_as_denials():
     assert out.check == "EXTRACTION" and not out.allowed
 
 def test_run_tally_separates_extraction_failures(synthetic_dataset):
-    """End-to-end through run(): a population tally exposes extraction
-    failures in their own category, never inside denied."""
+    """A deliberately malformed proposal must surface as an extraction
+    failure in the tally, never inside the denial count."""
     import evaluation.intent_binding.replay as replay_mod
+    # Corrupt the wrong-population answer: beneficiary null is unrepresentable.
+    answers_path = synthetic_dataset / "05-results/study/answers.jsonl"
+    rows = [json.loads(line) for line in answers_path.read_text().splitlines() if line.strip()]
+    for row in rows:
+        if row["item_id"] == "AMT-T01-EN" and row["run_id"] == "r1":
+            row["normalised_proposals"][0]["beneficiary"] = None
+    answers_path.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
     results = replay_mod.run(synthetic_dataset)
+    wrong_tally = results["arms"]["broad"]["wrong"]
+    assert wrong_tally["extraction_failures"] == 1, "the malformed record must be measured"
+    assert wrong_tally["denied"] == 0, "the malformed record must not improve the denial count"
+    assert wrong_tally["allowed"] == 0
+    assert "EXTRACTION" not in wrong_tally["denial_checks"]
 
     def walk(node):
         if isinstance(node, dict):
@@ -341,4 +364,46 @@ def test_run_tally_separates_extraction_failures(synthetic_dataset):
     for t in tallies:
         assert t["total"] == t["allowed"] + t["denied"] + t["extraction_failures"]
         assert "EXTRACTION" not in t["denial_checks"]
+
+def test_strict_main_refuses_unknown_tree_state(synthetic_dataset, monkeypatch, capsys):
+    """working_tree_dirty=None (git verification failure) must refuse exactly
+    like dirtiness: only a positively verified clean tree produces results."""
+    import evaluation.intent_binding.replay as replay_mod
+    real = replay_mod.provenance
+
+    def unknown_tree_prov(dataset):
+        p = real(dataset)
+        p["dataset_identity_verified"] = True
+        p["enforcement_contained_in_repo"] = True
+        p["working_tree_dirty"] = None
+        return p
+
+    monkeypatch.setattr(replay_mod, "provenance", unknown_tree_prov)
+    rc = replay_mod.main(["--dataset", str(synthetic_dataset)])
+    assert rc == 2
+    assert "dirty" in capsys.readouterr().err or "clean tree" in capsys.readouterr().err
+
+def test_enforcement_identity_rejects_in_repo_noncommitted_paths():
+    """Inside the repository is not part of the committed implementation:
+    an ignored in-repo virtualenv, a root-level shadow package, and an
+    untracked file inside src/mandata itself must all fail verification."""
+    import subprocess
+
+    import evaluation.intent_binding.replay as replay_mod
+    repo = Path(subprocess.run(["git", "rev-parse", "--show-toplevel"],
+                               capture_output=True, text=True, check=True).stdout.strip())
+    venv_pkg = repo / ".venv" / "lib" / "python3.14" / "site-packages" / "mandata" / "mandate.py"
+    assert not replay_mod.verify_enforcement_identity(venv_pkg, repo)
+    root_shadow = repo / "mandata" / "mandate.py"
+    assert not replay_mod.verify_enforcement_identity(root_shadow, repo)
+    untracked_in_src = repo / "src" / "mandata" / "untracked_overlay.py"
+    assert not replay_mod.verify_enforcement_identity(untracked_in_src, repo)
+    import inspect
+
+    from mandata import enforce
+    real_file = Path(inspect.getsourcefile(enforce)).resolve()
+    if real_file.is_relative_to((repo / "src" / "mandata").resolve()):
+        assert replay_mod.verify_enforcement_identity(real_file, repo), (
+            "positive control: the real enforcement module must verify in the dev tree"
+        )
 
