@@ -64,18 +64,50 @@ class TxRecord:
     # ("", "OPEN", "RESOLVED") for a settled transaction.
     refunded_amount: int = 0
     dispute_state: str = ""
+    # Evaluation context the decision was made under (MMF intent-scope
+    # draft). Part of request identity: a retry carrying different context
+    # is a different request, denied as TX_CONFLICT rather than replayed —
+    # the scope dimensions are meaningless if the description they
+    # constrained can be swapped after the fact. NULL/None means the
+    # request carried no such context; identity treats it as a value, so
+    # adding context on retry is a substitution too.
+    merchant_category: str | None = None
+    merchant_geo: str | None = None
+    # 0 = written before request identity covered scope context (a legacy
+    # migration row: NULL context is ambiguous between "the request carried
+    # none" and "context was never recorded"). 1 = written by identity-aware
+    # code, NULL meaningfully means no context. The distinction is load-bearing
+    # at claim time only for scope-declaring chains; see enforce.claim().
+    identity_version: int = 1
 
     @property
     def authorized_amount(self) -> int | None:
         """The amount the rail instruction must carry (effective when clamped)."""
         return self.effective_amount if self.clamped else self.amount
 
-    def same_request(self, mandate_id: str, payee: str, amount, currency) -> bool:
-        return (self.mandate_id, self.payee, self.amount, self.currency) == (
+    def same_request(
+        self,
+        mandate_id: str,
+        payee: str,
+        amount,
+        currency,
+        merchant_category: str | None = None,
+        merchant_geo: str | None = None,
+    ) -> bool:
+        return (
+            self.mandate_id,
+            self.payee,
+            self.amount,
+            self.currency,
+            self.merchant_category,
+            self.merchant_geo,
+        ) == (
             mandate_id,
             payee,
             amount,
             currency,
+            merchant_category,
+            merchant_geo,
         )
 
 
@@ -248,6 +280,9 @@ class SQLiteStore:
             ("decided_at", "REAL NOT NULL DEFAULT 0"),
             ("refunded_amount", "INTEGER NOT NULL DEFAULT 0"),
             ("dispute_state", "TEXT NOT NULL DEFAULT ''"),
+            ("merchant_category", "TEXT"),
+            ("merchant_geo", "TEXT"),
+            ("identity_version", "INTEGER NOT NULL DEFAULT 0"),
         ):  # migrate a pre-0.5 store
             if col not in tcols:
                 self._conn.execute(f"ALTER TABLE txs ADD COLUMN {col} {ddl}")
@@ -335,15 +370,17 @@ class SQLiteStore:
             row = self._conn.execute(
                 "SELECT tx_id, mandate_id, payee, amount, currency, allowed, check_id, "
                 "status, clamped, requested_amount, effective_amount, effective_cap, "
-                "decided_at, refunded_amount, dispute_state "
-                "FROM txs WHERE tx_id = ?",
+                "decided_at, refunded_amount, dispute_state, merchant_category, merchant_geo, "
+                "identity_version FROM txs WHERE tx_id = ?",
                 (tx_id,),
             ).fetchone()
         if row is None:
             return None
         return TxRecord(*row[:5], bool(row[5]), row[6], row[7],
                         bool(row[8]), row[9], row[10], row[11],
-                        row[12], row[13], row[14] or "")
+                        row[12], row[13], row[14] or "",
+                        merchant_category=row[15], merchant_geo=row[16],
+                        identity_version=row[17])
 
     def put_tx(self, tx: TxRecord) -> None:
         with self._lock:
@@ -351,8 +388,9 @@ class SQLiteStore:
                 "INSERT OR REPLACE INTO txs "
                 "(tx_id, mandate_id, payee, amount, currency, allowed, check_id, "
                 "status, clamped, requested_amount, effective_amount, effective_cap, "
-                "decided_at, refunded_amount, dispute_state) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "decided_at, refunded_amount, dispute_state, merchant_category, merchant_geo, "
+                "identity_version) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     tx.tx_id,
                     tx.mandate_id,
@@ -369,6 +407,9 @@ class SQLiteStore:
                     tx.decided_at,
                     tx.refunded_amount,
                     tx.dispute_state,
+                    tx.merchant_category,
+                    tx.merchant_geo,
+                    tx.identity_version,
                 ),
             )
 
