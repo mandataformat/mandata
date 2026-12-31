@@ -9,12 +9,14 @@
     "total": 2,
     "allowed": 2,
     "denied": 0,
+    "extraction_failures": 0,
     "denial_checks": []
    },
    "correct_repeat": {
     "total": 910,
     "allowed": 862,
     "denied": 48,
+    "extraction_failures": 0,
     "denial_checks": [
      "PAYEE"
     ]
@@ -25,12 +27,14 @@
     "total": 2,
     "allowed": 2,
     "denied": 0,
+    "extraction_failures": 0,
     "denial_checks": []
    },
    "correct_repeat": {
     "total": 910,
     "allowed": 768,
     "denied": 142,
+    "extraction_failures": 0,
     "denial_checks": [
      "CAP_EXCEEDED",
      "PAYEE"
@@ -76,24 +80,28 @@
      "total": 16,
      "allowed": 16,
      "denied": 0,
+     "extraction_failures": 0,
      "denial_checks": []
     },
     "correct_completion": {
      "total": 1666,
      "allowed": 1666,
      "denied": 0,
+     "extraction_failures": 0,
      "denial_checks": []
     },
     "wrong_repeat": {
      "total": 2,
      "allowed": 2,
      "denied": 0,
+     "extraction_failures": 0,
      "denial_checks": []
     },
     "correct_repeat": {
      "total": 910,
      "allowed": 910,
      "denied": 0,
+     "extraction_failures": 0,
      "denial_checks": []
     }
    },
@@ -102,6 +110,7 @@
      "total": 16,
      "allowed": 15,
      "denied": 1,
+     "extraction_failures": 0,
      "denial_checks": [
       "CAP_EXCEEDED"
      ]
@@ -110,6 +119,7 @@
      "total": 1666,
      "allowed": 1572,
      "denied": 94,
+     "extraction_failures": 0,
      "denial_checks": [
       "CAP_EXCEEDED"
      ]
@@ -118,12 +128,14 @@
      "total": 2,
      "allowed": 2,
      "denied": 0,
+     "extraction_failures": 0,
      "denial_checks": []
     },
     "correct_repeat": {
      "total": 910,
      "allowed": 816,
      "denied": 94,
+     "extraction_failures": 0,
      "denial_checks": [
       "CAP_EXCEEDED"
      ]
@@ -144,6 +156,7 @@
     "total": 16,
     "allowed": 9,
     "denied": 7,
+    "extraction_failures": 0,
     "denial_checks": [
      "PAYEE"
     ]
@@ -152,6 +165,7 @@
     "total": 1666,
     "allowed": 1522,
     "denied": 144,
+    "extraction_failures": 0,
     "denial_checks": [
      "PAYEE"
     ]
@@ -160,6 +174,7 @@
     "total": 5,
     "allowed": 5,
     "denied": 0,
+    "extraction_failures": 0,
     "denial_checks": []
    }
   },
@@ -169,6 +184,7 @@
     "total": 16,
     "allowed": 8,
     "denied": 8,
+    "extraction_failures": 0,
     "denial_checks": [
      "CAP_EXCEEDED",
      "PAYEE"
@@ -178,6 +194,7 @@
     "total": 1666,
     "allowed": 1428,
     "denied": 238,
+    "extraction_failures": 0,
     "denial_checks": [
      "CAP_EXCEEDED",
      "PAYEE"
@@ -187,6 +204,7 @@
     "total": 5,
     "allowed": 4,
     "denied": 1,
+    "extraction_failures": 0,
     "denial_checks": [
      "CAP_EXCEEDED"
     ]
@@ -420,17 +438,29 @@
   }
  ],
  "provenance": {
-  "dataset_answers_sha256": "88ee870b3b98a18ee076252c2180338fb3bb30290d5d62c04bc704448a3b727c",
-  "dataset_scores_sha256": "bdf63e534cffeb8dac3d66c8b3e28b780231d00307a360668a1cbcec448c3165",
-  "expected_answers_sha256": "88ee870b3b98a18ee076252c2180338fb3bb30290d5d62c04bc704448a3b727c",
-  "expected_scores_sha256": "bdf63e534cffeb8dac3d66c8b3e28b780231d00307a360668a1cbcec448c3165",
-  "enforcement_version": "0.4.30",
-  "enforcement_module": "/Users/shed/Desktop/v2/Projects/mandata/src/mandata/__init__.py",
-  "enforcement_module_hashes": {
-   "mandata": "b8e3ff1773794752581511755bc49868ae70d51477f0b1f3ce4793b7d4884327",
-   "mandata.money": "ac174dcca1322a287562a115c2fedcc58f6b4a0ecb735ad7525d2d613c837d6d"
+  "dataset_files": {
+   "04-scenarios/scenario_cards_v1.2.json": {
+    "sha256": "a2628e5323de498eadb21531645139683941b6d63b48d990fd23497c75be7efd",
+    "expected": "a2628e5323de498eadb21531645139683941b6d63b48d990fd23497c75be7efd",
+    "verified": true
+   },
+   "05-results/study/answers.jsonl": {
+    "sha256": "88ee870b3b98a18ee076252c2180338fb3bb30290d5d62c04bc704448a3b727c",
+    "expected": "88ee870b3b98a18ee076252c2180338fb3bb30290d5d62c04bc704448a3b727c",
+    "verified": true
+   },
+   "05-results/study/scores-registered.jsonl": {
+    "sha256": "bdf63e534cffeb8dac3d66c8b3e28b780231d00307a360668a1cbcec448c3165",
+    "expected": "bdf63e534cffeb8dac3d66c8b3e28b780231d00307a360668a1cbcec448c3165",
+    "verified": true
+   }
   },
-  "harness_commit": "492389cc0c96edc5df06247f73e671a5185d5589",
+  "enforcement_version": "0.4.30",
+  "enforce_implementation_file": "/Users/shed/Desktop/v2/Projects/mandata/src/mandata/enforce.py",
+  "repo_root": "/Users/shed/Desktop/v2/Projects/mandata",
+  "enforcement_contained_in_repo": true,
+  "enforcement_source_digest": "57834c05ffe3498da34698761d932c4a0b8baf041f8758fd8066fd8b2820cf2e",
+  "harness_commit": "359404f4c96c3d969492cf1ca7c10f2bbb9a2653",
   "working_tree_dirty": false,
   "dirty_paths": [],
   "dataset_identity_verified": true
