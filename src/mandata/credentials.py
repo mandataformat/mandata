@@ -19,7 +19,15 @@ from dataclasses import dataclass
 from nacl.exceptions import BadSignatureError
 from nacl.signing import SigningKey, VerifyKey
 
-from .canon import canonical_mandate_bytes, entry, ms_ceil, ms_floor, v_int, v_string
+from .canon import (
+    canonical_mandate_bytes,
+    entry,
+    expiry_ms_from,
+    ms_ceil,
+    ms_floor,
+    v_int,
+    v_string,
+)
 from .models import Mandate
 
 # The format version is a cryptographic contract, independent of the
@@ -34,7 +42,7 @@ def expiry_ms(mandate: Mandate) -> int:
     window: issuance ceilings in the canonical mandate encoding, expiry
     floors here, and the signed window is never longer than the principal's
     duration."""
-    return ms_floor(mandate.issued_at + mandate.bounds.expires_in_days * 86400)
+    return expiry_ms_from(mandate.issued_at, mandate.bounds.expires_in_days)
 
 
 def bounds_hash(mandate: Mandate) -> str:
@@ -121,9 +129,12 @@ def verify_credential(
     Single-version verification. The format check is first and unconditional:
     a missing, foreign or legacy format rejects before any cryptographic
     material is examined, and there is no code path that retries verification
-    under an older format after failure. The time comparison uses ceiling
-    normalization, the conservative direction for a verification instant.
-    Returns (ok, reason)."""
+    under an older format after failure. Authenticity checks (format, key
+    binding, canonical hash, signature) precede the validity window: a
+    credential is first established as genuine, then evaluated for currency.
+    The verification clock floors and the expiry boundary is exclusive, so
+    normalization can never accept before signed issuance or beyond signed
+    expiry. Returns (ok, reason)."""
     at = time.time() if at is None else at
 
     if getattr(credential, "credential_format", None) != CREDENTIAL_FORMAT:
@@ -138,8 +149,6 @@ def verify_credential(
         return False, "credential is for a different agent"
     if credential.bounds_hash != bounds_hash(mandate):
         return False, "bounds altered since credential issued"
-    if ms_ceil(at) > credential.expires_at_ms:
-        return False, "credential expired"
     try:
         # The verifier constructs the canonical payload from the fields rather
         # than trusting the artifact's own payload construction, so a foreign
@@ -155,5 +164,16 @@ def verify_credential(
         )
     except (BadSignatureError, ValueError, TypeError):
         return False, "invalid signature"
+    # Validity window in integer milliseconds: signed issuance (ceiled) to
+    # signed expiry (floored), with the verification instant floored and the
+    # expiry boundary exclusive. Flooring the verification clock can never
+    # accept before issuance or beyond the floored expiry: the normalization
+    # of every boundary is in the authority-contracting direction.
+    now_ms = ms_floor(at)
+    if now_ms < ms_ceil(mandate.issued_at):
+        return False, "credential not yet valid"
+    if now_ms >= credential.expires_at_ms:
+        return False, "credential expired"
     return True, "credential valid"
+
 

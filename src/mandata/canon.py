@@ -95,31 +95,48 @@ def v_tuple(fields: list[tuple[str, bytes, bytes]]) -> tuple[bytes, bytes]:
 # repr() of a double round-trips, so Decimal arithmetic on it is exact
 # arithmetic on the supplied value.
 
-from decimal import Decimal
+import math
+from fractions import Fraction
 
 MAX_SAFE_MS = 2**53 - 1  # exact-integer range of IEEE-754 doubles (TypeScript)
 
 
-def _exact_ms(x) -> Decimal:
+def _exact_ms(x) -> Fraction:
+    """Exact millisecond value of a seconds timestamp as a Fraction.
+
+    Fraction arithmetic is exact by construction and involves no ambient
+    precision context: an application that manipulates decimal.getcontext()
+    for its own arithmetic cannot alter canonical conversion, the same
+    defect class the monetary work documented in Decimal.normalize()."""
     if isinstance(x, bool) or not isinstance(x, (int, float)):
         raise TypeError(f"canonical timestamp must be numeric, got {type(x).__name__}")
-    ms = Decimal(repr(x)) * 1000
-    if not ms.is_finite():
+    if isinstance(x, float) and (math.isinf(x) or math.isnan(x)):
         raise ValueError("canonical timestamp must be finite")
-    return ms
+    return Fraction(x) * 1000
 
 
 def ms_ceil(seconds) -> int:
-    ms = _exact_ms(seconds)
-    ceiled = int(ms.to_integral_value(rounding="ROUND_CEILING"))
+    ceiled = math.ceil(_exact_ms(seconds))
     if not 0 <= ceiled <= MAX_SAFE_MS:
         raise ValueError(f"canonical timestamp {ceiled} outside safe integer millisecond range")
     return ceiled
 
 
+def expiry_ms_from(issued_at_seconds, expires_in_days: int) -> int:
+    """The expiry boundary in canonical integer milliseconds, computed once
+    in exact arithmetic: the exact millisecond value of issuance plus the
+    integer window, floored. One definition shared by credential signing,
+    verification and enforcement so the layers can never disagree about
+    where authority ends. Flooring never extends the window."""
+    exact = Fraction(issued_at_seconds) * 1000 + expires_in_days * 86_400_000
+    floored = math.floor(exact)
+    if not 0 <= floored <= MAX_SAFE_MS:
+        raise ValueError(f"expiry timestamp {floored} outside safe integer millisecond range")
+    return floored
+
+
 def ms_floor(seconds) -> int:
-    ms = _exact_ms(seconds)
-    floored = int(ms.to_integral_value(rounding="ROUND_FLOOR"))
+    floored = math.floor(_exact_ms(seconds))
     if not 0 <= floored <= MAX_SAFE_MS:
         raise ValueError(f"canonical timestamp {floored} outside safe integer millisecond range")
     return floored

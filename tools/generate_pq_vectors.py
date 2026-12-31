@@ -249,6 +249,15 @@ def main() -> None:
     edited = dict(hybrid_artifact)
     edited["profile"] = "MMF-CLASSIC-1"  # weaker profile declared on a hybrid artifact
 
+    fmt_absent = dict(hybrid_artifact)
+    fmt_absent["credential_format"] = ""
+
+    fmt_legacy = dict(hybrid_artifact)
+    fmt_legacy["credential_format"] = "MMF-CREDENTIAL-v0"
+
+    fmt_forward = dict(hybrid_artifact)
+    fmt_forward["credential_format"] = "MMF-CREDENTIAL-v99"
+
     policy_vectors = [
         policy_entry(
             "PQ-D01",
@@ -298,6 +307,31 @@ def main() -> None:
             "Coexistence control: the classic credential under the default (classic) requirement "
             "MUST verify as before — nothing changes for operators who do not opt in.",
             classic_artifact, "MMF-CLASSIC-1", True, "credential valid",
+        ),
+        policy_entry(
+            "PQ-F01",
+            "Format tampering, absent: the artifact is an otherwise fully valid hybrid credential "
+            "but carries an empty credential_format. Both signatures are genuine and untampered, so "
+            "only the format gate can reject it: the version constant is part of the cryptographic "
+            "contract, and a missing format fails closed before any cryptographic material is "
+            "examined (MMF v0.6 no-fallback rule).",
+            fmt_absent, "MMF-PQ-HYBRID-1", False, "unsupported credential format",
+        ),
+        policy_entry(
+            "PQ-F02",
+            "Format tampering, legacy downgrade: the artifact declares the pre-v0.6 marker "
+            "MMF-CREDENTIAL-v0. Genuine signatures cannot save it: a legacy declaration is "
+            "rejected outright, and there is no code path that retries verification under the "
+            "legacy format.",
+            fmt_legacy, "MMF-PQ-HYBRID-1", False, "unsupported credential format",
+        ),
+        policy_entry(
+            "PQ-F03",
+            "Format tampering, forward substitution: the artifact declares MMF-CREDENTIAL-v99, a "
+            "format the verifier does not know. Unknown or future formats fail closed exactly like "
+            "legacy ones; accepting them would let an attacker smuggle semantics the verifier "
+            "never agreed to.",
+            fmt_forward, "MMF-PQ-HYBRID-1", False, "unsupported credential format",
         ),
         policy_entry(
             "PQ-K01",

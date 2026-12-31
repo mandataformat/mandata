@@ -6,6 +6,7 @@ regression (everything unchanged with the pq module installed).
 """
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -46,6 +47,7 @@ def make():
         principal="user:alice",
         agent="agent:bot",
         bounds=Bounds(max_amount=500, currency="GBP", allowed_payees=["store.example"]),
+        issued_at=float(int(time.time()) - 60),  # exact integer seconds: exact ms conversion
     )
     return ed_key, pq_key, m, issue_credential(m, ed_key, pq_key)
 
@@ -318,6 +320,9 @@ def build_artifact(spec):
     import mandata.pq as pqmod
 
     if spec.get("profile") == "MMF-PQ-HYBRID-1":
+        kw = {}
+        if "credential_format" in spec:
+            kw["credential_format"] = spec["credential_format"]
         return pqmod.PQCredential(
             mandate_id=spec["mandate_id"],
             agent=spec["agent"],
@@ -328,6 +333,7 @@ def build_artifact(spec):
             pq_algorithm=spec.get("pq_algorithm", ""),
             pq_public_key=spec.get("pq_public_key", ""),
             pq_signature=spec.get("pq_signature", ""),
+            **kw,
         )
     from mandata.credentials import Credential
 
@@ -401,6 +407,7 @@ def test_classic_credential_unaffected_by_pq_install():
         principal="user:alice",
         agent="agent:bot",
         bounds=Bounds(max_amount=500, currency="GBP", allowed_payees=["store.example"]),
+        issued_at=float(int(time.time()) - 60),
     )
     cred = issue_classic(m, key)
     from mandata.credentials import verify_credential as verify_classic_path

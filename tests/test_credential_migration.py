@@ -46,7 +46,7 @@ def test_pre_v06_authorized_row_cannot_claim(tmp_path):
     store = SQLiteStore(db)
     m = make(store)
     insert_pre_v06_row(db, m.mandate_id)
-    with pytest.raises(LifecycleError, match="MIGRATION_REQUIRED|predates credential"):
+    with pytest.raises(LifecycleError, match="predates credential provenance recording|unsupported credential format"):
         claim(m, "TX-OLD", "ibrahim", 500000, "NGN", at=T0 + 200)
 
 
@@ -62,7 +62,7 @@ def test_pre_v06_row_refuses_even_with_valid_corrected_credential(tmp_path):
     key = SigningKey.generate()
     cred = issue_credential(m, key)  # genuine, valid, current-format
     assert cred.credential_format == "MMF-CREDENTIAL-v1"
-    with pytest.raises(LifecycleError, match="MIGRATION_REQUIRED|predates credential"):
+    with pytest.raises(LifecycleError, match="predates credential provenance recording|unsupported credential format"):
         claim(m, "TX-OLD", "ibrahim", 500000, "NGN", at=T0 + 200)
 
 
@@ -111,7 +111,7 @@ def test_mutated_and_resigned_authority_breaks_continuity(tmp_path):
     ok, _why = __import__("mandata.credentials", fromlist=["verify_credential"]).verify_credential(
         cred2, m, key.verify_key.encode().hex(), at=T0 + 150)
     assert ok, "the re-signed credential is genuinely valid for current authority"
-    with pytest.raises(LifecycleError, match="AUTHORITY_CONTINUITY|authority chain no longer matches"):
+    with pytest.raises(LifecycleError, match="authority chain no longer matches"):
         claim(m, "TX-MUT", "ibrahim", 500000, "NGN", merchant_category="5411", at=T0 + 200)
 
 
@@ -121,7 +121,7 @@ def test_legacy_pending_confirm_cannot_confirm_but_can_reject(tmp_path):
     m = make(store, confirm_above=100)
     insert_pre_v06_row(db, m.mandate_id, tx_id="TX-PC", status="PENDING_CONFIRM",
                        decided_at=T0 + 100)
-    with pytest.raises(LifecycleError, match="MIGRATION_REQUIRED|predates credential"):
+    with pytest.raises(LifecycleError, match="predates credential provenance recording|unsupported credential format"):
         confirm(m, "TX-PC", store=store, at=T0 + 200)
     # abandoning a legacy authorization is always safe
     rej = reject(m, "TX-PC", store=store, at=T0 + 210)
@@ -137,7 +137,7 @@ def test_replay_does_not_legitimize_legacy_authorization(tmp_path):
     insert_pre_v06_row(db, m.mandate_id)
     d = enforce(m, "ibrahim", 500000, "NGN", tx_id="TX-OLD", at=T0 + 150)
     assert d.allowed, "the stored decision replays"
-    with pytest.raises(LifecycleError, match="MIGRATION_REQUIRED|predates credential"):
+    with pytest.raises(LifecycleError, match="predates credential provenance recording|unsupported credential format"):
         claim(m, "TX-OLD", "ibrahim", 500000, "NGN", at=T0 + 200)
 
 
@@ -150,7 +150,7 @@ def test_unknown_format_string_refused(tmp_path):
     conn.execute("UPDATE txs SET credential_format = 'MMF-CREDENTIAL-v9' WHERE tx_id = 'TX-F'")
     conn.commit()
     conn.close()
-    with pytest.raises(LifecycleError, match="MIGRATION_REQUIRED|unsupported"):
+    with pytest.raises(LifecycleError, match="predates credential provenance recording|unsupported credential format"):
         claim(m, "TX-F", "ibrahim", 500000, "NGN", at=T0 + 200)
 
 
@@ -168,3 +168,104 @@ def test_revalidation_does_not_break_continuity(tmp_path):
     assert before == after, "lifecycle state is outside the canonical authority set"
     tx = claim(m, "TX-RV", "ibrahim", 500000, "NGN", at=T0 + 200)
     assert tx.status == "CLAIMED"
+
+
+# ---------------------------------------------------------- full migration matrix
+
+def test_ancestor_mandate_modified_breaks_continuity(tmp_path):
+    """A mutation high in the delegation chain invalidates dispatch of
+    authorizations made under the unmutated chain, even though the leaf
+    mandate itself is untouched."""
+    from mandata.delegation import delegate
+    db = tmp_path / "anc.db"
+    store = SQLiteStore(db)
+    root = make(store)
+    mid = delegate(root, "mid-agent", Bounds(max_amount=5_000_000, currency="NGN"), at=T0)
+    mid._state = store
+    leaf = delegate(mid, "leaf-agent", Bounds(max_amount=2_000_000, currency="NGN"), at=T0)
+    leaf._state = store
+    enforce(leaf, "ibrahim", 500000, "NGN", tx_id="TX-ANC", at=T0 + 100)
+    # principal tightens the ROOT in place: leaf object unchanged
+    object.__setattr__(root.bounds, "max_amount", 4_000_000)
+    with pytest.raises(LifecycleError, match="authority chain no longer matches"):
+        claim(leaf, "TX-ANC", "ibrahim", 500000, "NGN", at=T0 + 200)
+
+
+def test_intermediate_delegation_replaced_breaks_continuity(tmp_path):
+    """Re-delegating the intermediate produces a different mandate identity
+    in the chain; the old authorization must not follow the new chain."""
+    from mandata.delegation import delegate
+    db = tmp_path / "mid.db"
+    store = SQLiteStore(db)
+    root = make(store)
+    mid1 = delegate(root, "mid-agent", Bounds(max_amount=5_000_000, currency="NGN"), at=T0)
+    mid1._state = store
+    leaf = delegate(mid1, "leaf-agent", Bounds(max_amount=2_000_000, currency="NGN"), at=T0)
+    leaf._state = store
+    enforce(leaf, "ibrahim", 500000, "NGN", tx_id="TX-MID", at=T0 + 100)
+    # the operator replaces the intermediate with a fresh delegation of
+    # nominally identical authority: different mandate_id, different digest
+    mid2 = delegate(root, "mid-agent", Bounds(max_amount=5_000_000, currency="NGN"), at=T0)
+    mid2._state = store
+    object.__setattr__(leaf, "_parent", mid2)
+    object.__setattr__(leaf, "parent_mandate_id", mid2.mandate_id)
+    with pytest.raises(LifecycleError, match="authority chain no longer matches"):
+        claim(leaf, "TX-MID", "ibrahim", 500000, "NGN", at=T0 + 200)
+
+
+def test_identical_authority_after_restart_permits_dispatch(tmp_path):
+    """Restart continuity: mandate objects reconstructed from the same
+    definition produce the identical chain digest, so in-flight
+    authorizations survive process restarts exactly as intended."""
+    db = tmp_path / "restart.db"
+    store = SQLiteStore(db)
+    m = make(store)
+    enforce(m, "ibrahim", 500000, "NGN", tx_id="TX-RST", at=T0 + 100)
+    # simulate restart: a fresh object with field-identical authority
+    m2 = make(SQLiteStore(db))
+    assert chain_digest(m2.resolve_chain()[0]) == chain_digest(m.resolve_chain()[0])
+    tx = claim(m2, "TX-RST", "ibrahim", 500000, "NGN", at=T0 + 200)
+    assert tx.status == "CLAIMED"
+
+
+def test_legacy_claimed_transaction_still_settles(tmp_path):
+    """CLAIMED rows are commitments in flight: the migration boundary guards
+    new dispatch authority, not reconciliation of what already dispatched."""
+    from mandata.enforce import settle
+    db = tmp_path / "st.db"
+    store = SQLiteStore(db)
+    m = make(store)
+    insert_pre_v06_row(db, m.mandate_id, tx_id="TX-SETTLE", status="CLAIMED")
+    tx = settle(m, "TX-SETTLE", store=store, at=T0 + 300)
+    assert tx.status == "SETTLED", (
+        "reconciliation of in-flight claims must complete; the migration "
+        "rules only refuse NEW dispatch authority"
+    )
+
+
+def test_replay_reports_historical_only_not_dispatchable(tmp_path):
+    """The reviewer's explicit requirement: the replay result itself
+    distinguishes historical authorization from executable authority,
+    so callers cannot accidentally treat it as dispatchable."""
+    db = tmp_path / "rpl.db"
+    store = SQLiteStore(db)
+    m = make(store)
+    insert_pre_v06_row(db, m.mandate_id)
+    d = enforce(m, "ibrahim", 500000, "NGN", tx_id="TX-OLD", at=T0 + 150)
+    assert d.allowed and d.replayed, "the stored decision replays as historical fact"
+    assert not d.dispatchable, (
+        "but it must be explicitly non-dispatchable: the replay is evidence "
+        "of a past decision, not currently executable authority"
+    )
+    assert "historical only" in d.reason
+
+
+def test_fresh_decision_is_dispatchable_and_replays_so(tmp_path):
+    """Positive control: post-upgrade authorizations replay as dispatchable."""
+    db = tmp_path / "rpl2.db"
+    store = SQLiteStore(db)
+    m = make(store)
+    d1 = enforce(m, "ibrahim", 500000, "NGN", tx_id="TX-FR", at=T0 + 100)
+    assert d1.allowed and d1.dispatchable
+    d2 = enforce(m, "ibrahim", 500000, "NGN", tx_id="TX-FR", at=T0 + 150)
+    assert d2.replayed and d2.dispatchable

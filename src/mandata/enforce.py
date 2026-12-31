@@ -142,6 +142,7 @@ def enforce(
             # the first time any operation touches it (MMF confirm draft).
             _void_pending(mandate, chain, ledger, log, prior, at)
         replayed = False
+        replay_dispatchable = True
         # Record fields: a denial and every non-clamped outcome carry the
         # requested amount; a clamped decision carries the effective amount
         # plus the request and the cap applied (MMF v0.5 draft §6).
@@ -158,6 +159,15 @@ def enforce(
             detail, event = f"idempotent replay of {tx_id} ({prior.status})", "REPLAY"
             if status == VOIDED and prior.check == "CONFIRM":
                 allowed = False
+            # Historical authorization versus currently executable authority:
+            # the replay faithfully reports the original decision, but a
+            # migration-blocked or chain-mismatched row must not read as
+            # dispatchable merely because the same request was re-presented.
+            if allowed and status in (AUTHORIZED, PENDING_CONFIRM):
+                block = _provenance_block(prior, chain)
+                if block is not None:
+                    replay_dispatchable = False
+                    detail += f"; historical only: {block[1]}, fresh authorization required"
             # A replay returns the stored decision — including the cap that
             # applied at decision time, not a re-resolved one (MMF v0.5 §7).
             if prior.clamped:
@@ -316,6 +326,7 @@ def enforce(
         currency=currency,
         replayed=replayed,
         status=status,
+        dispatchable=allowed and replay_dispatchable,
         clamped=rec_clamped,
         requested_amount=rec_requested,
         effective_amount=rec_amount if rec_clamped else None,
@@ -324,6 +335,26 @@ def enforce(
     for hook in hooks:
         hook(decision)
     return decision
+
+
+def _provenance_block(tx, chain) -> str | None:
+    """The migration and continuity dimension of an authorization, shared by
+    claim() and the replay path: returns the blocking cause or None when the
+    authorization's provenance is currently executable.
+
+    A pre-v0.6 row carries unknown provenance, and unknown is never
+    dispatchable: a corrected credential presented now cannot retroactively
+    legitimize a decision made under the vulnerable format. A row whose
+    authority chain no longer matches cannot dispatch either, even when the
+    mutated authority was honestly re-signed, because the authorization was
+    granted under different authority (MMF v0.6 migration rules)."""
+    if tx.credential_format is None or tx.chain_digest is None:
+        return "MIGRATION_REQUIRED", "authorization predates credential provenance recording"
+    if tx.credential_format not in ("", CREDENTIAL_FORMAT):
+        return "MIGRATION_REQUIRED", "authorization carries an unsupported credential format"
+    if chain_digest(chain) != tx.chain_digest:
+        return "AUTHORITY_CONTINUITY", "authority chain no longer matches the authorization"
+    return None
 
 
 def claim(
@@ -404,34 +435,9 @@ def claim(
         elif tx.status != AUTHORIZED:
             err = f"cannot claim {tx_id}: status is {tx.status}, not AUTHORIZED"
             cause = "STATUS"
-        elif tx.credential_format is None or tx.chain_digest is None:
-            # Pre-v0.6 row: the authorization's provenance is unknown, and
-            # unknown is never dispatchable. A corrected credential presented
-            # now cannot retroactively legitimize a decision made under the
-            # vulnerable format — the authorization must be re-evaluated
-            # under a fresh tx_id (MMF v0.6 migration rules).
-            err = (
-                f"cannot claim {tx_id}: authorization predates credential "
-                "provenance recording; fresh authorization required"
-            )
-            cause = "MIGRATION_REQUIRED"
-        elif tx.credential_format not in ("", CREDENTIAL_FORMAT):
-            err = (
-                f"cannot claim {tx_id}: authorization carries unsupported "
-                "credential format; fresh authorization required"
-            )
-            cause = "MIGRATION_REQUIRED"
-        elif chain_digest(chain) != tx.chain_digest:
-            # Authority continuity: the mandate chain presented at dispatch
-            # must be byte-identical in authority to the chain the decision
-            # was made under. Mutated-and-resigned authority — even with a
-            # genuinely valid new credential — cannot carry the old
-            # authorization forward.
-            err = (
-                f"cannot claim {tx_id}: authority chain no longer matches the "
-                "authorization; fresh authorization required"
-            )
-            cause = "AUTHORITY_CONTINUITY"
+        elif (block := _provenance_block(tx, chain)) is not None:
+            cause, why = block
+            err = f"cannot claim {tx_id}: {why}; fresh authorization required"
         elif (tx.payee, tx.authorized_amount, tx.currency) != (payee, amount, currency):
             # Claim binds the EFFECTIVE amount (MMF v0.5 draft §8): on a
             # clamped authorization the requested amount cannot bind.
