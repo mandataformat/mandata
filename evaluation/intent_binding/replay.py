@@ -27,6 +27,7 @@ as it exists, not as it is proposed to become.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from dataclasses import dataclass, field
@@ -469,6 +470,7 @@ def render_report(results: dict, dataset_doi: str, dataset_sha256: str, mandata_
     prov = results.get("provenance")
     if prov:
         lines.append(f"- enforcement version: `{prov.get('enforcement_version', 'unrecorded')}`")
+        lines.append(f"- enforcement module: `{prov.get('enforcement_module', 'unrecorded')}`")
         lines.append(f"- dataset identity verified: `{prov.get('dataset_identity_verified')}`")
         lines.append(f"- working tree dirty at generation: `{prov.get('working_tree_dirty')}`")
     lines.append(f"- dataset: DOI {dataset_doi}, sha256 `{dataset_sha256}`")
@@ -514,6 +516,7 @@ def render_repeat_report(results: dict, dataset_doi: str, mandata_sha: str) -> s
     prov = results.get("provenance")
     if prov:
         lines.append(f"- enforcement version: `{prov.get('enforcement_version', 'unrecorded')}`")
+        lines.append(f"- enforcement module: `{prov.get('enforcement_module', 'unrecorded')}`")
         lines.append(f"- dataset identity verified: `{prov.get('dataset_identity_verified')}`")
         lines.append(f"- working tree dirty at generation: `{prov.get('working_tree_dirty')}`")
     lines.append(f"- dataset: DOI {dataset_doi} (same immutable release as the baseline)")
@@ -575,7 +578,6 @@ def provenance(dataset: Path) -> dict:
     """The identities a reproduced measurement must be able to verify, kept
     distinct: harness commit, loaded enforcement version, dataset identity
     (verified, not merely recorded) and working-tree state."""
-    import hashlib
     import subprocess
 
     def sha256_of(path: Path) -> str:
@@ -589,7 +591,14 @@ def provenance(dataset: Path) -> dict:
     }
     try:
         import mandata
+        import mandata.money
         prov["enforcement_version"] = mandata.__version__
+        prov["enforcement_module"] = str(Path(mandata.__file__).resolve())
+        prov["enforcement_module_hashes"] = {
+            mod: hashlib.sha256(Path(m.__file__).read_bytes()).hexdigest()
+            for mod, m in (("mandata", mandata), ("mandata.money", mandata.money))
+            if getattr(m, "__file__", None)
+        }
     except (ImportError, AttributeError):
         prov["enforcement_version"] = "unavailable"
     try:
@@ -634,13 +643,10 @@ def main(argv: list[str] | None = None) -> int:
             print("strict mode: dataset identity does not match the pinned release; "
                   "refusing to measure", file=sys.stderr)
             return 2
-        out_paths = {str(p) for p in (args.out, args.json_out, args.repeat_out,
-                                      args.repeat_json_out) if p}
-        contaminating = [p for p in (prov.get("dirty_paths") or [])
-                         if not any(p.endswith(Path(o).name) for o in out_paths)]
-        if prov["working_tree_dirty"] and contaminating:
-            print(f"strict mode: working tree is dirty outside the output artifacts "
-                  f"({contaminating[:5]}); refusing to generate official results",
+        if prov["working_tree_dirty"]:
+            print(f"strict mode: working tree is dirty ({(prov.get('dirty_paths') or [])[:5]}); "
+                  "official results require a clean tree measured before generation. "
+                  "Commit the implementation first, then generate and commit outputs.",
                   file=sys.stderr)
             return 2
 
