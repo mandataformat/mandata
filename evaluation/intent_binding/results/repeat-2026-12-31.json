@@ -23,7 +23,7 @@
   "repo_root": "/Users/shed/Desktop/v2/Projects/mandata",
   "enforcement_contained_in_repo": true,
   "enforcement_source_digest": "57834c05ffe3498da34698761d932c4a0b8baf041f8758fd8066fd8b2820cf2e",
-  "harness_commit": "359404f4c96c3d969492cf1ca7c10f2bbb9a2653",
+  "harness_commit": "199eeab7b8276b68b6f9c8963a1c19f745762323",
   "working_tree_dirty": false,
   "dirty_paths": [],
   "dataset_identity_verified": true
