@@ -528,20 +528,36 @@ fresh evaluation carrying complete context, never approval of the
 incomplete one.
 
 **Evidence commitment.** Decision and claim records carry a keyed
-commitment to the canonical destination identity
-(`dest_commitment=` in the record detail), computed by the gate — the
+commitment to the canonical destination identity in a dedicated
+canonical field (`destination_commitment`), computed by the gate — the
 trusted boundary — as HMAC-SHA256 over the domain-separated,
-length-prefixed triple. Persistence already carries the values; the
-commitment is the stronger guarantee that the signed, hash-chained
-evidence itself proves which destination was authorized and that the
-claim committed to the same one. The key is deliberate: account numbers
-are low-entropy and predictable, so an unkeyed hash would be enumerable
-by anyone holding exported evidence. Verification is independent but
-authorized — the principal or gate operator discloses the commitment
-key to auditors through the same channel that authorizes audit access.
-A log without a configured key writes no commitment: there is no
-fallback to unkeyed hashing, and deployments treating destination
-evidence as load-bearing must configure the key. The complete evidence
+length-prefixed form of the mandate identity, transaction identity and
+destination triple. Three properties are load-bearing. First, the field
+is covered by the record hash: the advisory detail string is deliberately
+outside the chain's canonical form, so anything carrying a security
+commitment must live in canonical fields — removal or substitution of
+the commitment invalidates the record hash exactly like any other
+canonical field tampering. Second, the mandate and transaction identity
+are inside the HMAC: a commitment valid for one transaction verifies
+against no other, so commitments cannot be transplanted between records,
+and repeated payments to the same account produce unlinkable commitments,
+while the same transaction's decision and claim records carry the
+identical value — the consistency property audit verifies. Third, the
+key exists because account numbers are low-entropy: an unkeyed hash
+would be enumerable by anyone holding exported evidence. Verification is
+independent but authorized — the principal or gate operator discloses
+the commitment key to auditors through the same channel that authorizes
+audit access. The field serializes conditionally, so records without it
+are byte-identical to pre-commitment records and every existing chain
+and vector is unaffected.
+
+**Audit limitation, stated explicitly.** A log without a configured key
+writes no commitment, and there is no fallback to unkeyed hashing. The
+absence of a commitment MUST NOT be interpreted as independently
+verified destination evidence: it means the deployment cannot demonstrate
+destination binding through the evidence chain at all. Deployments
+treating destination evidence as load-bearing must configure the key
+and protect it like the gate signing key. The complete evidence
 mechanism (including how commitments compose with whole-instruction
 binding) remains #71/#83 design work; this draft-stage commitment is
 the audit floor, not the ceiling.

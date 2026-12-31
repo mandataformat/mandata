@@ -335,6 +335,8 @@ class SQLiteStore:
                 self._conn.execute(f"ALTER TABLE evidence ADD COLUMN {col} {ddl}")
         if "artifact_digest" not in ecols:  # migrate a store predating signed revalidation
             self._conn.execute("ALTER TABLE evidence ADD COLUMN artifact_digest TEXT")
+        if "destination_commitment" not in ecols:  # migrate a store predating destination binding
+            self._conn.execute("ALTER TABLE evidence ADD COLUMN destination_commitment TEXT")
         self._lock = threading.RLock()
         self._depth = 0
 
@@ -477,8 +479,8 @@ class SQLiteStore:
                 "INSERT INTO evidence (event, tx_id, mandate_id, agent, payee, "
                 "amount, currency, allowed, check_id, status, ts, prev_hash, "
                 "hash, detail, reference, signature, clamped, requested_amount, "
-                "effective_cap, artifact_digest) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "effective_cap, artifact_digest, destination_commitment) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     record.event,
                     record.tx_id,
@@ -500,6 +502,7 @@ class SQLiteStore:
                     record.requested_amount,
                     record.effective_cap,
                     record.artifact_digest or "",
+                    record.destination_commitment or "",
                 ),
             )
 
@@ -511,8 +514,8 @@ class SQLiteStore:
             rows = self._conn.execute(
                 "SELECT event, tx_id, mandate_id, agent, payee, amount, currency, "
                 "allowed, check_id, status, ts, prev_hash, detail, reference, signature, "
-                "clamped, requested_amount, effective_cap, artifact_digest "
-                "FROM evidence ORDER BY seq"
+                "clamped, requested_amount, effective_cap, artifact_digest, "
+                "destination_commitment FROM evidence ORDER BY seq"
             ).fetchall()
         return [
             EvidenceRecord(
@@ -535,6 +538,7 @@ class SQLiteStore:
                 requested_amount=r[16],
                 effective_cap=r[17],
                 artifact_digest=r[18] or "",
+                destination_commitment=r[19] or "",
             )
             for r in rows
         ]

@@ -24,25 +24,40 @@ from .models import EVENTS, EvidenceRecord, lp_fields
 DEST_COMMITMENT_DOMAIN = "MMF-DEST-COMMIT-v1"
 
 
-def destination_commitment(key: bytes, payee: str, namespace: str, account: str) -> str:
+def destination_commitment(
+    key: bytes,
+    mandate_id: str,
+    tx_id: str,
+    payee: str,
+    namespace: str,
+    account: str,
+) -> str:
     """Keyed commitment to a canonical destination identity, for evidence records.
 
-    HMAC-SHA256 over the domain-separated, length-prefixed canonical triple.
+    HMAC-SHA256 over the domain-separated, length-prefixed canonical form of
+    the mandate identity, transaction identity and destination triple. The
+    identity binding is load-bearing: a commitment valid for one transaction
+    verifies against no other, so commitments cannot be transplanted between
+    records, and repeated payments to the same account under different
+    transaction identities produce unlinkable commitments. The same
+    transaction's decision and claim records therefore carry the identical
+    commitment — the consistency property audit verifies — while distinct
+    transactions never collide.
+
     The key matters as much as the hash: account numbers are low-entropy and
     predictable, so an unkeyed hash is enumerable — anyone holding exported
     evidence could grind through candidate account numbers and recover the
     endpoint. With a keyed commitment the exported evidence binds the
-    destination (two records committing to different destinations are
-    distinguishable, and a record can be verified against a known endpoint)
-    without disclosing it. Verification is independent but authorized: the
-    principal or gate operator discloses the commitment key to an auditor
-    through the same channel that authorizes audit access, and the auditor
-    verifies commitments without the evidence itself revealing anything.
+    destination without disclosing it. Verification is independent but
+    authorized: the principal or gate operator discloses the commitment key
+    to an auditor through the same channel that authorizes audit access, and
+    the auditor verifies commitments without the evidence itself revealing
+    anything.
 
     The canonical encoding is the nested length-prefixed form — no delimiter
     exists for payee, namespace or account text to collide with.
     """
-    msg = lp_fields(DEST_COMMITMENT_DOMAIN, payee, namespace, account)
+    msg = lp_fields(DEST_COMMITMENT_DOMAIN, mandate_id, tx_id, payee, namespace, account)
     return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
@@ -111,6 +126,7 @@ class EvidenceLog:
         requested_amount: int | None = None,
         effective_cap: int | None = None,
         artifact_digest: str = "",
+        destination_commitment: str = "",
     ) -> EvidenceRecord:
         if event not in EVENTS:
             raise ValueError(f"unknown evidence event {event!r}")
@@ -134,6 +150,7 @@ class EvidenceLog:
                 requested_amount=requested_amount,
                 effective_cap=effective_cap,
                 artifact_digest=artifact_digest,
+                destination_commitment=destination_commitment,
             )
             if self._signing_key is not None:
                 sig = self._signing_key.sign(record.hash.encode()).signature.hex()

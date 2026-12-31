@@ -438,109 +438,153 @@ def test_legacy_row_on_unrestricted_chain_still_claims(tmp_path):
 
 # --- Finding 3: evidence commitment -------------------------------------
 
+KEY = b"test-commitment-key-32bytes!!!!!"
 
-def _detail_for(log, tx_id, event=None):
+
+def _record_for(log, tx_id, event=None):
     for rec in log.records:
         if rec.tx_id == tx_id and (event is None or rec.event == event):
-            return rec.detail
+            return rec
     raise AssertionError(f"no record for {tx_id}")
 
 
 def test_decision_record_commits_destination_when_keyed():
     from mandata import EvidenceLog
-    key = b"test-commitment-key-32bytes!!!!!"
-    log = EvidenceLog(commitment_key=key)
+    log = EvidenceLog(commitment_key=KEY)
     m = restricted()
     pay(m, "TX-EV", evidence_log=log)
-    detail = _detail_for(log, "TX-EV", "DECISION")
-    assert "dest_commitment=" in detail
-    assert ACCT not in detail, "the commitment must not disclose the raw account"
+    rec = _record_for(log, "TX-EV", "DECISION")
+    assert rec.destination_commitment, "commitment must be a hashed record field"
+    assert ACCT not in rec.detail and ACCT not in rec.destination_commitment
 
 
 def test_claim_record_commitment_matches_decision_commitment():
     """The audit invariant: authorization and claim commit to the same
-    canonical destination identity, so consistency is independently
-    verifiable without either record disclosing the endpoint."""
+    canonical destination identity for the same transaction, so consistency
+    is independently verifiable without either record disclosing the endpoint."""
     from mandata import EvidenceLog
-    key = b"test-commitment-key-32bytes!!!!!"
-    log = EvidenceLog(commitment_key=key)
+    log = EvidenceLog(commitment_key=KEY)
     m = restricted()
     pay(m, "TX-EV2", evidence_log=log)
     claim(m, "TX-EV2", "ibrahim", 500000, "NGN",
           destination_namespace=NS, destination_account=ACCT,
           evidence_log=log, at=T0 + 200)
-    d_detail = _detail_for(log, "TX-EV2", "DECISION")
-    c_detail = _detail_for(log, "TX-EV2", "CLAIM")
-    assert "dest_commitment=" in c_detail
-    assert d_detail.split("dest_commitment=")[1] == c_detail.split("dest_commitment=")[1]
+    d = _record_for(log, "TX-EV2", "DECISION")
+    c = _record_for(log, "TX-EV2", "CLAIM")
+    assert d.destination_commitment and d.destination_commitment == c.destination_commitment
+
+
+def test_commitment_is_covered_by_the_chain_hash():
+    """The load-bearing property: the commitment is not advisory text. Altering
+    or removing it invalidates the record's hash and breaks chain verification,
+    exactly like altering any canonical field."""
+    import dataclasses
+    from mandata import EvidenceLog
+    log = EvidenceLog(commitment_key=KEY)
+    m = restricted()
+    pay(m, "TX-TAMPER", evidence_log=log)
+    rec = _record_for(log, "TX-TAMPER", "DECISION")
+    assert rec.destination_commitment
+    assert log.verify_chain()
+    tampered = dataclasses.replace(rec, destination_commitment="")
+    assert tampered.hash != rec.hash, "removal must invalidate the record hash"
+    swapped = dataclasses.replace(rec, destination_commitment="0" * 64)
+    assert swapped.hash != rec.hash, "substitution must invalidate the record hash"
+
+
+def test_commitment_binds_transaction_identity():
+    """Transplant resistance: the same destination under a different tx_id
+    commits differently, so a commitment valid for one transaction proves
+    nothing about another. Repeated payments to the same account are
+    unlinkable through their commitments."""
+    from mandata import destination_commitment
+    c1 = destination_commitment(KEY, "m1", "tx-1", "ibrahim", NS, ACCT)
+    c2 = destination_commitment(KEY, "m1", "tx-2", "ibrahim", NS, ACCT)
+    c3 = destination_commitment(KEY, "m2", "tx-1", "ibrahim", NS, ACCT)
+    assert len({c1, c2, c3}) == 3, "tx and mandate identity must each distinguish"
+    same = destination_commitment(KEY, "m1", "tx-1", "ibrahim", NS, ACCT)
+    assert c1 == same, "same transaction, same inputs: deterministic consistency"
 
 
 def test_commitment_distinguishes_destinations():
     from mandata import destination_commitment
-    key = b"test-commitment-key-32bytes!!!!!"
-    c1 = destination_commitment(key, "ibrahim", NS, ACCT)
-    c2 = destination_commitment(key, "ibrahim", NS, ACCT2)
-    c3 = destination_commitment(key, "ibrahim", NS2, ACCT)
-    c4 = destination_commitment(key, "mama", NS, ACCT)
+    args = (KEY, "m1", "tx-1")
+    c1 = destination_commitment(*args, "ibrahim", NS, ACCT)
+    c2 = destination_commitment(*args, "ibrahim", NS, ACCT2)
+    c3 = destination_commitment(*args, "ibrahim", NS2, ACCT)
+    c4 = destination_commitment(*args, "mama", NS, ACCT)
     assert len({c1, c2, c3, c4}) == 4, (
         "account, namespace and payee must each distinguish the commitment"
     )
 
 
 def test_commitment_is_keyed_not_unkeyed_hash():
-    """The enumeration defense is structural: the commitment is an HMAC, so it
-    differs from any unkeyed hash of the canonical fields, and verification
-    without the key is impossible."""
+    """The enumeration defense is structural: verification without the key is
+    impossible, so exported evidence does not disclose predictable account
+    numbers to unauthorized holders."""
     import hashlib
-
     from mandata import destination_commitment
-    key = b"test-commitment-key-32bytes!!!!!"
-    c = destination_commitment(key, "ibrahim", NS, ACCT)
+    c = destination_commitment(KEY, "m1", "tx-1", "ibrahim", NS, ACCT)
     for candidate in (
         hashlib.sha256(f"ibrahim{NS}{ACCT}".encode()).hexdigest(),
-        hashlib.sha256(f"ibrahim|{NS}|{ACCT}".encode()).hexdigest(),
         hashlib.sha256(ACCT.encode()).hexdigest(),
     ):
         assert c != candidate
-    wrong_key = destination_commitment(b"wrong-key-32bytes!!!!!!!!!!!!!", "ibrahim", NS, ACCT)
-    assert wrong_key != c, "verification requires the deployment's key"
+    wrong = destination_commitment(b"wrong-key-32bytes!!!!!!!!!!!!!", "m1", "tx-1", "ibrahim", NS, ACCT)
+    assert wrong != c, "verification requires the deployment's key"
 
 
 def test_commitment_canonicalization_resists_delimiter_shift():
-    """Delimiter-carrying components cannot shift structure: the commitment is
-    length-prefixed, so moving text across field boundaries always changes it."""
     from mandata import destination_commitment
-    key = b"test-commitment-key-32bytes!!!!!"
-    c1 = destination_commitment(key, "a|b", NS, ACCT)
-    c2 = destination_commitment(key, "a", "b|" + NS, ACCT)
+    c1 = destination_commitment(KEY, "m1", "tx-1", "a|b", NS, ACCT)
+    c2 = destination_commitment(KEY, "m1", "tx-1", "a", "b|" + NS, ACCT)
     assert c1 != c2
 
 
 def test_unkeyed_log_writes_no_commitment():
     """No silent fallback: without a configured key the evidence carries no
-    commitment, a documented deployment deficiency rather than a weak one."""
+    commitment. Absence is an explicit audit limitation, never independent
+    destination evidence — see the spec text."""
     from mandata import EvidenceLog
     log = EvidenceLog()
     m = restricted()
     pay(m, "TX-NOKEY", evidence_log=log)
-    assert "dest_commitment=" not in _detail_for(log, "TX-NOKEY", "DECISION")
+    assert not _record_for(log, "TX-NOKEY", "DECISION").destination_commitment
 
 
 def test_commitment_verification_independent():
-    """The auditor flow: given the key and the candidate endpoint, a third
-    party verifies what the record commits to without trusting the gate's
-    say-so."""
-    import re
-
+    """The auditor flow: given the key plus the record's mandate and
+    transaction identity, a third party verifies what the record commits to
+    without trusting the gate's say-so."""
     from mandata import EvidenceLog, destination_commitment
     key = b"audit-key-32bytes!!!!!!!!!!!!!!!!"
     log = EvidenceLog(commitment_key=key)
     m = restricted()
     pay(m, "TX-AUDIT", evidence_log=log)
-    detail = _detail_for(log, "TX-AUDIT", "DECISION")
-    committed = re.search(r"dest_commitment=([0-9a-f]{64})", detail).group(1)
-    assert committed == destination_commitment(key, "ibrahim", NS, ACCT)
-    assert committed != destination_commitment(key, "ibrahim", NS, ACCT2)
+    rec = _record_for(log, "TX-AUDIT", "DECISION")
+    assert rec.destination_commitment == destination_commitment(
+        key, rec.mandate_id, "TX-AUDIT", "ibrahim", NS, ACCT
+    )
+    assert rec.destination_commitment != destination_commitment(
+        key, rec.mandate_id, "TX-AUDIT", "ibrahim", NS, ACCT2
+    )
+
+
+def test_commitment_survives_restart_through_sqlite(tmp_path):
+    """Persistence: the hashed field round-trips through the store, so audit
+    after a restart sees exactly what was committed at decision time."""
+    from mandata import EvidenceLog
+    db = tmp_path / "evid.db"
+    store = SQLiteStore(db)
+    log = EvidenceLog(store=store, commitment_key=KEY)
+    m = restricted(store)
+    pay(m, "TX-PERSIST", evidence_log=log, store=store)
+    committed = _record_for(log, "TX-PERSIST", "DECISION").destination_commitment
+    assert committed
+    log2 = EvidenceLog(store=SQLiteStore(db), commitment_key=KEY)
+    rec = _record_for(log2, "TX-PERSIST", "DECISION")
+    assert rec.destination_commitment == committed
+    assert log2.verify_chain(), "chain must verify across the restart"
 
 
 # --- Finding 5: credential verification through the real path ------------

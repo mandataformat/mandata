@@ -482,6 +482,15 @@ class EvidenceRecord:
     # the record, so the chain commits byte-for-byte to the artifact as
     # presented; "" on every other record, which serialise identically.
     artifact_digest: str = ""
+    # Destination-account draft: set on DECISION/REPLAY/CLAIM records for
+    # requests carrying complete destination context when the log holds a
+    # commitment key — the keyed HMAC commitment to the canonical
+    # destination identity, bound to this record's mandate and transaction
+    # identity. Hashed into the record like artifact_digest, so the chain
+    # itself commits to the destination: removal or substitution of the
+    # commitment invalidates the record hash, which is the whole point.
+    # "" on every other record, which serialise identically.
+    destination_commitment: str = ""
 
     @property
     def reason(self) -> str:
@@ -528,6 +537,11 @@ class EvidenceRecord:
             fields += ["true", str(self.requested_amount), str(self.effective_cap)]
         if self.artifact_digest:
             fields.append(self.artifact_digest)
+        # Destination-account draft: appended only when present, so records
+        # without the commitment serialize exactly as before and every
+        # existing chain and vector stays byte-identical.
+        if self.destination_commitment:
+            fields.append(self.destination_commitment)
         fields.append(self.prev_hash)
         return lp_fields(*fields)
 

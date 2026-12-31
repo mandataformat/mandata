@@ -249,24 +249,32 @@ def enforce(
                 )
             )
         # Destination evidence commitment (draft): the gate — the trusted
-        # boundary — commits the canonical destination identity into the
-        # signed, hash-chained record itself. Persistence already carries
-        # the values; this is the stronger guarantee that the evidence
-        # independently proves which destination was authorized, verifiable
-        # by key-holding auditors without the record disclosing the account
-        # (keyed HMAC, because predictable account numbers make unkeyed
-        # hashes enumerable). Computed uniformly for every decision-shaped
-        # record carrying complete destination context — authorizations,
-        # denials, replays and conflicts alike — so audit never depends on
-        # which branch produced the record.
+        # boundary — commits the canonical destination identity into a
+        # dedicated HASHED field of the record. (The advisory detail string
+        # is not covered by the chain hash, so anything carrying a security
+        # commitment must live in canonical fields.) The commitment binds
+        # the mandate and transaction identity as well as the triple, so it
+        # cannot be transplanted between transactions and repeated payments
+        # to the same account stay unlinkable, while the same transaction's
+        # decision and claim records carry the identical commitment — the
+        # consistency audit verifies. Keyed HMAC because predictable account
+        # numbers make unkeyed hashes enumerable; auditors verify with a key
+        # disclosed through the channel authorizing audit access. Computed
+        # uniformly for every decision-shaped record carrying complete
+        # destination context — authorizations, denials, replays and
+        # conflicts alike — so audit never depends on which branch produced
+        # the record. Absence of a commitment where destination context was
+        # carried means the deployment configured no key: that is an audit
+        # limitation, never independent destination evidence.
+        rec_dest_commitment = ""
         if (
             destination_namespace is not None
             and destination_account is not None
             and log.commitment_key is not None
         ):
-            detail = (
-                f"{detail} | dest_commitment="
-                f"{destination_commitment(log.commitment_key, payee, destination_namespace, destination_account)}"
+            rec_dest_commitment = destination_commitment(
+                log.commitment_key, mandate.mandate_id, tx_id, payee,
+                destination_namespace, destination_account,
             )
         record = log.append(
             mandate_id=mandate.mandate_id,
@@ -285,6 +293,7 @@ def enforce(
             clamped=rec_clamped,
             requested_amount=rec_requested,
             effective_cap=rec_cap,
+            destination_commitment=rec_dest_commitment,
         )
 
     decision = Decision(
@@ -531,20 +540,23 @@ def claim(
         else:
             tx = dataclasses.replace(tx, status=CLAIMED)
             ledger.put_tx(tx)
-            claim_detail = f"{tx_id} claimed for dispatch"
             # The claim record commits to the same canonical destination
             # identity as the decision record, computed from the stored
             # authorization (which the binding comparison just proved equal
-            # to the dispatch instruction). An auditor verifies consistency
-            # across the two records without either disclosing the account.
+            # to the dispatch instruction) and bound to the same mandate and
+            # transaction identity, so the two commitments are identical for
+            # exactly one transaction and no other. An auditor verifies
+            # consistency across the two records without either disclosing
+            # the account.
+            claim_dest_commitment = ""
             if (
                 tx.destination_namespace is not None
                 and tx.destination_account is not None
                 and log.commitment_key is not None
             ):
-                claim_detail = (
-                    f"{claim_detail} | dest_commitment="
-                    f"{destination_commitment(log.commitment_key, tx.payee, tx.destination_namespace, tx.destination_account)}"
+                claim_dest_commitment = destination_commitment(
+                    log.commitment_key, mandate.mandate_id, tx_id, tx.payee,
+                    tx.destination_namespace, tx.destination_account,
                 )
             log.append(
                 mandate_id=mandate.mandate_id,
@@ -554,11 +566,12 @@ def claim(
                 allowed=True,
                 check=tx.check,
                 timestamp=at,
-                detail=claim_detail,
+                detail=f"{tx_id} claimed for dispatch",
                 tx_id=tx_id,
                 event="CLAIM",
                 currency=tx.currency or "",
                 status=CLAIMED,
+                destination_commitment=claim_dest_commitment,
             )
     if err is not None:
         raise LifecycleError(err)
