@@ -15,7 +15,7 @@ import { assertScalars } from "./canonical";
 import { chainDigest, CREDENTIAL_FORMAT, Credential } from "./credentials";
 import { verifyCredential } from "./credentials";
 import { LifecycleError } from "./errors";
-import { EvidenceLog } from "./evidence";
+import { destinationCommitment, EvidenceLog } from "./evidence";
 import { Decision, isFiniteNumber, Mandate } from "./models";
 import { isMinorAmount, MAX_AMOUNT } from "./money";
 import type { RevocationRegistry } from "./revocation";
@@ -241,6 +241,20 @@ export function enforce(
     );
   }
 
+  // Keyed destination commitments, computed uniformly for every
+  // decision-shaped record carrying complete destination context when the
+  // log holds a key, so audit never depends on which branch produced the
+  // record. Absence of a commitment where context was carried means the
+  // deployment configured no key: an audit limitation, never independent
+  // destination evidence.
+  let recDestCommitment = "";
+  const destNs = opts.destinationNamespace ?? null;
+  const destAcct = opts.destinationAccount ?? null;
+  if (destNs !== null && destAcct !== null && log.commitmentKey !== undefined) {
+    recDestCommitment = destinationCommitment(
+      log.commitmentKey, mandate.mandateId, txId, payee, destNs, destAcct,
+    );
+  }
   const record = log.append({
     mandateId: mandate.mandateId,
     agent: mandate.agent,
@@ -258,6 +272,7 @@ export function enforce(
     clamped: recClamped,
     requestedAmount: recRequested,
     effectiveCap: recCap,
+    destinationCommitment: recDestCommitment,
   });
 
   const decision = new Decision({
@@ -850,6 +865,21 @@ export function claim(
   } else {
     out = replaceTx(tx!, { status: CLAIMED });
     ledger.putTx(out);
+    // The claim record commits to the stored destination identity (proven
+    // equal to the dispatch instruction by the binding validation above),
+    // so the claim and the decision carry the identical commitment and an
+    // auditor can verify their consistency.
+    let claimDestCommitment = "";
+    if (
+      out.destinationNamespace !== null &&
+      out.destinationAccount !== null &&
+      log.commitmentKey !== undefined
+    ) {
+      claimDestCommitment = destinationCommitment(
+        log.commitmentKey, mandate.mandateId, txId, out.payee,
+        out.destinationNamespace, out.destinationAccount,
+      );
+    }
     log.append({
       mandateId: mandate.mandateId,
       agent: mandate.agent,
@@ -863,6 +893,7 @@ export function claim(
       event: "CLAIM",
       currency: out.currency ?? "",
       status: CLAIMED,
+      destinationCommitment: claimDestCommitment,
     });
   }
   if (err !== null) throw new LifecycleError(err);

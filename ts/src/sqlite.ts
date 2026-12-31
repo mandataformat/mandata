@@ -67,7 +67,9 @@ export class SQLiteStore implements StateStore {
       ["clamped", "INTEGER NOT NULL DEFAULT 0"],
       ["requested_amount", "INTEGER"],
       ["effective_cap", "INTEGER"],
-    ] as const) {  // migrate a pre-0.5 store
+      ["artifact_digest", "TEXT NOT NULL DEFAULT ''"],
+      ["destination_commitment", "TEXT NOT NULL DEFAULT ''"],
+    ] as const) {  // migrate a pre-0.5 / pre-v0.6 store
       if (!ecols.has(col)) this.conn.exec(`ALTER TABLE evidence ADD COLUMN ${col} ${ddl}`);
     }
   }
@@ -201,8 +203,8 @@ export class SQLiteStore implements StateStore {
         "INSERT INTO evidence (event, tx_id, mandate_id, agent, payee, " +
           "amount, currency, allowed, check_id, status, ts, prev_hash, " +
           "hash, detail, reference, signature, clamped, requested_amount, " +
-          "effective_cap) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "effective_cap, artifact_digest, destination_commitment) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         record.event, record.txId, record.mandateId, record.agent, record.payee,
@@ -210,6 +212,7 @@ export class SQLiteStore implements StateStore {
         record.status, record.timestamp, record.prevHash, record.hash,
         record.detail, record.reference, record.signature,
         record.clamped ? 1 : 0, record.requestedAmount, record.effectiveCap,
+        record.artifactDigest, record.destinationCommitment,
       );
   }
 
@@ -219,7 +222,7 @@ export class SQLiteStore implements StateStore {
       .prepare(
         "SELECT event, tx_id, mandate_id, agent, payee, amount, currency, " +
           "allowed, check_id, status, ts, prev_hash, detail, reference, signature, " +
-          "clamped, requested_amount, effective_cap " +
+          "clamped, requested_amount, effective_cap, artifact_digest, destination_commitment " +
           "FROM evidence ORDER BY seq",
       )
       .all() as unknown as Array<Record<string, unknown>>;
@@ -244,6 +247,8 @@ export class SQLiteStore implements StateStore {
           clamped: Boolean(r.clamped),
           requestedAmount: (r.requested_amount as number | null) ?? null,
           effectiveCap: (r.effective_cap as number | null) ?? null,
+          artifactDigest: (r.artifact_digest as string) || "",
+          destinationCommitment: (r.destination_commitment as string) || "",
         }),
     );
   }

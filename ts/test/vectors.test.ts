@@ -414,6 +414,8 @@ for (const v of EVIDENCE) {
         clamped: r.clamped,
         requestedAmount: r.requested_amount,
         effectiveCap: r.effective_cap,
+        artifactDigest: r.artifact_digest,
+        destinationCommitment: r.destination_commitment,
       });
       assert.equal(rec.canonicalPayload(), v.expect[i].payload, `${v.id}: payload`);
       assert.equal(rec.hash, v.expect[i].hash, `${v.id}: hash`);

@@ -190,7 +190,116 @@ vectors must be read accordingly. The active vector suite is
 regenerated for v0.6 with the version constant visible in every
 vector.
 
-## 8. Explicitly out of scope
+## 8. Timestamp normalization
+
+Validity boundaries are integer Unix milliseconds. Where a conversion
+from a fractional representation is necessary, normalization is always
+in the authority-contracting direction:
+
+| Timestamp | Conservative normalization |
+| --- | --- |
+| Issuance and not-before | Ceiling |
+| Expiry | Floor |
+| Newly generated timestamps | Integer-native milliseconds |
+| Verification instants | Floor, against an exclusive expiry boundary |
+
+The validity rule is `ms_ceil(issued_at) <= ms_floor(at) < expires_at_ms`.
+A floored verification clock can never accept before signed issuance or
+beyond signed expiry. Expiry derived from issuance is computed once from
+the unnormalized issuance instant in exact arithmetic, so the signed
+window never exceeds the intended duration at either boundary. Conversion
+uses exact rational arithmetic in every implementation (arbitrary-precision
+rationals in Python; mantissa-exponent decomposition into exact big-integer
+arithmetic in TypeScript). No floating-point operation participates in
+canonical conversion, and no ambient process state (such as a decimal
+context) can influence the outcome.
+
+Implementations should note that fractional seconds in IEEE-754 doubles
+cannot exactly represent integer milliseconds at epoch magnitudes: exact
+conversion of a fractional-second input yields a conservative
+sub-millisecond dead zone for same-instant issue-and-verify. This is
+correct authority-contracting behavior, and it is the reason new
+timestamps should be generated integer-native.
+
+## 9. Wire-format integer rule
+
+Integer fields in interoperable artifacts must be integer-valued and
+inside the exact-integer range of IEEE-754 doubles (`0 <= v <= 2**53 - 1`
+for timestamps). JSON parsers in dynamically typed languages represent
+integers as doubles: a value beyond the range parses exactly in Python
+but rounds silently in JavaScript, so accepting it diverges verification
+outcomes across implementations. Fractional values, out-of-range values
+and representations that lose precision during parsing are malformed in
+every conforming implementation. An implementation may enforce stricter
+typing in its internal programming interface (Python rejects integral
+floats where the contract demands an integer type); the wire outcomes
+are identical.
+
+## 10. Authorization provenance and migration
+
+Every authorization persists the credential format it was verified under
+(the empty string for an intentionally uncredentialed decision) and the
+canonical digest of the full authority chain at decision time. Dispatch
+re-validates both:
+
+| Stored state | Dispatch behavior |
+| --- | --- |
+| Unknown provenance (pre-upgrade row) | Refuse: MIGRATION_REQUIRED |
+| Unsupported recorded format | Refuse: MIGRATION_REQUIRED |
+| Chain digest mismatch | Refuse: AUTHORITY_CONTINUITY |
+| Matching provenance | Dispatch normally |
+
+A corrected credential presented at dispatch time cannot legitimize an
+authorization recorded under the vulnerable format. Authority mutated
+and honestly re-signed after the decision still refuses, because the
+authorization was granted under different authority; the path forward is
+a fresh evaluation, never approval of the legacy record. The rules apply
+to every authority-granting path: claim, confirmation and replay alike.
+Rejection of a parked transaction stays unconditionally available because
+abandoning an authorization is always safe. Legacy claimed transactions
+preserve their reservations and settle normally: settlement reconciliation
+is not new dispatch authority. Replayed decisions report the historical
+fact with an explicit dispatchable=false marker, so callers never implement
+the migration rules themselves.
+
+## 11. Checkpoint canonicalization assessment
+
+The post-quantum checkpoint payload (`lp_fields` over profile, the
+"checkpoint" domain literal, head hash, record count and canonical
+timestamp) was assessed against the credential-layer defect classes:
+
+1. Structural injectivity. The encoding length-prefixes every field with
+   its UTF-8 byte length, so the format is self-delimiting and injective
+   over string tuples: distinct checkpoint structures cannot produce
+   identical signed payloads, and field values containing the separator
+   byte are unambiguous. Verified empirically, including pipe-in-field
+   and field-boundary shifting probes.
+2. Delimiter ambiguity. None: the pipe byte is never parsed. This is not
+   the defect class that affected the v0.5 mandate canonicalization.
+3. Field binding. The payload binds profile, domain, head hash, record
+   count and timestamp: the security-relevant content. The public key is
+   bound by direct comparison against the trusted key before use.
+   `pq_algorithm` is outside the signed payload. This is inert today:
+   exactly one algorithm exists and verification does not dispatch on the
+   field. It becomes a substitution surface if a second algorithm is ever
+   introduced, and any such introduction must either bind the algorithm
+   into the payload or fix it in the verifying profile.
+4. Migration trust anchor. The checkpoint anchors the evidence hash
+   chain, whose canonical form is unchanged by this revision and already
+   length-prefixed. Checkpoints can serve as the migration trust anchor
+   for evidence continuity.
+
+Residual observations, documented rather than blocking: checkpoint
+timestamps are fractional-second doubles rendered through canonical_number
+rather than integer milliseconds (internally consistent and cross-language
+deterministic, but divergent in style from section 8); evidence record
+timestamp conversion uses round-half-up float arithmetic, which is
+deterministic across implementations because IEEE-754 multiplication is
+exactly specified, and concerns advisory ordering metadata rather than
+authority boundaries. A future evidence-format revision should align both
+with integer-native milliseconds through a versioned evidence format.
+
+## 12. Explicitly out of scope
 
 Key rotation, multi-signature credentials, and credential revocation
 infrastructure are unchanged from v0.5 and are not reopened here.

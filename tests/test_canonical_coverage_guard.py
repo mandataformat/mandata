@@ -167,3 +167,106 @@ class TestGeneratedMutationCoverage:
         m2 = Mandate(bounds=Bounds(**bkw), principal=m.principal, agent=m.agent,
                      mandate_id=m.mandate_id, issued_at=m.issued_at)
         assert bounds_hash(m1) != bounds_hash(m2)
+
+
+class TestEvidenceCoverage:
+    """The coverage guard extended to security-critical evidence fields
+    (MMF v0.6): every EvidenceRecord field either enters the signed
+    canonical payload or carries an explicit non-signed classification.
+    Adding a field without classifying it fails this guard."""
+
+    # The classification table: SIGNED fields enter canonical_payload;
+    # ADVISORY is deliberately unsigned prose; SELF cannot sign itself.
+    EVIDENCE_REGISTRY = {
+        "event": "signed",
+        "tx_id": "signed",
+        "mandate_id": "signed",
+        "agent": "signed",
+        "payee": "signed",
+        "amount": "signed",
+        "currency": "signed",
+        "allowed": "signed",
+        "check": "signed",
+        "status": "signed",
+        "reference": "signed",
+        "timestamp": "signed",
+        "prev_hash": "signed",
+        "clamped": "signed",
+        "requested_amount": "signed",
+        "effective_cap": "signed",
+        "artifact_digest": "signed",
+        "destination_commitment": "signed",
+        "detail": "advisory",   # implementation-specific prose, deliberately unsigned
+        "signature": "self",    # a signature cannot cover itself
+    }
+
+    def test_every_evidence_field_is_classified(self):
+        import dataclasses
+
+        from mandata.models import EvidenceRecord
+        for f in dataclasses.fields(EvidenceRecord):
+            assert f.name in self.EVIDENCE_REGISTRY, (
+                f"EvidenceRecord field {f.name!r} has no classification: classify it "
+                "in EVIDENCE_REGISTRY before this CI passes"
+            )
+
+    def test_no_phantom_entries(self):
+        import dataclasses
+
+        from mandata.models import EvidenceRecord
+        actual = {f.name for f in dataclasses.fields(EvidenceRecord)}
+        for key in self.EVIDENCE_REGISTRY:
+            assert key in actual, f"phantom registry entry {key!r}"
+
+    @staticmethod
+    def _record(**kw):
+        from mandata.models import EvidenceRecord
+        base = {
+            "event": "DECISION", "tx_id": "t1", "mandate_id": "m1", "agent": "a",
+            "payee": "x", "amount": 100, "allowed": True, "check": "WITHIN",
+            "timestamp": 1700000000.0, "prev_hash": "0" * 64, "currency": "GBP",
+            "status": "AUTHORIZED", "reference": "ref",
+        }
+        base.update(kw)
+        return EvidenceRecord(**base)
+
+    def test_signed_mutations_change_the_hash(self):
+        mutations = {
+            "event": {"event": "REPLAY"},
+            "tx_id": {"tx_id": "t2"},
+            "mandate_id": {"mandate_id": "m2"},
+            "agent": {"agent": "b"},
+            "payee": {"payee": "y"},
+            "amount": {"amount": 101},
+            "currency": {"currency": "USD"},
+            "allowed": {"allowed": False},
+            "check": {"check": "CAP_EXCEEDED"},
+            "status": {"status": "DENIED"},
+            "reference": {"reference": "other"},
+            "timestamp": {"timestamp": 1700000001.0},
+            "prev_hash": {"prev_hash": "1" * 64},
+            "clamped": {"clamped": True, "requested_amount": 150, "effective_cap": 100},
+            "destination_commitment": {"destination_commitment": "cd" * 32},
+        }
+        base = self._record()
+        for name, kw in mutations.items():
+            assert self.EVIDENCE_REGISTRY[name] == "signed"
+            mutated = self._record(**{**{k: getattr(base, k) for k in (
+                "event", "tx_id", "mandate_id", "agent", "payee", "amount", "allowed",
+                "check", "timestamp", "prev_hash", "currency", "status", "reference")}, **kw})
+            assert mutated.hash != base.hash, (
+                f"evidence mutation {name!r} did not change the record hash"
+            )
+
+    def test_artifact_digest_mutation_changes_the_hash(self):
+        # artifact_digest is shape-valid only on REVALIDATED records.
+        base = self._record(event="REVALIDATED", payee="", amount=None,
+                            artifact_digest="ab" * 32)
+        mutated = self._record(event="REVALIDATED", payee="", amount=None,
+                               artifact_digest="cd" * 32)
+        assert mutated.hash != base.hash
+
+    def test_advisory_mutation_does_not_change_the_hash(self):
+        base = self._record()
+        mutated = self._record(detail="completely different prose")
+        assert mutated.hash == base.hash

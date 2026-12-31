@@ -364,6 +364,8 @@ export interface EvidenceRecordInit {
   clamped?: boolean;
   requestedAmount?: number | null;
   effectiveCap?: number | null;
+  artifactDigest?: string;
+  destinationCommitment?: string;
 }
 
 /**
@@ -396,6 +398,10 @@ export class EvidenceRecord {
   clamped: boolean;
   requestedAmount: number | null;
   effectiveCap: number | null;
+  /** Digest of the revalidation instrument on REVALIDATED records ("" absent). */
+  artifactDigest: string;
+  /** Keyed commitment to the destination identity; never raw values ("" absent). */
+  destinationCommitment: string;
 
   constructor(init: EvidenceRecordInit) {
     this.mandateId = init.mandateId;
@@ -416,7 +422,34 @@ export class EvidenceRecord {
     this.clamped = init.clamped ?? false;
     this.requestedAmount = init.requestedAmount ?? null;
     this.effectiveCap = init.effectiveCap ?? null;
+    this.artifactDigest = init.artifactDigest ?? "";
+    this.destinationCommitment = init.destinationCommitment ?? "";
+    for (const [name, value] of [
+      ["artifact_digest", this.artifactDigest],
+      ["destination_commitment", this.destinationCommitment],
+    ] as const) {
+      if (value && (value.length !== 64 || !/^[0-9a-f]+$/.test(value))) {
+        throw new ValueError(`${name} must be a lowercase hex SHA-256 digest`);
+      }
+    }
+    // Permitted combinations: each digest binds a specific record purpose.
+    // A REVALIDATED record is not a payment decision and carries no
+    // destination; a decision-shaped record carries no revalidation
+    // artifact. The exclusivity is a schema invariant, not a coincidence.
+    if (this.artifactDigest && this.event !== "REVALIDATED") {
+      throw new ValueError("artifact_digest is only valid on REVALIDATED records");
+    }
+    if (this.destinationCommitment && !["DECISION", "REPLAY", "CLAIM"].includes(this.event)) {
+      throw new ValueError(
+        "destination_commitment is only valid on DECISION, REPLAY or CLAIM records",
+      );
+    }
+    if (this.artifactDigest && this.destinationCommitment) {
+      throw new ValueError("a record cannot carry both artifact and destination digests");
+    }
   }
+
+
 
   /** Backward-compatible alias: advisory detail, falling back to the check ID. */
   get reason(): string {
@@ -455,6 +488,18 @@ export class EvidenceRecord {
     // so every existing record hash stays byte-identical.
     if (this.clamped) {
       fields.push("true", String(this.requestedAmount), String(this.effectiveCap));
+    }
+    // Optional digest fields carry their field identity into the canonical
+    // form: two same-position digests would otherwise serialize identically
+    // whichever field supplied them, so a record could lose one commitment
+    // while keeping its hash. The domain tag makes the positions
+    // structurally distinct. Both append only when present, so records
+    // without either digest serialize exactly as before.
+    if (this.artifactDigest) {
+      fields.push("MMF-ARTIFACT-DIGEST-v1", this.artifactDigest);
+    }
+    if (this.destinationCommitment) {
+      fields.push("MMF-DEST-COMMIT-v1", this.destinationCommitment);
     }
     fields.push(this.prevHash);
     return lpFields(...fields);

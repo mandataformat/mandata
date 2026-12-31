@@ -158,3 +158,80 @@ test("unsigned mutations must NOT change the canonical bytes", () => {
   (m as any).revalidatedAt = 1700000005;
   assert.deepEqual(canonicalMandateBytes(m), base);
 });
+
+/**
+ * The evidence coverage extension: every EvidenceRecord field either enters
+ * the signed canonical payload or carries an explicit non-signed
+ * classification, mirroring the Python guard. detail is deliberately
+ * unsigned advisory prose; signature cannot cover itself.
+ */
+const EVIDENCE_REGISTRY: Record<string, string> = {
+  event: "signed",
+  txId: "signed",
+  mandateId: "signed",
+  agent: "signed",
+  payee: "signed",
+  amount: "signed",
+  currency: "signed",
+  allowed: "signed",
+  check: "signed",
+  status: "signed",
+  reference: "signed",
+  timestamp: "signed",
+  prevHash: "signed",
+  clamped: "signed",
+  requestedAmount: "signed",
+  effectiveCap: "signed",
+  artifactDigest: "signed",
+  destinationCommitment: "signed",
+  detail: "advisory",
+  signature: "self",
+};
+
+test("evidence: every record field is classified", async () => {
+  const { EvidenceRecord } = await import("../src/index");
+  const rec = new EvidenceRecord({
+    event: "DECISION", txId: "t1", mandateId: "m1", agent: "a",
+    payee: "x", amount: 100, allowed: true, check: "WITHIN",
+    timestamp: 1700000000, prevHash: "0".repeat(64), currency: "GBP",
+    status: "AUTHORIZED", reference: "ref",
+  });
+  for (const prop of Object.keys(rec)) {
+    assert.ok(
+      prop in EVIDENCE_REGISTRY,
+      `EvidenceRecord field '${prop}' has no classification: classify it in the evidence registry`,
+    );
+  }
+});
+
+test("evidence: signed mutations change the hash, advisory mutations do not", async () => {
+  const { EvidenceRecord } = await import("../src/index");
+  const make = (kw: Record<string, unknown> = {}) => new EvidenceRecord({
+    event: "DECISION", txId: "t1", mandateId: "m1", agent: "a",
+    payee: "x", amount: 100, allowed: true, check: "WITHIN",
+    timestamp: 1700000000, prevHash: "0".repeat(64), currency: "GBP",
+    status: "AUTHORIZED", reference: "ref",
+    ...kw,
+  } as any);
+  const base = make();
+  const mutations: Array<[string, Record<string, unknown>]> = [
+    ["event", { event: "REPLAY" }],
+    ["txId", { txId: "t2" }],
+    ["mandateId", { mandateId: "m2" }],
+    ["payee", { payee: "y" }],
+    ["amount", { amount: 101 }],
+    ["currency", { currency: "USD" }],
+    ["allowed", { allowed: false }],
+    ["check", { check: "CAP_EXCEEDED" }],
+    ["status", { status: "DENIED" }],
+    ["reference", { reference: "other" }],
+    ["timestamp", { timestamp: 1700000001 }],
+    ["prevHash", { prevHash: "1".repeat(64) }],
+    ["destinationCommitment", { destinationCommitment: "cd".repeat(32) }],
+  ];
+  for (const [name, kw] of mutations) {
+    assert.equal(EVIDENCE_REGISTRY[name], "signed");
+    assert.notEqual(make(kw).hash, base.hash, `evidence mutation '${name}' did not change the hash`);
+  }
+  assert.equal(make({ detail: "completely different prose" }).hash, base.hash);
+});
