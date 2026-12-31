@@ -16,6 +16,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 
+from .credentials import CREDENTIAL_FORMAT, chain_digest
 from .evidence import EvidenceLog, destination_commitment
 from .models import Decision, Mandate, _is_finite_number
 from .money import MAX_AMOUNT, is_minor_amount
@@ -226,6 +227,12 @@ def enforce(
                 rec_clamped = True
                 rec_requested = stored_amount
                 rec_cap = eff_cap
+            # Credential provenance of the authorization (MMF v0.6): the
+            # format the decision was verified under, or "" for an
+            # uncredentialed decision, plus the canonical digest of the full
+            # authority chain at decision time. Dispatch re-verifies both, so
+            # a pre-v0.6 or mutated-and-resigned authority cannot carry this
+            # authorization forward.
             ledger.put_tx(
                 TxRecord(
                     tx_id,
@@ -241,6 +248,8 @@ def enforce(
                     effective_amount=rec_amount if rec_clamped else None,
                     effective_cap=rec_cap,
                     decided_at=at,
+                    credential_format=CREDENTIAL_FORMAT if credential is not None else "",
+                    chain_digest=chain_digest(chain),
                     merchant_category=merchant_category,
                     merchant_geo=merchant_geo,
                     action_kind=action_kind,
@@ -395,6 +404,34 @@ def claim(
         elif tx.status != AUTHORIZED:
             err = f"cannot claim {tx_id}: status is {tx.status}, not AUTHORIZED"
             cause = "STATUS"
+        elif tx.credential_format is None or tx.chain_digest is None:
+            # Pre-v0.6 row: the authorization's provenance is unknown, and
+            # unknown is never dispatchable. A corrected credential presented
+            # now cannot retroactively legitimize a decision made under the
+            # vulnerable format — the authorization must be re-evaluated
+            # under a fresh tx_id (MMF v0.6 migration rules).
+            err = (
+                f"cannot claim {tx_id}: authorization predates credential "
+                "provenance recording; fresh authorization required"
+            )
+            cause = "MIGRATION_REQUIRED"
+        elif tx.credential_format not in ("", CREDENTIAL_FORMAT):
+            err = (
+                f"cannot claim {tx_id}: authorization carries unsupported "
+                "credential format; fresh authorization required"
+            )
+            cause = "MIGRATION_REQUIRED"
+        elif chain_digest(chain) != tx.chain_digest:
+            # Authority continuity: the mandate chain presented at dispatch
+            # must be byte-identical in authority to the chain the decision
+            # was made under. Mutated-and-resigned authority — even with a
+            # genuinely valid new credential — cannot carry the old
+            # authorization forward.
+            err = (
+                f"cannot claim {tx_id}: authority chain no longer matches the "
+                "authorization; fresh authorization required"
+            )
+            cause = "AUTHORITY_CONTINUITY"
         elif (tx.payee, tx.authorized_amount, tx.currency) != (payee, amount, currency):
             # Claim binds the EFFECTIVE amount (MMF v0.5 draft §8): on a
             # clamped authorization the requested amount cannot bind.
@@ -802,6 +839,20 @@ def _confirm_transition(mandate, tx_id, target, evidence_log, store, at, clock) 
         elif tx.status != PENDING_CONFIRM:
             err = f"cannot {op.lower()} {tx_id}: status is {tx.status}, not PENDING_CONFIRM"
             cause = "STATUS"
+        elif target == AUTHORIZED and (tx.credential_format is None or tx.chain_digest is None
+                                       or tx.credential_format not in ("", CREDENTIAL_FORMAT)
+                                       or chain_digest(chain) != tx.chain_digest):
+            # A legacy or discontinuous parked record cannot become authorized
+            # through confirmation either: the migration rules apply to every
+            # path that grants dispatch authority, not only claim(). Rejecting
+            # (target DENIED) stays available regardless — abandoning an
+            # authorization is always safe.
+            err = (
+                f"cannot confirm {tx_id}: authorization predates credential "
+                "provenance recording or its authority chain has changed; "
+                "fresh evaluation required"
+            )
+            cause = "MIGRATION_REQUIRED"
         elif target == AUTHORIZED and any(
             (node.bounds.merchant_categories and tx.merchant_category is None)
             or (node.bounds.geo_scope and tx.merchant_geo is None)

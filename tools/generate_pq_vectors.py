@@ -44,7 +44,33 @@ INPUTS = {
         "budget_window_days": 30,
     },
 }
-BOUNDS_HASH = "e36b67c582352d6e1244eed5fa0f783a019959154f0cb15aca976cde9c6de2c1"
+def _live_mandate():
+    """The vector mandate under the MMF-CREDENTIAL-v1 canonical format (v0.6):
+    hash and expiry are derived, never hardcoded, so the generator cannot drift
+    from the canonical contract it encodes."""
+    import sys
+    sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+    from mandata.models import Bounds, Mandate
+    b = INPUTS["bounds"]
+    return Mandate(
+        principal=INPUTS["principal"], agent=INPUTS["agent"],
+        bounds=Bounds(
+            max_amount=b["max_amount"], currency=b["currency"],
+            allowed_payees=b["allowed_payees"], expires_in_days=b["expires_in_days"],
+            velocity_limit=b["velocity_limit"], total_budget=b["total_budget"],
+            budget_window_days=b["budget_window_days"],
+        ),
+        mandate_id=INPUTS["mandate_id"], issued_at=INPUTS["issued_at"],
+    )
+
+
+def _derived():
+    from mandata.credentials import bounds_hash, expiry_ms
+    m = _live_mandate()
+    return bounds_hash(m), expiry_ms(m)
+
+
+BOUNDS_HASH, EXPIRES_AT_MS = None, None  # bound in main() before use
 
 
 def flip_first_byte(hexsig: str) -> str:
@@ -55,11 +81,13 @@ def flip_first_byte(hexsig: str) -> str:
 
 
 def main() -> None:
+    global BOUNDS_HASH, EXPIRES_AT_MS
+    BOUNDS_HASH, EXPIRES_AT_MS = _derived()
     ed_key = SigningKey(bytes.fromhex(ED_SEED_HEX))
     pq_pk, pq_sk = ML_DSA_87.key_derive(bytes.fromhex(PQ_SEED_HEX))
 
     payload = hybrid_payload(
-        INPUTS["mandate_id"], INPUTS["agent"], BOUNDS_HASH, INPUTS["expires_at"]
+        INPUTS["mandate_id"], INPUTS["agent"], BOUNDS_HASH, EXPIRES_AT_MS
     )
     ed_sig = ed_key.sign(payload).signature.hex()
     pq_sig = ML_DSA_87.sign(pq_sk, payload, ctx=CONTEXT_CREDENTIAL, deterministic=True).hex()
@@ -76,7 +104,7 @@ def main() -> None:
             "mandate_id": INPUTS["mandate_id"],
             "agent": INPUTS["agent"],
             "bounds_hash": BOUNDS_HASH,
-            "expires_at": INPUTS["expires_at"],
+            "expires_at_ms": EXPIRES_AT_MS,
         },
     }
 
@@ -87,8 +115,9 @@ def main() -> None:
     c01["note"] = (
         "First hybrid credential vector. Same mandate, agent, bounds_hash and Ed25519 seed as the "
         "frozen classic vector C01, so the only delta is the profile-prefixed payload and the added "
-        "ML-DSA-87 component. Payload per draft 3.2: lp_fields(profile, mandate_id, agent, "
-        "bounds_hash, expires_at). ML-DSA uses context 'MMF-PQ-1/credential' in deterministic "
+        "ML-DSA-87 component. Payload per draft 3.2 under the v0.6 canonical contract: named type-tagged "
+        "entries for profile, credential format, mandate_id, agent, bounds_hash and "
+        "integer-millisecond expiry. ML-DSA uses context 'MMF-PQ-1/credential' in deterministic "
         "test-vector mode (draft 3.5); production signing is hedged and signature bytes will differ, "
         "but MUST still verify. A conforming implementation MUST reproduce both public keys "
         "byte-for-byte from the seeds, MUST verify both signatures, and MUST reject when either "
@@ -145,7 +174,7 @@ def main() -> None:
     from mandata.credentials import _payload as classic_payload
 
     cpayload = classic_payload(
-        INPUTS["mandate_id"], INPUTS["agent"], BOUNDS_HASH, INPUTS["expires_at"]
+        INPUTS["mandate_id"], INPUTS["agent"], BOUNDS_HASH, EXPIRES_AT_MS
     )
     classic_sig = ed_key.sign(cpayload).signature.hex()
 
@@ -154,7 +183,7 @@ def main() -> None:
         "mandate_id": INPUTS["mandate_id"],
         "agent": INPUTS["agent"],
         "bounds_hash": BOUNDS_HASH,
-        "expires_at": INPUTS["expires_at"],
+        "expires_at_ms": EXPIRES_AT_MS,
         "signature": ed_sig,
         "public_key": ed_key.verify_key.encode().hex(),
         "pq_algorithm": "ML-DSA-87",
@@ -165,7 +194,7 @@ def main() -> None:
         "mandate_id": INPUTS["mandate_id"],
         "agent": INPUTS["agent"],
         "bounds_hash": BOUNDS_HASH,
-        "expires_at": INPUTS["expires_at"],
+        "expires_at_ms": EXPIRES_AT_MS,
         "signature": classic_sig,
         "public_key": ed_key.verify_key.encode().hex(),
     }

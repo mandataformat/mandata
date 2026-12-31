@@ -102,13 +102,25 @@ def verify(public_key_hex_: str, payload: bytes, signature_hex: str, context: by
 
 # ---------------------------------------------------------------- credentials
 
-def hybrid_payload(mandate_id: str, agent: str, bh: str, expires_at: float) -> bytes:
-    """Signed message under the hybrid profile: the profile identifier is the
-    first length-prefixed field, so a signature from one profile can never be
-    replayed under the other (draft §3.2)."""
-    return lp_fields(
-        PROFILE_HYBRID, mandate_id, agent, bh, canonical_number(expires_at)
-    ).encode()
+def hybrid_payload(mandate_id: str, agent: str, bh: str, expires_at_ms: int) -> bytes:
+    """Signed message under the hybrid profile (MMF v0.6 canonical form).
+    The profile identifier is the first canonical entry, so a signature from
+    one profile can never be replayed under the other (draft §3.2), and the
+    credential format constant follows it, so the hybrid signature commits
+    to the same authority representation version as the classic credential:
+    the signature mechanism and the canonical contract are orthogonal axes,
+    and both are inside the signed bytes."""
+    from ..canon import entry, v_int, v_string
+    from ..credentials import CREDENTIAL_FORMAT
+
+    return b"".join([
+        entry("profile", *v_string(PROFILE_HYBRID)),
+        entry("credential_format", *v_string(CREDENTIAL_FORMAT)),
+        entry("mandate_id", *v_string(mandate_id)),
+        entry("agent", *v_string(agent)),
+        entry("bounds_hash", *v_string(bh)),
+        entry("expires_at", *v_int(expires_at_ms)),
+    ])
 
 
 @dataclass(frozen=True)
@@ -123,16 +135,17 @@ class PQCredential:
     mandate_id: str
     agent: str
     bounds_hash: str
-    expires_at: float
+    expires_at_ms: int
     signature: str  # hex — Ed25519 over the hybrid payload
     public_key: str  # hex — principal's Ed25519 verify key
     pq_algorithm: str
     pq_public_key: str  # hex — principal's ML-DSA-87 public key
     pq_signature: str  # hex — ML-DSA-87 over the hybrid payload
     profile: str = PROFILE_HYBRID
+    credential_format: str = "MMF-CREDENTIAL-v1"
 
     def payload(self) -> bytes:
-        return hybrid_payload(self.mandate_id, self.agent, self.bounds_hash, self.expires_at)
+        return hybrid_payload(self.mandate_id, self.agent, self.bounds_hash, self.expires_at_ms)
 
 
 def issue_credential(
@@ -143,14 +156,16 @@ def issue_credential(
     """Principal signs a hybrid credential: Ed25519 and ML-DSA-87 over the
     same profile-prefixed payload. Production signing is hedged (draft §3.5)."""
     _require_mldsa()
+    from ..credentials import expiry_ms
+
     bh = bounds_hash(mandate)
-    expires_at = mandate.expires_at
-    payload = hybrid_payload(mandate.mandate_id, mandate.agent, bh, expires_at)
+    expires = expiry_ms(mandate)
+    payload = hybrid_payload(mandate.mandate_id, mandate.agent, bh, expires)
     return PQCredential(
         mandate_id=mandate.mandate_id,
         agent=mandate.agent,
         bounds_hash=bh,
-        expires_at=expires_at,
+        expires_at_ms=expires,
         signature=signing_key.sign(payload).signature.hex(),
         public_key=signing_key.verify_key.encode().hex(),
         pq_algorithm=PQ_ALGORITHM,
@@ -172,6 +187,8 @@ def verify_credential(
 
     if credential.profile != PROFILE_HYBRID:
         return False, f"unknown signing profile {credential.profile!r}"
+    if getattr(credential, "credential_format", None) != "MMF-CREDENTIAL-v1":
+        return False, "unsupported credential format"
     if credential.public_key != expected_public_key:
         return False, "credential signed by unexpected key"
     if credential.pq_public_key != expected_pq_public_key:
@@ -182,9 +199,13 @@ def verify_credential(
         return False, "credential is for a different agent"
     if credential.bounds_hash != bounds_hash(mandate):
         return False, "bounds altered since credential issued"
-    if at > credential.expires_at:
+    from ..canon import ms_ceil
+
+    if ms_ceil(at) > credential.expires_at_ms:
         return False, "credential expired"
-    payload = credential.payload()
+    payload = hybrid_payload(
+        credential.mandate_id, credential.agent, credential.bounds_hash, credential.expires_at_ms
+    )
     try:
         VerifyKey(bytes.fromhex(credential.public_key)).verify(
             payload, bytes.fromhex(credential.signature)

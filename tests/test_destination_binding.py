@@ -283,9 +283,17 @@ def test_sqlite_destination_survives_restart(tmp_path):
 
 
 def _insert_legacy_row(db, mandate_id, tx_id="TX-LEG", identity_version=None,
-                       status="AUTHORIZED", amount=500000, decided_at=None):
+                       status="AUTHORIZED", amount=500000, decided_at=None,
+                       with_provenance=None):
     """Insert a row the way pre-destination code would have left it: no
-    destination values, and the identity generation of its era."""
+    destination values, and the identity generation of its era.
+
+    ``with_provenance`` supplies the (credential_format, chain_digest) pair a
+    row carries when written by provenance-aware code. Identity-generation
+    tests pass valid provenance deliberately, so the provenance migration
+    gate is not what fires: each test exercises exactly the migration
+    dimension it names. Rows simulating the genuinely pre-v0.6 era pass
+    nothing and carry NULL provenance."""
     import sqlite3
     conn = sqlite3.connect(db)
     cols = ("tx_id, mandate_id, payee, amount, currency, allowed, check_id, status")
@@ -296,12 +304,21 @@ def _insert_legacy_row(db, mandate_id, tx_id="TX-LEG", identity_version=None,
     if decided_at is not None:
         cols += ", decided_at"
         vals += (decided_at,)
+    if with_provenance is not None:
+        cols += ", credential_format, chain_digest"
+        vals += with_provenance
     conn.execute(
         f"INSERT OR REPLACE INTO txs ({cols}) VALUES ({', '.join('?' * len(vals))})",
         vals,
     )
     conn.commit()
     conn.close()
+
+
+def _provenance(m):
+    """The provenance pair an uncredentialed post-v0.6 decision carries."""
+    from mandata.credentials import chain_digest
+    return ("", chain_digest(m.resolve_chain()[0]))
 
 
 def test_legacy_v0_row_fails_at_legacy_guard_not_binding(tmp_path):
@@ -312,7 +329,7 @@ def test_legacy_v0_row_fails_at_legacy_guard_not_binding(tmp_path):
     db = tmp_path / "legacy.db"
     store = SQLiteStore(db)
     m = restricted(store)
-    _insert_legacy_row(db, m.mandate_id)  # identity_version defaults to 0
+    _insert_legacy_row(db, m.mandate_id, with_provenance=_provenance(m))  # identity_version defaults to 0
     store2 = SQLiteStore(db)  # cross-restart: reload through the store
     tx = store2.get_tx("TX-LEG")
     assert tx is not None and tx.identity_version == 0
@@ -327,7 +344,7 @@ def test_legacy_v1_row_fails_at_legacy_guard_with_destination_generation(tmp_pat
     db = tmp_path / "legacy1.db"
     store = SQLiteStore(db)
     m = restricted(store)
-    _insert_legacy_row(db, m.mandate_id, identity_version=1)
+    _insert_legacy_row(db, m.mandate_id, identity_version=1, with_provenance=_provenance(m))
     with pytest.raises(LifecycleError, match="before request identity covered destination context"):
         claim(m, "TX-LEG", "ibrahim", 500000, "NGN", at=T0 + 200)
 
@@ -341,7 +358,7 @@ def test_v1_row_with_missing_context_on_other_dimensions_fails_scope_incomplete(
     db = tmp_path / "hole.db"
     store = SQLiteStore(db)
     m = make(store, merchant_categories=["groceries"])
-    _insert_legacy_row(db, m.mandate_id, identity_version=1)
+    _insert_legacy_row(db, m.mandate_id, identity_version=1, with_provenance=_provenance(m))
     with pytest.raises(LifecycleError, match="lacks scope context the chain requires"):
         claim(m, "TX-LEG", "ibrahim", 500000, "NGN", at=T0 + 200)
 
@@ -400,7 +417,8 @@ def test_confirm_refuses_scope_incomplete_pending_record(tmp_path):
     store = SQLiteStore(db)
     m = restricted(store)
     _insert_legacy_row(db, m.mandate_id, tx_id="TX-PEND", identity_version=1,
-                       status="PENDING_CONFIRM", decided_at=T0 + 100)
+                       status="PENDING_CONFIRM", decided_at=T0 + 100,
+                       with_provenance=_provenance(m))
     from mandata import confirm
     with pytest.raises(LifecycleError, match="lacks scope context the chain requires"):
         confirm(m, "TX-PEND", store=store, at=T0 + 300)
@@ -419,16 +437,22 @@ def test_confirm_still_works_for_fully_scoped_pending():
 
 
 def test_legacy_row_on_unrestricted_chain_still_claims(tmp_path):
-    """The migration cost falls only on scope-declaring chains."""
+    """The identity-guard migration cost falls only on scope-declaring chains:
+    a legacy-generation row on a scope-free chain claims when its credential
+    provenance is in order. (The provenance migration dimension is universal
+    and has its own tests below.)"""
     import sqlite3
     db = tmp_path / "legacy-open.db"
     store = SQLiteStore(db)
     m = make(store)
+    fmt, digest = _provenance(m)
     conn = sqlite3.connect(db)
     conn.execute(
         "INSERT OR REPLACE INTO txs (tx_id, mandate_id, payee, amount, currency, "
-        "allowed, check_id, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        ("TX-LEG2", m.mandate_id, "ibrahim", 500000, "NGN", 1, "WITHIN", "AUTHORIZED"),
+        "allowed, check_id, status, credential_format, chain_digest) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        ("TX-LEG2", m.mandate_id, "ibrahim", 500000, "NGN", 1, "WITHIN", "AUTHORIZED",
+         fmt, digest),
     )
     conn.commit()
     conn.close()

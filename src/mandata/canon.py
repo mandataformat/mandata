@@ -85,6 +85,46 @@ def v_tuple(fields: list[tuple[str, bytes, bytes]]) -> tuple[bytes, bytes]:
     return b"t", body
 
 
+# --- canonical timestamps --------------------------------------------------------
+#
+# Integer Unix milliseconds, exact decimal conversion, conservative direction by
+# purpose: issuance and not-before ceiling, expiry floor, so normalization can
+# never expand either boundary of an authorization window. Verification
+# instants ceiling. New timestamps should be generated integer-native; where a
+# float-seconds timestamp is supplied, the conversion below is exact because
+# repr() of a double round-trips, so Decimal arithmetic on it is exact
+# arithmetic on the supplied value.
+
+from decimal import Decimal
+
+MAX_SAFE_MS = 2**53 - 1  # exact-integer range of IEEE-754 doubles (TypeScript)
+
+
+def _exact_ms(x) -> Decimal:
+    if isinstance(x, bool) or not isinstance(x, (int, float)):
+        raise TypeError(f"canonical timestamp must be numeric, got {type(x).__name__}")
+    ms = Decimal(repr(x)) * 1000
+    if not ms.is_finite():
+        raise ValueError("canonical timestamp must be finite")
+    return ms
+
+
+def ms_ceil(seconds) -> int:
+    ms = _exact_ms(seconds)
+    ceiled = int(ms.to_integral_value(rounding="ROUND_CEILING"))
+    if not 0 <= ceiled <= MAX_SAFE_MS:
+        raise ValueError(f"canonical timestamp {ceiled} outside safe integer millisecond range")
+    return ceiled
+
+
+def ms_floor(seconds) -> int:
+    ms = _exact_ms(seconds)
+    floored = int(ms.to_integral_value(rounding="ROUND_FLOOR"))
+    if not 0 <= floored <= MAX_SAFE_MS:
+        raise ValueError(f"canonical timestamp {floored} outside safe integer millisecond range")
+    return floored
+
+
 # --- composition ----------------------------------------------------------------
 
 
@@ -104,7 +144,6 @@ def canonical_bytes(entries: list[bytes]) -> bytes:
 # field without touching this file fails CI. That is the point.
 
 import dataclasses
-import math
 
 IDENTITY = "identity"      # binds the credential to this mandate instance
 AUTHORITY = "authority"    # widens or redirects what may be done
@@ -189,10 +228,10 @@ CANONICAL_ORDER: tuple[str, ...] = (
 
 
 def _timestamp_ms(seconds: float) -> int:
-    """Integer Unix milliseconds nearest the value, round-half-up: the same
-    rule the evidence canonical form already uses, so timestamps have exactly
-    one canonical meaning across Mandata."""
-    return math.floor(seconds * 1000 + 0.5)
+    """Canonical mandate timestamps are issuance-side values, so they ceiling:
+    moving a validity start later can only contract authority (MMF v0.6
+    timestamp rules). Exact conversion, never float arithmetic."""
+    return ms_ceil(seconds)
 
 
 def _encode_field(name: str, kind: str, value) -> bytes:

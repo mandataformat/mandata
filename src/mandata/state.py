@@ -96,6 +96,17 @@ class TxRecord:
     # means no context in every dimension. The distinctions are load-bearing
     # at claim time only for scope-declaring chains; see enforce.claim().
     identity_version: int = 2
+    # Credential provenance of the authorization (MMF v0.6): the canonical
+    # credential format the decision was verified under, "" when the decision
+    # was uncredentialed, None only in rows written before this column existed.
+    # None means unknown, and unknown is never dispatchable: a pre-upgrade
+    # authorization cannot be legitimized after the fact by the arrival of a
+    # corrected credential. ``chain_digest`` is the canonical digest of the
+    # full authority chain at decision time; dispatch re-verifies continuity
+    # so authority mutated and re-signed after the decision cannot carry the
+    # old authorization forward.
+    credential_format: str | None = None
+    chain_digest: str | None = None
 
     @property
     def authorized_amount(self) -> int | None:
@@ -312,6 +323,8 @@ class SQLiteStore:
             ("destination_namespace", "TEXT"),
             ("destination_account", "TEXT"),
             ("identity_version", "INTEGER NOT NULL DEFAULT 0"),
+            ("credential_format", "TEXT"),
+            ("chain_digest", "TEXT"),
         ):  # migrate a pre-0.5 store
             if col not in tcols:
                 self._conn.execute(f"ALTER TABLE txs ADD COLUMN {col} {ddl}")
@@ -403,7 +416,8 @@ class SQLiteStore:
                 "status, clamped, requested_amount, effective_amount, effective_cap, "
                 "decided_at, refunded_amount, dispute_state, merchant_category, merchant_geo, "
                 "action_kind, destination_namespace, destination_account, "
-                "identity_version FROM txs WHERE tx_id = ?",
+                "identity_version, credential_format, chain_digest "
+                "FROM txs WHERE tx_id = ?",
                 (tx_id,),
             ).fetchone()
         if row is None:
@@ -413,7 +427,8 @@ class SQLiteStore:
                         row[12], row[13], row[14] or "",
                         merchant_category=row[15], merchant_geo=row[16],
                         action_kind=row[17], destination_namespace=row[18],
-                        destination_account=row[19], identity_version=row[20])
+                        destination_account=row[19], identity_version=row[20],
+                        credential_format=row[21], chain_digest=row[22])
 
     def put_tx(self, tx: TxRecord) -> None:
         with self._lock:
@@ -422,8 +437,9 @@ class SQLiteStore:
                 "(tx_id, mandate_id, payee, amount, currency, allowed, check_id, "
                 "status, clamped, requested_amount, effective_amount, effective_cap, "
                 "decided_at, refunded_amount, dispute_state, merchant_category, merchant_geo, "
-                "action_kind, destination_namespace, destination_account, identity_version) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "action_kind, destination_namespace, destination_account, identity_version, "
+                "credential_format, chain_digest) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     tx.tx_id,
                     tx.mandate_id,
@@ -446,6 +462,8 @@ class SQLiteStore:
                     tx.destination_namespace,
                     tx.destination_account,
                     tx.identity_version,
+                    tx.credential_format,
+                    tx.chain_digest,
                 ),
             )
 

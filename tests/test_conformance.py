@@ -227,18 +227,20 @@ def test_evidence_hash_vector(v):
 
 @pytest.mark.parametrize("v", CREDENTIAL, ids=[v["id"] for v in CREDENTIAL])
 def test_credential_signature_vector(v):
-    """Golden credential vectors: canonical bytes, bounds_hash and the
-    deterministic Ed25519 signature must reproduce exactly for C01, and every
-    negative credential (C02+) MUST fail verification (MMF §7)."""
-    from nacl.signing import SigningKey
-
+    """Golden credential vectors under the MMF-CREDENTIAL-v1 canonical format
+    (MMF v0.6): canonical bytes, bounds_hash, payload and the deterministic
+    Ed25519 signature must reproduce exactly for C01, and every negative
+    credential (C02+) MUST fail verification. The v0.5 vectors of the same
+    identifiers are archived, not deleted: they pin the vulnerable format
+    for historical inspection only."""
+    from mandata.canon import canonical_mandate_bytes
     from mandata.credentials import (
         Credential,
-        _payload,
         bounds_hash,
+        expiry_ms,
         verify_credential,
     )
-    from mandata.models import Bounds, Mandate, canonical_number, lp_fields
+    from mandata.models import Bounds, Mandate
 
     i = v.get("inputs") or v["mandate_inputs"]
     b = i["bounds"]
@@ -249,20 +251,14 @@ def test_credential_signature_vector(v):
         velocity_limit=b["velocity_limit"],
         total_budget=b["total_budget"],
         budget_window_days=b["budget_window_days"],
+        merchant_categories=b.get("merchant_categories") or (),
+        geo_scope=b.get("geo_scope") or (),
     )
     m = Mandate(
         principal=i["principal"], agent=i["agent"], bounds=bounds,
         mandate_id=i["mandate_id"], issued_at=i["issued_at"],
         parent_mandate_id=i["parent_mandate_id"] or None,
     )
-    bounds_payload = lp_fields(
-        m.principal, canonical_number(m.issued_at), m.parent_mandate_id or "",
-        str(bounds.max_amount), bounds.currency,
-        ",".join(sorted(bounds.allowed_payees)),
-        str(bounds.expires_in_days), str(bounds.velocity_limit),
-        "" if bounds.total_budget is None else str(bounds.total_budget),
-        str(bounds.budget_window_days),
-    ).encode()
     exp = v["expected"]
     if "credential" in v:  # negative vectors: verification MUST fail as specified
         cred = Credential(**v["credential"])
@@ -271,10 +267,13 @@ def test_credential_signature_vector(v):
         )
         assert ok is exp["valid"], f"{v['id']}: expected valid={exp['valid']}"
         return
-    assert bounds_payload.hex() == exp["bounds_payload_hex"]
-    assert bounds_hash(m) == exp["bounds_hash"]
-    payload = _payload(m.mandate_id, m.agent, exp["bounds_hash"], m.expires_at)
-    assert payload.hex() == exp["payload_hex"]
-    sk = SigningKey(bytes.fromhex(v["seed_hex"]))
-    assert sk.verify_key.encode().hex() == v["public_key_hex"]
-    assert sk.sign(payload).signature.hex() == exp["signature"]
+    assert canonical_mandate_bytes(m).hex() == exp["canonical_mandate_hex"], v["id"]
+    assert bounds_hash(m) == exp["bounds_hash"], v["id"]
+    assert expiry_ms(m) == exp["expires_at_ms"], v["id"]
+
+    from nacl.signing import SigningKey
+
+    from mandata.credentials import issue_credential
+    cred = issue_credential(m, SigningKey(bytes.fromhex(v["seed_hex"])))
+    assert cred.payload().hex() == exp["payload_hex"], v["id"]
+    assert cred.signature == exp["signature"], v["id"]
