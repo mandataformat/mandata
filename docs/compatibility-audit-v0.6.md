@@ -64,6 +64,12 @@ The capabilities absent from published v0.4.30 (destination binding, action-kind
 
 `confirm_unscoped` is absent at 6b1f44a as well as in the candidate, so the fail-closed scope behavior is unchanged across this boundary. The candidate's additional dispatch-time validation (provenance ordering, migration rules) is invisible to rows written by the same version, correctly: it activates only for legacy or crafted provenance, which the migration vectors exercise directly.
 
+## 2c. Post-review corrections and artifact-level verification
+
+After the independent review corrections (commit 97ba32a: parent identity binding, TypeScript expiry parity, continuity expiry commitment), all batteries were repeated against the corrected head: the v0.4.30 differential battery remains 22 of 22 byte-identical, the post-#107 battery 8 of 8, and the legacy-store migration probe reproduces every verified behavior (evidence 6 of 6 verifying, legacy dispatch refusal, legacy claim settlement, fresh authorization dispatch, spend continuity [4, 14000]).
+
+The 0.5.0 wheel and source distribution were built and tested in clean virtual environments with no repository checkout involved: the installed artifacts self-report version 0.5.0, pass enforcement, credential and expiry-boundary smoke checks, enforce the parent-identity binding and continuity expiry commitment, and the installed wheel itself reproduces the 22-scenario differential battery byte-identically from site-packages. The Mahmud replay against the corrected head produces measurement sections identical to the pre-correction candidate (which was byte-identical to the frozen baseline), with provenance recording commit dd85dc0c14a7, enforcement version 0.5.0, a clean working tree and all three pinned dataset files verified.
+
 ## 3. Pre-existing test suite as regression evidence
 
 The candidate passes 752 Python tests with 3 skips (environment-dependent), including the complete pre-existing conformance corpus: core, delegation, lifecycle, evidence, clamp and intent vectors predating this branch. TypeScript: 320 pass, 2 explicit capability skips (signed revalidation, see below), 0 failures under Node 24. The branch base is main-after-#107, so suite passage establishes behavioral preservation against the recent-draft reference point.
