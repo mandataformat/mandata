@@ -78,6 +78,15 @@ class TxRecord:
     # authorization recorded for a transfer must not replay for, or dispatch
     # as, an airtime purchase under the same tx_id.
     action_kind: str | None = None
+    # Destination-account identity the request carried (MMF destination-
+    # account draft): the rail-resolved endpoint as a (namespace, account)
+    # pair, never an agent-supplied label. Part of request identity for
+    # exactly the reason the other context is: an authorization recorded
+    # for one destination must not replay for, or dispatch as, a payment
+    # to another under the same tx_id, including adding or removing the
+    # destination on retry.
+    destination_namespace: str | None = None
+    destination_account: str | None = None
     # 0 = written before request identity covered scope context (a legacy
     # migration row: NULL context is ambiguous between "the request carried
     # none" and "context was never recorded"). 1 = written by identity-aware
@@ -99,6 +108,8 @@ class TxRecord:
         merchant_category: str | None = None,
         merchant_geo: str | None = None,
         action_kind: str | None = None,
+        destination_namespace: str | None = None,
+        destination_account: str | None = None,
     ) -> bool:
         return (
             self.mandate_id,
@@ -108,6 +119,8 @@ class TxRecord:
             self.merchant_category,
             self.merchant_geo,
             self.action_kind,
+            self.destination_namespace,
+            self.destination_account,
         ) == (
             mandate_id,
             payee,
@@ -116,6 +129,8 @@ class TxRecord:
             merchant_category,
             merchant_geo,
             action_kind,
+            destination_namespace,
+            destination_account,
         )
 
 
@@ -291,6 +306,8 @@ class SQLiteStore:
             ("merchant_category", "TEXT"),
             ("merchant_geo", "TEXT"),
             ("action_kind", "TEXT"),
+            ("destination_namespace", "TEXT"),
+            ("destination_account", "TEXT"),
             ("identity_version", "INTEGER NOT NULL DEFAULT 0"),
         ):  # migrate a pre-0.5 store
             if col not in tcols:
@@ -380,7 +397,8 @@ class SQLiteStore:
                 "SELECT tx_id, mandate_id, payee, amount, currency, allowed, check_id, "
                 "status, clamped, requested_amount, effective_amount, effective_cap, "
                 "decided_at, refunded_amount, dispute_state, merchant_category, merchant_geo, "
-                "action_kind, identity_version FROM txs WHERE tx_id = ?",
+                "action_kind, destination_namespace, destination_account, "
+                "identity_version FROM txs WHERE tx_id = ?",
                 (tx_id,),
             ).fetchone()
         if row is None:
@@ -389,7 +407,8 @@ class SQLiteStore:
                         bool(row[8]), row[9], row[10], row[11],
                         row[12], row[13], row[14] or "",
                         merchant_category=row[15], merchant_geo=row[16],
-                        action_kind=row[17], identity_version=row[18])
+                        action_kind=row[17], destination_namespace=row[18],
+                        destination_account=row[19], identity_version=row[20])
 
     def put_tx(self, tx: TxRecord) -> None:
         with self._lock:
@@ -398,8 +417,8 @@ class SQLiteStore:
                 "(tx_id, mandate_id, payee, amount, currency, allowed, check_id, "
                 "status, clamped, requested_amount, effective_amount, effective_cap, "
                 "decided_at, refunded_amount, dispute_state, merchant_category, merchant_geo, "
-                "action_kind, identity_version) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "action_kind, destination_namespace, destination_account, identity_version) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     tx.tx_id,
                     tx.mandate_id,
@@ -419,6 +438,8 @@ class SQLiteStore:
                     tx.merchant_category,
                     tx.merchant_geo,
                     tx.action_kind,
+                    tx.destination_namespace,
+                    tx.destination_account,
                     tx.identity_version,
                 ),
             )

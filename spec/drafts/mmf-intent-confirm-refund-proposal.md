@@ -1,9 +1,11 @@
 # Proposal: intent scope, CONFIRM verdict, and post-settlement evidence
 
-**Status:** draft for discussion — not yet normative. §§2.1–2.7 are
-implemented in the Python reference (unreleased; TypeScript port pending
-ratification) — `pytest tests/test_intent_confirm_refund.py` exercises
-every rule herein.
+**Status:** draft for discussion — not yet normative. §§2.1–2.7, 2.9,
+2.10 and 2.12 are implemented in the Python reference (unreleased;
+TypeScript port pending ratification) — `pytest
+tests/test_intent_confirm_refund.py tests/test_action_kind_scope.py
+tests/test_request_identity.py tests/test_destination_binding.py`
+exercises every rule herein.
 **Target:** next spec minor (v0.4.x line or v0.5 alongside clamp)
 **Motivation:** the authorization-vs-intent gap observed in production
 agentic commerce. A canonical failure mode: an agent asked to book "a
@@ -440,6 +442,64 @@ execution, cross-transaction replay), and a release that cannot produce
 them green does not ship. They are stated before the intent-binding
 design (issues #69-#71, IB-02/IB-04 of the review correspondence) so
 that the design is constrained by them rather than retrofitted to them.
+
+### 2.12 Destination-account binding (`allowed_destinations`)
+
+**Status: implemented in the Python reference (unreleased draft);
+`pytest tests/test_destination_binding.py` exercises every rule.
+TypeScript port pending ratification; no cross-implementation
+conformance is claimed until shared vectors exist.**
+
+`Bounds.allowed_destinations: tuple[tuple[str, str, str], ...] = ()` —
+structured triples `(payee, namespace, account)`, empty meaning
+unrestricted. The triple structure is deliberate and security-relevant:
+no concatenated canonical string exists anywhere in the mechanism, so
+there is no delimiter for payee, namespace or account text to collide
+with. The three concepts the field distinguishes:
+
+- **payee** — the mandate-namespace payee identity, the same string
+  `allowed_payees` constrains;
+- **namespace** — an opaque rail-defined string uniquely qualifying the
+  account space. Account numbers are not unique across banks, networks
+  or jurisdictions, so the network/institution qualification is part of
+  the identity itself, not a hint. Rails define their own namespace
+  values (a network identifier, a network-plus-institution code); the
+  gate compares them as opaque strings and never parses them;
+- **account** — the stable account identifier within the namespace,
+  never a display alias. Aliases resolve to stable identifiers in the
+  rail integration, upstream of the gate.
+
+Non-empty ⇒ the request must carry `destination_namespace` and
+`destination_account` evaluation context resolving the actual payment
+endpoint. Incomplete context fails closed (`SCOPE_UNVERIFIED`) or parks
+under `confirm_unscoped`; a supplied triple outside the declared set
+denies as `DESTINATION`. The binding is payee-aware by construction: an
+entry authorizing account A for payee X authorizes nothing for payee Y,
+and a different account belonging to the same payee is a substitution
+denied identically — the failure family of ACC-E17 in the Yola
+benchmark, where the payee was legitimate and the account was not.
+
+**Endpoint authenticity is an integration requirement, and it has
+teeth.** The context supplied to `enforce()` MUST be the rail-resolved
+endpoint identity, not an agent-supplied label: an enforcement decision
+over a label the agent chose freely is a decision over nothing. The
+teeth are at dispatch: `claim()` binds the destination pair exactly
+like the payee tuple, so the instruction submitted to the rail must be
+the request that was authorized — a mismatch at claim means money would
+leave for the wrong account, and that is precisely where the binding is
+strongest. Request identity covers both fields: adding, dropping or
+changing a destination under the same tx_id conflicts as TX_CONFLICT,
+at the gate and across restarts, and legacy rows fail closed on
+destination-declaring chains exactly as for the other scope dimensions.
+
+**Measured limits — read before relying on this field.** Destination
+binding establishes whether an account is permitted, never whether it
+was the account the customer intended for this payment. When two
+accounts are both legitimately authorized — a customer's own savings
+and current accounts, both of a landlord's accounts — the gate cannot
+choose between them, because authorization is not intent. That remains
+the intent-verification layer's problem (#81-#83, #88), and evaluation
+of this mechanism must not claim otherwise.
 
 ## 3. Conformance vector plan
 

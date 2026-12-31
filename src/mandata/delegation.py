@@ -41,6 +41,12 @@ def delegate(parent: Mandate, sub_agent: str, bounds: Bounds, at: float | None =
         not bounds.allowed_payees or not set(bounds.allowed_payees) <= set(pb.allowed_payees)
     ):
         violations.append("payees outside parent's allowlist (empty = any payee)")
+    if pb.allowed_destinations and (
+        not bounds.allowed_destinations
+        or not {tuple(e) for e in bounds.allowed_destinations}
+        <= {tuple(e) for e in pb.allowed_destinations}
+    ):
+        violations.append("destinations outside parent's permitted set (empty = any destination)")
     if bounds.expires_in_days > pb.expires_in_days:
         violations.append("expiry exceeds parent's window")
     if pb.velocity_limit and (

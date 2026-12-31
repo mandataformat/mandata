@@ -73,6 +73,8 @@ def enforce(
     merchant_category: str | None = None,
     merchant_geo: str | None = None,
     action_kind: str | None = None,
+    destination_namespace: str | None = None,
+    destination_account: str | None = None,
     context_hash: str | None = None,
 ) -> Decision:
     """Evaluate a proposed transaction against its mandate (MMF §5).
@@ -108,6 +110,8 @@ def enforce(
         tx_id=tx_id, payee=payee, currency=currency,
         merchant_category=merchant_category, merchant_geo=merchant_geo,
         action_kind=action_kind,
+        destination_namespace=destination_namespace,
+        destination_account=destination_account,
         context_hash=context_hash,
         mandate_id=mandate.mandate_id, agent=mandate.agent,
     )
@@ -145,6 +149,8 @@ def enforce(
             mandate.mandate_id, payee, stored_amount, currency,
             merchant_category=merchant_category, merchant_geo=merchant_geo,
             action_kind=action_kind,
+            destination_namespace=destination_namespace,
+            destination_account=destination_account,
         ):
             prior = ledger.get_tx(tx_id)  # reflect a just-applied TTL void
             check, allowed, status, replayed = prior.check, prior.allowed, prior.status, True
@@ -177,6 +183,8 @@ def enforce(
                     merchant_category=merchant_category,
                     merchant_geo=merchant_geo,
                     action_kind=action_kind,
+                    destination_namespace=destination_namespace,
+                    destination_account=destination_account,
                 )
             )
         else:
@@ -196,6 +204,8 @@ def enforce(
                 action_kind,
                 ledger,
                 log,
+                destination_namespace=destination_namespace,
+                destination_account=destination_account,
             )
             event = "DECISION"
             # A confirm-scoped transaction passed every hard bound but parks
@@ -234,6 +244,8 @@ def enforce(
                     merchant_category=merchant_category,
                     merchant_geo=merchant_geo,
                     action_kind=action_kind,
+                    destination_namespace=destination_namespace,
+                    destination_account=destination_account,
                 )
             )
         record = log.append(
@@ -285,6 +297,8 @@ def claim(
     merchant_category: str | None = None,
     merchant_geo: str | None = None,
     action_kind: str | None = None,
+    destination_namespace: str | None = None,
+    destination_account: str | None = None,
     evidence_log: EvidenceLog | None = None,
     store=None,
     at: float | None = None,
@@ -327,6 +341,8 @@ def claim(
         tx_id=tx_id, payee=payee, currency=currency,
         merchant_category=merchant_category, merchant_geo=merchant_geo,
         action_kind=action_kind,
+        destination_namespace=destination_namespace,
+        destination_account=destination_account,
         mandate_id=mandate.mandate_id, agent=mandate.agent,
     )
     chain, chain_error = mandate.resolve_chain()
@@ -358,19 +374,27 @@ def claim(
                 f"authorized transaction {tx_id} ({tx.payee!r}, {tx.authorized_amount!r}, {tx.currency!r})"
             )
             cause = "BINDING"
-        elif (tx.merchant_category, tx.merchant_geo, tx.action_kind) != (
-            merchant_category, merchant_geo, action_kind
+        elif (tx.merchant_category, tx.merchant_geo, tx.action_kind,
+              tx.destination_namespace, tx.destination_account) != (
+            merchant_category, merchant_geo, action_kind,
+            destination_namespace, destination_account
         ):
             # Scope context binds at dispatch exactly like the payee tuple:
             # the rail instruction must be the request that was authorized,
-            # not a re-dressed one (request identity, issue #74).
+            # not a re-dressed one (request identity, issue #74). The
+            # destination pair binds here for the strongest reason of all:
+            # the dispatch destination IS the payment endpoint, so a
+            # mismatch here is money leaving for the wrong account.
             err = (
-                f"instruction context ({merchant_category!r}, {merchant_geo!r}, {action_kind!r}) does not bind to "
-                f"authorized transaction {tx_id} ({tx.merchant_category!r}, {tx.merchant_geo!r}, {tx.action_kind!r})"
+                f"instruction context ({merchant_category!r}, {merchant_geo!r}, {action_kind!r}, "
+                f"{destination_namespace!r}, {destination_account!r}) does not bind to "
+                f"authorized transaction {tx_id} ({tx.merchant_category!r}, {tx.merchant_geo!r}, "
+                f"{tx.action_kind!r}, {tx.destination_namespace!r}, {tx.destination_account!r})"
             )
             cause = "BINDING"
         elif tx.identity_version == 0 and any(
             node.bounds.merchant_categories or node.bounds.geo_scope or node.bounds.action_kinds
+            or node.bounds.allowed_destinations
             for node in chain
         ):
             # Legacy-migration fail-closed (issue #74): a pre-identity row's
@@ -1122,6 +1146,7 @@ def _spend(node: Mandate, store, at: float, window_days: int | None) -> tuple[in
 def _evaluate(
     mandate, chain, payee, amount, currency, at, store, registry, credential, key,
     merchant_category=None, merchant_geo=None, action_kind=None, ledger=None, log=None,
+    destination_namespace=None, destination_account=None,
 ):
     """Return (allowed, check_id, advisory_detail, effective_amount, effective_cap).
 
@@ -1256,6 +1281,44 @@ def _evaluate(
                     None,
                 )
 
+    # Destination-account scope (MMF destination-account draft): when a
+    # mandate declares permitted destinations, the rail must supply the
+    # request's resolved endpoint identity. Missing or incomplete context
+    # fails closed as SCOPE_UNVERIFIED unless the leaf opts to park it for
+    # confirmation; a supplied triple outside the declared set denies as
+    # DESTINATION. The binding is the structured triple (payee, namespace,
+    # account): a different account for the same payee and the same account
+    # under a different payee are both substitutions, denied identically.
+    # What the gate cannot see: whether a permitted destination was the one
+    # the customer intended — that remains an intent-binding question.
+    for node in chain:
+        if node.bounds.allowed_destinations:
+            if destination_namespace is None or destination_account is None:
+                if not mandate.bounds.confirm_unscoped:
+                    return (
+                        False,
+                        "SCOPE_UNVERIFIED",
+                        (
+                            f"{_label(node, mandate)} declares allowed_destinations "
+                            "but the request carries no complete destination context"
+                        ),
+                        None,
+                        None,
+                    )
+            elif (payee, destination_namespace, destination_account) not in {
+                tuple(e) for e in node.bounds.allowed_destinations
+            }:
+                return (
+                    False,
+                    "DESTINATION",
+                    (
+                        f"destination ({destination_namespace!r}, {destination_account!r}) for payee "
+                        f"{payee!r} outside {_label(node, mandate)} permitted set"
+                    ),
+                    None,
+                    None,
+                )
+
     # Intent scope (MMF confirm draft): when a mandate declares the merchant
     # envelope, the rail must supply it. Missing context fails closed as
     # SCOPE_UNVERIFIED unless the leaf opts to park it for confirmation.
@@ -1327,7 +1390,9 @@ def _evaluate(
         b.confirm_unscoped
         and ((b.merchant_categories and merchant_category is None)
              or (b.geo_scope and merchant_geo is None)
-             or (b.action_kinds and action_kind is None))
+             or (b.action_kinds and action_kind is None)
+             or (b.allowed_destinations
+                 and (destination_namespace is None or destination_account is None)))
     )
     if unscoped:
         return (

@@ -187,6 +187,25 @@ class Bounds:
     # request must carry a matching ``action_kind`` context; absent context
     # fails closed (SCOPE_UNVERIFIED) or parks under ``confirm_unscoped``.
     action_kinds: tuple[str, ...] | list[str] = ()
+    # MMF destination-account scope (draft): restrict which destination
+    # accounts the mandate authorizes, bound to the payee they belong to.
+    # Each entry is a structured triple ``(payee, namespace, account)``:
+    # payee is the mandate-namespace payee identity, namespace is an opaque
+    # rail-defined string uniquely qualifying the account space (network
+    # and institution, e.g. a rail-assigned network/institution code), and
+    # account is the stable account identifier within that namespace —
+    # never a display alias. The triple structure is deliberate: no
+    # concatenated canonical string exists anywhere in the mechanism, so
+    # there is no delimiter for payee or account text to collide with.
+    # Binding is payee-aware: an entry authorizing account A for payee X
+    # authorizes nothing for payee Y, and a different account belonging to
+    # the same payee is a substitution, denied like any other. Empty =>
+    # destinations unrestricted (existing behaviour preserved); non-empty
+    # => the request must carry matching destination context or fail
+    # closed. What this cannot establish: when two accounts are both
+    # legitimately authorized, which one the customer intended. That
+    # remains an intent-binding problem.
+    allowed_destinations: tuple[tuple[str, str, str], ...] | list = ()
     # MMF confirm scope (draft): a transaction that passes every hard bound
     # parks as PENDING_CONFIRM instead of AUTHORIZED when it crosses a soft
     # threshold. ``confirm_above`` triggers on the effective amount;
@@ -235,6 +254,17 @@ class Bounds:
             seq = getattr(self, name)
             if isinstance(seq, str) or not all(isinstance(v, str) and v for v in seq):
                 errors.append(f"{name} must be a list of non-empty strings")
+        for entry in self.allowed_destinations:
+            if (
+                not isinstance(entry, (tuple, list))
+                or len(entry) != 3
+                or not all(isinstance(v, str) and v for v in entry)
+            ):
+                errors.append(
+                    "allowed_destinations entries must be (payee, namespace, account) "
+                    "triples of non-empty strings"
+                )
+                break
         if self.confirm_above is not None and not is_minor_amount(self.confirm_above):
             errors.append("confirm_above must be null or an integer > 0 in minor units")
         if not isinstance(self.confirm_new_payee, bool):
