@@ -72,6 +72,26 @@ def mutate(override):
     return m, Mandate(bounds=Bounds(**bkw), **kw)
 
 
+class TestRegistryParityArtifact:
+    """The signed classification must match spec/vectors/registry.json
+    exactly: that artifact is the cross-language contract the TypeScript
+    guard also verifies against. Regenerate it with
+    tools/generate_registry_artifact.py when the registry intentionally
+    changes."""
+
+    def test_signed_classification_matches_artifact(self):
+        import json
+        from pathlib import Path
+
+        artifact = json.loads(
+            (Path(__file__).parent.parent / "spec" / "vectors" / "registry.json").read_text()
+        )
+        signed_py = {k: v.cls for k, v in FIELD_REGISTRY.items() if v.cls in SIGNED_CLASSES}
+        signed_art = {k: v for k, v in artifact["registry"].items() if v in SIGNED_CLASSES}
+        assert signed_py == signed_art
+        assert list(CANONICAL_ORDER) == artifact["canonical_order"]
+
+
 class TestReflectiveClassification:
     def test_every_mandate_field_is_classified(self):
         for f in dataclasses.fields(Mandate):

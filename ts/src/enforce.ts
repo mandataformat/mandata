@@ -12,7 +12,7 @@
 import { randomUUID } from "node:crypto";
 
 import { assertScalars } from "./canonical";
-import { Credential } from "./credentials";
+import { chainDigest, CREDENTIAL_FORMAT, Credential } from "./credentials";
 import { verifyCredential } from "./credentials";
 import { LifecycleError } from "./errors";
 import { EvidenceLog } from "./evidence";
@@ -57,6 +57,15 @@ export interface EnforceOptions {
    * scope; absent context fails closed. */
   merchantCategory?: string | null;
   merchantGeo?: string | null;
+  /** MMF operation-kind draft: the kind of operation the rail is performing
+   * ("purchase", "refund", ...). Required when the mandate declares
+   * action_kinds; absent context fails closed. */
+  actionKind?: string | null;
+  /** MMF destination-account draft: the resolved payment endpoint identity.
+   * Required together when the mandate declares allowed_destinations;
+   * absent or partial context fails closed. Never written to evidence. */
+  destinationNamespace?: string | null;
+  destinationAccount?: string | null;
   /** MMF context-binding draft: digest of the agent's instruction context,
    * carried verbatim into the evidence record's `reference` field. */
   contextHash?: string | null;
@@ -94,6 +103,11 @@ export function enforce(
   assertScalars("tx_id", txId);
   assertScalars("payee", payee);
   assertScalars("currency", currency);
+  assertScalars("merchant_category", opts.merchantCategory ?? null);
+  assertScalars("merchant_geo", opts.merchantGeo ?? null);
+  assertScalars("action_kind", opts.actionKind ?? null);
+  assertScalars("destination_namespace", opts.destinationNamespace ?? null);
+  assertScalars("destination_account", opts.destinationAccount ?? null);
   assertScalars("mandate_id", mandate.mandateId);
   assertScalars("agent", mandate.agent);
 
@@ -127,13 +141,37 @@ export function enforce(
   let recAmount = storedAmount, recClamped = false;
   let recRequested: number | null = null, recCap: number | null = null;
 
-  if (prior !== undefined && prior.sameRequest(mandate.mandateId, payee, storedAmount, currency)) {
+  let replayDispatchable = true;
+  if (
+    prior !== undefined &&
+    prior.sameRequest(
+      mandate.mandateId, payee, storedAmount, currency,
+      opts.merchantCategory ?? null, opts.merchantGeo ?? null, opts.actionKind ?? null,
+      opts.destinationNamespace ?? null, opts.destinationAccount ?? null,
+    )
+  ) {
     check = prior.check;
     allowed = prior.allowed;
     status = prior.status;
     replayed = true;
     detail = `idempotent replay of ${txId} (${prior.status})`;
     event = "REPLAY";
+    if (status === VOIDED && prior.check === "CONFIRM") {
+      // A principal-rejected or TTL-voided parked decision replays as
+      // denied: the stored grant is dead, never echo it as live.
+      allowed = false;
+    }
+    // Historical authorization versus currently executable authority: the
+    // replay faithfully reports the original decision, but a
+    // migration-blocked or chain-mismatched row must not read as
+    // dispatchable merely because the same request was re-presented.
+    if (allowed && (status === AUTHORIZED || status === PENDING_CONFIRM)) {
+      const block = provenanceBlock(prior, chain);
+      if (block !== null) {
+        replayDispatchable = false;
+        detail += `; historical only: ${block[1]}, fresh authorization required`;
+      }
+    }
     // A replay returns the stored decision — including the cap that applied
     // at decision time, not a re-resolved one (MMF v0.5 §7).
     if (prior.clamped) {
@@ -163,6 +201,7 @@ export function enforce(
       mandate, chain, payee, amount, currency, at,
       opts.store, opts.registry, opts.credential, opts.principalKey,
       opts.merchantCategory ?? null, opts.merchantGeo ?? null, ledger,
+      opts.actionKind ?? null, opts.destinationNamespace ?? null, opts.destinationAccount ?? null,
     );
     event = "DECISION";
     // A confirm-scoped transaction passed every hard bound but parks
@@ -182,10 +221,22 @@ export function enforce(
       recRequested = storedAmount;
       recCap = effCap;
     }
+    // Decision provenance (MMF v0.6): the record carries the request's
+    // scope context, the credential format the decision was verified under
+    // ("" when intentionally uncredentialed) and the canonical digest of
+    // the full authority chain. Dispatch re-validates all of it, so a
+    // corrected credential cannot legitimize a pre-upgrade authorization
+    // and re-signed mutated authority cannot carry one forward.
     ledger.putTx(
       new TxRecord(
         txId, mandate.mandateId, payee, storedAmount, currency, allowed, check, status,
         recClamped, recRequested, recClamped ? recAmount : null, recCap, at,
+        0, "",
+        opts.merchantCategory ?? null, opts.merchantGeo ?? null, opts.actionKind ?? null,
+        opts.destinationNamespace ?? null, opts.destinationAccount ?? null,
+        2,
+        opts.credential != null ? CREDENTIAL_FORMAT : "",
+        chainDigest(chain),
       ),
     );
   }
@@ -220,6 +271,7 @@ export function enforce(
     currency,
     replayed,
     status,
+    dispatchable: allowed && replayDispatchable,
     clamped: recClamped,
     requestedAmount: recRequested,
     effectiveAmount: recClamped ? recAmount : null,
@@ -250,6 +302,9 @@ function evaluate(
   merchantCategory: string | null,
   merchantGeo: string | null,
   ledger: StateStore,
+  actionKind: string | null = null,
+  destinationNamespace: string | null = null,
+  destinationAccount: string | null = null,
 ): [boolean, string, string, number, number | null] {
   if (credential !== undefined || key !== undefined) {
     if (credential === undefined || key === undefined) {
@@ -340,6 +395,66 @@ function evaluate(
   for (const node of chain) {
     if (node.bounds.allowedPayees.length && !node.bounds.allowedPayees.includes(payee)) {
       return [false, "PAYEE", `payee '${payee}' not in allowed set`, amount, null];
+    }
+  }
+
+  // Operation-kind scope (MMF operation-kind draft): when a mandate
+  // declares the permitted operation kinds, the rail must supply the
+  // request's kind. Missing context fails closed as SCOPE_UNVERIFIED,
+  // unconditionally: scope restrictions are hard authority boundaries and
+  // an unbound confirmation cannot establish the missing context. A
+  // supplied kind outside the declared set denies as ACTION_KIND.
+  // Evaluated before the merchant envelope: operation kind is the coarsest
+  // scope dimension.
+  for (const node of chain) {
+    if (node.bounds.actionKinds.length) {
+      if (actionKind === null) {
+        return [
+          false, "SCOPE_UNVERIFIED",
+          `${label(node, mandate)} declares action_kinds but the request carries no action_kind context`,
+          amount, null,
+        ];
+      } else if (!node.bounds.actionKinds.includes(actionKind)) {
+        return [
+          false, "ACTION_KIND",
+          `operation kind '${actionKind}' outside ${label(node, mandate)} scope`,
+          amount, null,
+        ];
+      }
+    }
+  }
+
+  // Destination-account scope (MMF destination-account draft): when a
+  // mandate declares permitted destinations, the rail must supply the
+  // request's resolved endpoint identity. Missing or incomplete context
+  // fails closed as SCOPE_UNVERIFIED, unconditionally. A supplied triple
+  // outside the declared set denies as DESTINATION. The binding is the
+  // structured triple (payee, namespace, account): a different account for
+  // the same payee and the same account under a different payee are both
+  // substitutions, denied identically.
+  for (const node of chain) {
+    if (node.bounds.allowedDestinations.length) {
+      if (destinationNamespace === null || destinationAccount === null) {
+        return [
+          false, "SCOPE_UNVERIFIED",
+          `${label(node, mandate)} declares allowed_destinations but the request carries no complete destination context`,
+          amount, null,
+        ];
+      }
+      const permitted = node.bounds.allowedDestinations.some(
+        (t) => t[0] === payee && t[1] === destinationNamespace && t[2] === destinationAccount,
+      );
+      if (!permitted) {
+        // No raw endpoint values in the detail: denial text flows into
+        // evidence records, decision reasons and downstream logging, and
+        // the keyed-commitment confidentiality model is pointless if the
+        // rejection paths disclose what the commitments protect.
+        return [
+          false, "DESTINATION",
+          `destination for payee '${payee}' outside ${label(node, mandate)} permitted set`,
+          amount, null,
+        ];
+      }
     }
   }
 
@@ -538,6 +653,13 @@ export interface LifecycleOptions {
   at?: number;
   clock?: () => number;
   registry?: RevocationRegistry;
+  /** Dispatch-time scope context: must equal the context the decision was
+   * recorded under, exactly like the payee binding (request identity). */
+  merchantCategory?: string | null;
+  merchantGeo?: string | null;
+  actionKind?: string | null;
+  destinationNamespace?: string | null;
+  destinationAccount?: string | null;
 }
 
 /**
@@ -595,6 +717,12 @@ export function claim(
   } else if (tx.status !== AUTHORIZED) {
     err = `cannot claim ${txId}: status is ${tx.status}, not AUTHORIZED`;
     cause = "STATUS";
+  } else if ((provenanceBlock(tx, chain)) !== null) {
+    // Migration first: unknown or stale provenance refuses regardless of
+    // what is presented at dispatch time (MMF v0.6).
+    const [blockCause, why] = provenanceBlock(tx, chain)!;
+    err = `cannot claim ${txId}: ${why}; fresh authorization required`;
+    cause = blockCause;
   } else if (tx.payee !== payee || tx.authorizedAmount !== amount || tx.currency !== cur) {
     // Claim binds the EFFECTIVE amount (MMF v0.5 draft §8): on a clamped
     // authorization the requested amount cannot bind.
@@ -602,6 +730,58 @@ export function claim(
       `instruction ('${payee}', ${amount}, '${cur}') does not bind to ` +
       `authorized transaction ${txId} ('${tx.payee}', ${tx.authorizedAmount}, '${tx.currency}')`;
     cause = "BINDING";
+  } else if (
+    tx.merchantCategory !== (opts.merchantCategory ?? null) ||
+    tx.merchantGeo !== (opts.merchantGeo ?? null) ||
+    tx.actionKind !== (opts.actionKind ?? null) ||
+    tx.destinationNamespace !== (opts.destinationNamespace ?? null) ||
+    tx.destinationAccount !== (opts.destinationAccount ?? null)
+  ) {
+    // Strict context equality, exactly like the payee binding: an
+    // authorization recorded under one scope context cannot dispatch under
+    // altered or absent context, because the instruction would no longer
+    // be the one that was authorized (request identity, issue #74). No raw
+    // values in the detail: destination endpoints never enter evidence.
+    err =
+      `instruction context does not bind to authorized transaction ${txId} ` +
+      "(scope context and destination endpoint mismatch)";
+    cause = "BINDING";
+  } else if (
+    (tx.identityVersion < 1 &&
+      chain.some((node) =>
+        node.bounds.merchantCategories.length || node.bounds.geoScope.length ||
+        node.bounds.actionKinds.length || node.bounds.allowedDestinations.length)) ||
+    (tx.identityVersion < 2 &&
+      chain.some((node) => node.bounds.allowedDestinations.length))
+  ) {
+    // Legacy-migration fail-closed (issues #74, #68): a pre-identity row's
+    // NULL context cannot be distinguished between "the request carried
+    // none" and "context influenced the decision but was never recorded".
+    // Scope-free chains are unaffected because context could not have
+    // influenced their decisions.
+    const dimension = tx.identityVersion < 1 ? "scope context" : "destination context";
+    err =
+      `transaction ${txId} was authorized before request identity covered ` +
+      `${dimension} and the chain declares scope bounds; its context ` +
+      "provenance is unknowable. Re-present the request under a new tx_id " +
+      "for a fresh identity-aware authorization";
+    cause = "LEGACY_IDENTITY";
+  } else if (
+    chain.some((node) =>
+      (node.bounds.merchantCategories.length && tx.merchantCategory === null) ||
+      (node.bounds.geoScope.length && tx.merchantGeo === null) ||
+      (node.bounds.actionKinds.length && tx.actionKind === null) ||
+      (node.bounds.allowedDestinations.length &&
+        (tx.destinationNamespace === null || tx.destinationAccount === null)))
+  ) {
+    // Trust-boundary validation: on a chain declaring a scope dimension, a
+    // current-generation row missing that dimension's context cannot
+    // legitimately exist, since missing context denies at evaluation.
+    err =
+      `transaction ${txId} lacks scope context the chain requires ` +
+      "— the restriction was never established for this authorization. " +
+      "Re-present the request under a new tx_id with complete context";
+    cause = "SCOPE_INCOMPLETE";
   } else {
     for (const node of chain) {
       if (node.revoked) {
@@ -668,24 +848,20 @@ export function claim(
       status: "",
     });
   } else {
-    const t = tx!;
-    out = new TxRecord(
-      t.txId, t.mandateId, t.payee, t.amount, t.currency, t.allowed, t.check, CLAIMED,
-      t.clamped, t.requestedAmount, t.effectiveAmount, t.effectiveCap,
-    );
+    out = replaceTx(tx!, { status: CLAIMED });
     ledger.putTx(out);
     log.append({
       mandateId: mandate.mandateId,
       agent: mandate.agent,
-      payee: t.payee,
-      amount: t.authorizedAmount,
+      payee: out.payee,
+      amount: out.authorizedAmount,
       allowed: true,
-      check: t.check,
+      check: out.check,
       timestamp: at,
       detail: `${txId} claimed for dispatch`,
       txId,
       event: "CLAIM",
-      currency: t.currency ?? "",
+      currency: out.currency ?? "",
       status: CLAIMED,
     });
   }
@@ -847,8 +1023,36 @@ function replaceTx(tx: TxRecord, patch: Partial<TxRecord>): TxRecord {
     tx.txId, tx.mandateId, tx.payee, tx.amount, tx.currency, tx.allowed, tx.check, tx.status,
     tx.clamped, tx.requestedAmount, tx.effectiveAmount, tx.effectiveCap,
     tx.decidedAt, tx.refundedAmount, tx.disputeState,
+    tx.merchantCategory, tx.merchantGeo, tx.actionKind,
+    tx.destinationNamespace, tx.destinationAccount, tx.identityVersion,
+    tx.credentialFormat, tx.chainDigest,
   );
   return Object.assign(out, patch);
+}
+
+/**
+ * The migration and continuity dimension of an authorization, shared by
+ * claim() and the replay path: `[cause, why]` when the authorization is not
+ * currently executable, null when it is.
+ *
+ * A pre-v0.6 row carries unknown provenance, and unknown is never
+ * dispatchable: a corrected credential presented now cannot retroactively
+ * legitimize a decision made under the vulnerable format. A row whose
+ * authority chain no longer matches cannot dispatch either, even when the
+ * mutated authority was honestly re-signed, because the authorization was
+ * granted under different authority (MMF v0.6 migration rules).
+ */
+function provenanceBlock(tx: TxRecord, chain: Mandate[]): [string, string] | null {
+  if (tx.credentialFormat === null || tx.chainDigest === null) {
+    return ["MIGRATION_REQUIRED", "authorization predates credential provenance recording"];
+  }
+  if (tx.credentialFormat !== "" && tx.credentialFormat !== CREDENTIAL_FORMAT) {
+    return ["MIGRATION_REQUIRED", "authorization carries an unsupported credential format"];
+  }
+  if (chainDigest(chain) !== tx.chainDigest) {
+    return ["AUTHORITY_CONTINUITY", "authority chain no longer matches the authorization"];
+  }
+  return null;
 }
 
 /**
@@ -914,6 +1118,41 @@ function confirmTransition(
   } else if (tx.status !== PENDING_CONFIRM) {
     err = `cannot ${op.toLowerCase()} ${txId}: status is ${tx.status}, not PENDING_CONFIRM`;
     cause = "STATUS";
+  } else if (
+    target === AUTHORIZED &&
+    (tx.credentialFormat === null || tx.chainDigest === null ||
+      (tx.credentialFormat !== "" && tx.credentialFormat !== CREDENTIAL_FORMAT) ||
+      chainDigest(chain) !== tx.chainDigest)
+  ) {
+    // A legacy or discontinuous parked record cannot become authorized
+    // through confirmation either: the migration rules apply to every path
+    // that grants dispatch authority, not only claim(). Rejecting (target
+    // DENIED) stays available regardless: abandoning an authorization is
+    // always safe.
+    err =
+      `cannot confirm ${txId}: authorization predates credential ` +
+      "provenance recording or its authority chain has changed; " +
+      "fresh evaluation required";
+    cause = "MIGRATION_REQUIRED";
+  } else if (
+    target === AUTHORIZED &&
+    chain.some((node) =>
+      (node.bounds.merchantCategories.length && tx!.merchantCategory === null) ||
+      (node.bounds.geoScope.length && tx!.merchantGeo === null) ||
+      (node.bounds.actionKinds.length && tx!.actionKind === null) ||
+      (node.bounds.allowedDestinations.length &&
+        (tx!.destinationNamespace === null || tx!.destinationAccount === null)))
+  ) {
+    // Confirmation grants dispatch authority without re-evaluation, which
+    // is coherent only because the parked envelope was fully proven at
+    // decision time. A record missing context the chain requires was never
+    // proven: confirming it would grant dispatch authority over a
+    // restriction that was never established.
+    err =
+      `cannot confirm ${txId}: the record lacks scope context the chain ` +
+      "requires — the restriction was never established. Re-present the " +
+      "request with complete context for a fresh evaluation";
+    cause = "SCOPE_INCOMPLETE";
   }
 
   let out = tx!;

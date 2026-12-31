@@ -18,7 +18,7 @@
 
 import { createHash } from "node:crypto";
 
-import { entry, expiryMsFrom, msCeil, msFloor, vInt, vString } from "./canon";
+import { MAX_SAFE_MS, entry, expiryMsFrom, msCeil, msFloor, vInt, vString } from "./canon";
 import { canonicalMandateBytes } from "./canonMandate";
 import { privateKeyFromSeedHex, publicKeyFromHex, publicKeyHex, signHex, verifyHex } from "./ed25519";
 import type { Mandate } from "./models";
@@ -60,6 +60,22 @@ export function credentialPayload(
     entry("bounds_hash", ...vString(bh)),
     entry("expires_at", ...vInt(expiresAtMs)),
   ]);
+}
+
+/**
+ * Digest of a full delegation chain's authority: SHA-256 over the
+ * count-prefixed concatenation of each node's canonical encoding, in chain
+ * order. Stored with every authorization so dispatch can verify that the
+ * authority the decision was made under is the authority still presented —
+ * a freshly issued credential for mutated authority must not legitimize an
+ * existing authorization.
+ */
+export function chainDigest(chain: Mandate[]): string {
+  const body = Buffer.concat([
+    Buffer.from(String(chain.length) + ":", "ascii"),
+    ...chain.map((node) => canonicalMandateBytes(node)),
+  ]);
+  return createHash("sha256").update(body).digest("hex");
 }
 
 export interface CredentialInit {
@@ -140,8 +156,15 @@ export function verifyCredential(
   }
   if (
     typeof credential.expiresAtMs !== "number" ||
-    !Number.isInteger(credential.expiresAtMs)
+    !Number.isInteger(credential.expiresAtMs) ||
+    credential.expiresAtMs < 0 ||
+    credential.expiresAtMs > MAX_SAFE_MS
   ) {
+    // Wire-format integer rule (MMF v0.6): artifact integer fields must be
+    // integer-valued AND inside the exact-integer range of IEEE-754 doubles.
+    // A larger integer parses exactly in Python but rounds silently in
+    // JavaScript, so accepting it in one implementation and not the other
+    // would diverge verification outcomes across languages.
     return [false, "malformed credential expiry"];
   }
   if (credential.publicKey !== expectedPublicKey) {

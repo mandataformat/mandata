@@ -55,11 +55,11 @@ export const FIELD_REGISTRY: Record<string, FieldSpec> = {
   issued_at: { cls: IDENTITY, kind: "timestamp_ms", path: "issuedAt" },
   parent_mandate_id: { cls: IDENTITY, kind: "string?", path: "parentMandateId" },
   // Mandate-level unsigned
-  bounds: { cls: CONTAINER },
-  revoked: { cls: LIFECYCLE },
-  revalidated_at: { cls: LIFECYCLE },
-  state: { cls: RUNTIME },
-  parent: { cls: RUNTIME },
+  bounds: { cls: CONTAINER, path: "bounds" },
+  revoked: { cls: LIFECYCLE, path: "revoked" },
+  revalidated_at: { cls: LIFECYCLE, path: "revalidatedAt" },
+  state: { cls: RUNTIME, path: "state" },
+  parent: { cls: RUNTIME, path: "parent" },
   // Bounds: hard authority dimensions
   max_amount: { cls: AUTHORITY, kind: "int", path: "bounds.maxAmount" },
   currency: { cls: AUTHORITY, kind: "string", path: "bounds.currency" },

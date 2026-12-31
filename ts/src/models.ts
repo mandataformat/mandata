@@ -317,6 +317,12 @@ export class Decision {
   requestedAmount: number | null = null;
   effectiveAmount: number | null = null;
   effectiveCap: number | null = null;
+  /** Currently executable authority versus historical fact: a replayed
+   * decision reports what was originally authorized, but a pre-v0.6 or
+   * chain-mismatched authorization is historical-only and this flag is
+   * false. Callers never need to remember the migration rules themselves;
+   * claim() enforces the same boundary independently (MMF v0.6). */
+  dispatchable = false;
 
   constructor(init: Partial<Decision> & Pick<Decision, "allowed" | "reason" | "evidence">) {
     Object.assign(this, init);

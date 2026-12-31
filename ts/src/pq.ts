@@ -24,7 +24,7 @@ import {
 } from "node:crypto";
 
 import { lpFields, canonicalNumber } from "./canonical";
-import { entry, msCeil, msFloor, vInt, vString } from "./canon";
+import { MAX_SAFE_MS, entry, msCeil, msFloor, vInt, vString } from "./canon";
 import { CREDENTIAL_FORMAT, boundsHash, expiryMs, verifyCredential as verifyClassic } from "./credentials";
 import type { Credential } from "./credentials";
 import { privateKeyFromSeedHex, publicKeyHex as edPublicKeyHex, signHex, verifyHex } from "./ed25519";
@@ -241,7 +241,14 @@ export function verifyCredential(
   if (credential.mandateId !== mandate.mandateId) return [false, "credential is for a different mandate"];
   if (credential.agent !== mandate.agent) return [false, "credential is for a different agent"];
   if (credential.boundsHash !== boundsHash(mandate)) return [false, "bounds altered since credential issued"];
-  if (typeof credential.expiresAtMs !== "number" || !Number.isInteger(credential.expiresAtMs)) {
+  if (
+    typeof credential.expiresAtMs !== "number" ||
+    !Number.isInteger(credential.expiresAtMs) ||
+    credential.expiresAtMs < 0 ||
+    credential.expiresAtMs > MAX_SAFE_MS
+  ) {
+    // Wire-format integer rule: identical outcomes across implementations
+    // (see credentials.ts).
     return [false, "malformed credential expiry"];
   }
   // The verifier reconstructs the canonical payload from the fields rather

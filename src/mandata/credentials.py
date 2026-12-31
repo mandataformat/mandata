@@ -20,6 +20,7 @@ from nacl.exceptions import BadSignatureError
 from nacl.signing import SigningKey, VerifyKey
 
 from .canon import (
+    MAX_SAFE_MS,
     canonical_mandate_bytes,
     entry,
     expiry_ms_from,
@@ -139,7 +140,18 @@ def verify_credential(
 
     if getattr(credential, "credential_format", None) != CREDENTIAL_FORMAT:
         return False, "unsupported credential format"
-    if not isinstance(credential.expires_at_ms, int) or isinstance(credential.expires_at_ms, bool):
+    if (
+        not isinstance(credential.expires_at_ms, int)
+        or isinstance(credential.expires_at_ms, bool)
+        or not 0 <= credential.expires_at_ms <= MAX_SAFE_MS
+    ):
+        # Wire-format integer rule (MMF v0.6): artifact integer fields must be
+        # integer-valued AND inside the IEEE-754 exact-integer range, because
+        # a JSON parser in another language represents them as doubles. An
+        # out-of-range value parses exactly in Python but rounds silently in
+        # JavaScript, so accepting it here would diverge the verification
+        # outcome across implementations. Python's internal interface may be
+        # stricter (rejecting integral floats); the wire outcomes are identical.
         return False, "malformed credential expiry"
     if credential.public_key != expected_public_key:
         return False, "credential signed by unexpected key"

@@ -50,6 +50,26 @@ export class TxRecord {
     public refundedAmount = 0,
     /** "", "OPEN" or "RESOLVED" — dispute marker for a settled transaction. */
     public disputeState = "",
+    /** Request scope context at decision time (issue #74): what the gate
+     * evaluated, bound exactly at dispatch. */
+    public merchantCategory: string | null = null,
+    public merchantGeo: string | null = null,
+    public actionKind: string | null = null,
+    /** Destination endpoint context at decision time (issue #68). Never
+     * written to evidence; ledger-only. */
+    public destinationNamespace: string | null = null,
+    public destinationAccount: string | null = null,
+    /** Request-identity generation: 0 predates scope identity, 1 covers
+     * merchant/geo/action context, 2 covers the destination pair. */
+    public identityVersion = 2,
+    /** Credential format the decision was verified under: "" for an
+     * intentionally uncredentialed decision, null for a pre-upgrade or
+     * unknown row. Unknown provenance is never dispatchable (MMF v0.6). */
+    public credentialFormat: string | null = null,
+    /** Canonical digest of the full authority chain at decision time.
+     * Dispatch re-verifies continuity, so authority mutated and re-signed
+     * after the decision cannot carry the old authorization forward. */
+    public chainDigest: string | null = null,
   ) {}
 
   /** The amount the rail instruction must carry (effective when clamped). */
@@ -57,12 +77,27 @@ export class TxRecord {
     return this.clamped ? this.effectiveAmount : this.amount;
   }
 
-  sameRequest(mandateId: string, payee: string, amount: number | null, currency: string | null): boolean {
+  sameRequest(
+    mandateId: string,
+    payee: string,
+    amount: number | null,
+    currency: string | null,
+    merchantCategory: string | null = null,
+    merchantGeo: string | null = null,
+    actionKind: string | null = null,
+    destinationNamespace: string | null = null,
+    destinationAccount: string | null = null,
+  ): boolean {
     return (
       this.mandateId === mandateId &&
       this.payee === payee &&
       this.amount === amount &&
-      this.currency === currency
+      this.currency === currency &&
+      this.merchantCategory === merchantCategory &&
+      this.merchantGeo === merchantGeo &&
+      this.actionKind === actionKind &&
+      this.destinationNamespace === destinationNamespace &&
+      this.destinationAccount === destinationAccount
     );
   }
 }

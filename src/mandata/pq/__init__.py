@@ -183,6 +183,8 @@ def verify_credential(
 ) -> tuple[bool, str]:
     """Verify a hybrid credential. Verification is AND: both signatures must
     verify (draft §3.2). Returns (ok, reason)."""
+    from ..canon import MAX_SAFE_MS, ms_ceil, ms_floor
+
     at = time.time() if at is None else at
 
     if credential.profile != PROFILE_HYBRID:
@@ -199,7 +201,13 @@ def verify_credential(
         return False, "credential is for a different agent"
     if credential.bounds_hash != bounds_hash(mandate):
         return False, "bounds altered since credential issued"
-    if not isinstance(credential.expires_at_ms, int) or isinstance(credential.expires_at_ms, bool):
+    if (
+        not isinstance(credential.expires_at_ms, int)
+        or isinstance(credential.expires_at_ms, bool)
+        or not 0 <= credential.expires_at_ms <= MAX_SAFE_MS
+    ):
+        # Wire-format integer rule: identical outcomes across implementations
+        # (see credentials.verify_credential).
         return False, "malformed credential expiry"
     payload = hybrid_payload(
         credential.mandate_id, credential.agent, credential.bounds_hash, credential.expires_at_ms
@@ -218,8 +226,6 @@ def verify_credential(
     # clock, exclusive expiry, signed issuance as lower bound. Authenticity
     # precedes currency in both mechanisms so the two profiles can never
     # disagree about a credential's standing (MMF v0.6 timestamp rules).
-    from ..canon import ms_ceil, ms_floor
-
     now_ms = ms_floor(at)
     if now_ms < ms_ceil(mandate.issued_at):
         return False, "credential not yet valid"

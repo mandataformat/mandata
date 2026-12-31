@@ -30,10 +30,14 @@ import {
   lpFields,
   privateKeyFromSeedHex,
   publicKeyHex,
+  chainDigest,
+  confirm,
   settle,
   signHex,
   verifyCredential,
   void_,
+  CREDENTIAL_FORMAT,
+  TxRecord,
   type Mandate as MandateT,
   type RevocationRegistry,
 } from "../src/index";
@@ -46,6 +50,7 @@ const loadDraft = (name: string) => JSON.parse(readFileSync(path.join(DRAFT, nam
 const CORE = load("core.json").vectors;
 const DELEGATION = load("delegation.json").vectors;
 const LIFECYCLE = load("lifecycle.json").vectors;
+const MIGRATION = load("migration.json").vectors;
 const EVIDENCE = [...load("evidence.json").vectors, ...loadDraft("clamp-evidence.json").vectors];
 const CREDENTIAL: any[] = [...load("credential.json"), ...loadDraft("clamp-credential.json").vectors];
 // MMF v0.5 draft vectors — this gate implements clamp, so every one MUST pass.
@@ -137,6 +142,7 @@ const decisionGot = (d: any): Record<string, unknown> => ({
   check: d.check,
   replayed: d.replayed,
   status: d.status,
+  dispatchable: d.dispatchable,
   clamped: d.clamped,
   requestedAmount: d.requestedAmount,
   effectiveAmount: d.effectiveAmount,
@@ -281,6 +287,100 @@ for (const v of LIFECYCLE) {
         for (const [k, val] of Object.entries(expect.record ?? {})) {
           assert.equal(field(rec, k), val, `${v.id}: record.${k}`);
         }
+      }
+    }
+    assert.deepEqual(
+      log.records.map((r) => r.event),
+      v.events,
+    );
+    assert.ok(log.verifyChain());
+  });
+}
+
+/**
+ * Write a raw ledger row simulating pre-upgrade or crafted state
+ * (spec/vectors/migration.json): legacy = NULL format and digest;
+ * unsupported = format MMF-CREDENTIAL-v0 with the valid chain digest;
+ * mismatch = format MMF-CREDENTIAL-v1 with a zero digest; valid = correct
+ * format and digest. Rows carry identity_version 2 to isolate the
+ * provenance dimension.
+ */
+function injectRow(m: MandateT, row: any): void {
+  const [chain, err] = m.resolveChain();
+  assert.equal(err, null);
+  const digest = chainDigest(chain);
+  let fmt: string | null;
+  let dg: string | null;
+  if (row.provenance === "legacy") {
+    fmt = null;
+    dg = null;
+  } else if (row.provenance === "unsupported") {
+    fmt = "MMF-CREDENTIAL-v0";
+    dg = digest;
+  } else if (row.provenance === "mismatch") {
+    fmt = CREDENTIAL_FORMAT;
+    dg = "0".repeat(64);
+  } else {
+    fmt = row.credentialed ? CREDENTIAL_FORMAT : "";
+    dg = digest;
+  }
+  m.state.putTx(new TxRecord(
+    row.tx_id, m.mandateId, row.payee, row.amount, row.currency,
+    row.allowed, row.check, row.status,
+    false, null, null, null,
+    0, 0, "",
+    null, null, null, null, null,
+    row.identity_version ?? 2,
+    fmt, dg,
+  ));
+}
+
+for (const v of MIGRATION) {
+  test(`migration ${v.id}: ${v.desc}`, () => {
+    const m = buildMandate(v.mandate);
+    const registry = buildRegistry(v.registry);
+    const log = new EvidenceLog();
+    for (const step of v.steps) {
+      if ("inject" in step) {
+        injectRow(m, step.inject);
+        continue;
+      }
+      const expect = step.expect;
+      if ("tx" in step) {
+        const d = run(m, step.tx, log);
+        assertDecision(d, expect, v.id);
+        continue;
+      }
+      const before = log.records.length;
+      try {
+        let tx;
+        if ("claim" in step) {
+          const c = step.claim;
+          tx = claim(m, c.tx_id, c.payee, c.amount, c.currency, {
+            evidenceLog: log,
+            at: step.at,
+            registry,
+          });
+        } else if ("confirm" in step) {
+          tx = confirm(m, step.confirm, { evidenceLog: log, at: step.at });
+        } else if ("settle" in step) {
+          tx = settle(m, step.settle, { evidenceLog: log, at: step.at });
+        } else {
+          tx = void_(m, step.void, {
+            evidenceLog: log,
+            at: step.at,
+            cancellation: step.cancellation,
+          });
+        }
+        assert.ok(!expect.error, `${v.id}: expected rejection`);
+        assert.equal(tx.status, expect.status);
+      } catch (e) {
+        assert.ok(e instanceof LifecycleError, `${v.id}: unexpected error ${e}`);
+        assert.ok(expect.error, `${v.id}: unexpected rejection`);
+        assert.equal(log.records.length, before + 1);
+        const rec = log.records.at(-1)!;
+        assert.equal(rec.event, "REJECTED");
+        if ("check" in expect) assert.equal(rec.check, expect.check);
       }
     }
     assert.deepEqual(

@@ -15,17 +15,20 @@ from mandata import (
     LifecycleError,
     Mandate,
     claim,
+    confirm,
     delegate,
     enforce,
     settle,
     void,
 )
 from mandata.models import EvidenceRecord
+from mandata.state import TxRecord
 
 SPEC = Path(__file__).parent.parent / "spec" / "vectors"
 CORE = json.loads((SPEC / "core.json").read_text())["vectors"]
 DELEGATION = json.loads((SPEC / "delegation.json").read_text())["vectors"]
 LIFECYCLE = json.loads((SPEC / "lifecycle.json").read_text())["vectors"]
+MIGRATION = json.loads((SPEC / "migration.json").read_text())["vectors"]
 EVIDENCE = json.loads((SPEC / "evidence.json").read_text())["vectors"]
 CREDENTIAL = json.loads((SPEC / "credential.json").read_text())
 
@@ -206,6 +209,88 @@ def test_lifecycle_vector(v):
                 assert rec.check == expect["check"]
             for k, val in expect.get("record", {}).items():  # attempted-instruction fields
                 assert getattr(rec, k) == val, f"{v['id']}: record.{k}"
+        else:
+            assert not expect.get("error"), f"{v['id']}: expected rejection"
+            assert tx.status == expect["status"]
+    assert [r.event for r in log.records] == v["events"]
+    assert log.verify_chain()
+
+
+def _inject_row(m, chain, row):
+    """Write a raw ledger row simulating pre-upgrade or crafted state.
+
+    provenance: legacy = NULL format and digest; unsupported = format
+    MMF-CREDENTIAL-v0 with the valid chain digest; mismatch = format
+    MMF-CREDENTIAL-v1 with a zero digest; valid = correct format and digest.
+    Injected rows carry identity_version 2 so the provenance dimension is
+    isolated (spec/vectors/migration.json)."""
+    from mandata.credentials import CREDENTIAL_FORMAT, chain_digest
+
+    digest = chain_digest(chain)
+    prov = row["provenance"]
+    if prov == "legacy":
+        fmt, dg = None, None
+    elif prov == "unsupported":
+        fmt, dg = "MMF-CREDENTIAL-v0", digest
+    elif prov == "mismatch":
+        fmt, dg = CREDENTIAL_FORMAT, "0" * 64
+    else:
+        fmt, dg = (CREDENTIAL_FORMAT if row.get("credentialed") else ""), digest
+    m._state.put_tx(TxRecord(
+        row["tx_id"], m.mandate_id, row["payee"], row["amount"], row["currency"],
+        row["allowed"], row["check"], row["status"],
+        merchant_category=None, merchant_geo=None, action_kind=None,
+        destination_namespace=None, destination_account=None,
+        identity_version=row.get("identity_version", 2),
+        credential_format=fmt, chain_digest=dg,
+    ))
+
+
+@pytest.mark.parametrize("v", MIGRATION, ids=[v["id"] for v in MIGRATION])
+def test_migration_vector(v):
+    """MMF v0.6 migration and continuity rules, shared with TypeScript."""
+    m = build_mandate(v["mandate"])
+    chain, err = m.resolve_chain()
+    assert err is None
+    registry = build_registry(v.get("registry"))
+    log = EvidenceLog()
+    for step in v["steps"]:
+        if "inject" in step:
+            _inject_row(m, chain, step["inject"])
+            continue
+        expect = step["expect"]
+        if "tx" in step:
+            d = run(m, step["tx"], log)
+            got = {
+                "allowed": d.allowed,
+                "check": d.check,
+                "replayed": d.replayed,
+                "status": d.status,
+                "dispatchable": d.dispatchable,
+            }
+            checks = {k: val for k, val in expect.items() if k != "record"}
+            assert {k: got[k] for k in checks} == checks, d.reason
+            continue
+        before = len(log.records)
+        try:
+            if "claim" in step:
+                c = step["claim"]
+                tx = claim(m, c["tx_id"], c["payee"], c["amount"], c["currency"],
+                           evidence_log=log, at=step["at"], registry=registry)
+            elif "confirm" in step:
+                tx = confirm(m, step["confirm"], evidence_log=log, at=step["at"])
+            elif "settle" in step:
+                tx = settle(m, step["settle"], evidence_log=log, at=step["at"])
+            else:
+                tx = void(m, step["void"], evidence_log=log, at=step["at"],
+                          cancellation=step.get("cancellation"))
+        except LifecycleError:
+            assert expect.get("error"), f"{v['id']}: unexpected rejection"
+            assert len(log.records) == before + 1
+            rec = log.records[-1]
+            assert rec.event == "REJECTED"
+            if "check" in expect:
+                assert rec.check == expect["check"]
         else:
             assert not expect.get("error"), f"{v['id']}: expected rejection"
             assert tx.status == expect["status"]
