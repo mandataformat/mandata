@@ -6,6 +6,7 @@ regression (everything unchanged with the pq module installed).
 """
 
 import json
+import time
 from pathlib import Path
 
 import pytest
@@ -46,6 +47,7 @@ def make():
         principal="user:alice",
         agent="agent:bot",
         bounds=Bounds(max_amount=500, currency="GBP", allowed_payees=["store.example"]),
+        issued_at=float(int(time.time()) - 60),  # exact integer seconds: exact ms conversion
     )
     return ed_key, pq_key, m, issue_credential(m, ed_key, pq_key)
 
@@ -68,7 +70,7 @@ def test_rejects_wrong_ed25519_component():
         mandate_id=cred.mandate_id,
         agent=cred.agent,
         bounds_hash=cred.bounds_hash,
-        expires_at=cred.expires_at,
+        expires_at_ms=cred.expires_at_ms,
         signature=other.sign(payload).signature.hex(),  # valid sig, wrong key bytes
         public_key=ed_key.verify_key.encode().hex(),  # expected key, mismatched sig
         pq_algorithm=cred.pq_algorithm,
@@ -89,7 +91,7 @@ def test_rejects_wrong_mldsa_component():
         mandate_id=cred.mandate_id,
         agent=cred.agent,
         bounds_hash=cred.bounds_hash,
-        expires_at=cred.expires_at,
+        expires_at_ms=cred.expires_at_ms,
         signature=cred.signature,
         public_key=cred.public_key,
         pq_algorithm=cred.pq_algorithm,
@@ -146,7 +148,7 @@ def test_stripped_hybrid_rejected_as_downgrade():
         mandate_id=hybrid.mandate_id,
         agent=hybrid.agent,
         bounds_hash=hybrid.bounds_hash,
-        expires_at=hybrid.expires_at,
+        expires_at_ms=hybrid.expires_at_ms,
         signature=hybrid.signature,
         public_key=hybrid.public_key,
         pq_algorithm=hybrid.pq_algorithm,
@@ -182,7 +184,7 @@ def test_cross_profile_replay_fails_both_ways():
         mandate_id=classic.mandate_id,
         agent=classic.agent,
         bounds_hash=classic.bounds_hash,
-        expires_at=classic.expires_at,
+        expires_at_ms=classic.expires_at_ms,
         signature=classic.signature,  # classic sig, wrong payload for hybrid
         public_key=classic.public_key,
         pq_algorithm="ML-DSA-87",
@@ -199,7 +201,7 @@ def test_edited_profile_invalidates_both_signatures():
         mandate_id=cred.mandate_id,
         agent=cred.agent,
         bounds_hash=cred.bounds_hash,
-        expires_at=cred.expires_at,
+        expires_at_ms=cred.expires_at_ms,
         signature=cred.signature,
         public_key=cred.public_key,
         pq_algorithm=cred.pq_algorithm,
@@ -318,16 +320,20 @@ def build_artifact(spec):
     import mandata.pq as pqmod
 
     if spec.get("profile") == "MMF-PQ-HYBRID-1":
+        kw = {}
+        if "credential_format" in spec:
+            kw["credential_format"] = spec["credential_format"]
         return pqmod.PQCredential(
             mandate_id=spec["mandate_id"],
             agent=spec["agent"],
             bounds_hash=spec["bounds_hash"],
-            expires_at=spec["expires_at"],
+            expires_at_ms=spec["expires_at_ms"],
             signature=spec["signature"],
             public_key=spec["public_key"],
             pq_algorithm=spec.get("pq_algorithm", ""),
             pq_public_key=spec.get("pq_public_key", ""),
             pq_signature=spec.get("pq_signature", ""),
+            **kw,
         )
     from mandata.credentials import Credential
 
@@ -335,7 +341,7 @@ def build_artifact(spec):
         mandate_id=spec["mandate_id"],
         agent=spec["agent"],
         bounds_hash=spec["bounds_hash"],
-        expires_at=spec["expires_at"],
+        expires_at_ms=spec["expires_at_ms"],
         signature=spec["signature"],
         public_key=spec["public_key"],
     )
@@ -373,7 +379,7 @@ def test_pq_vector(v):
 
     inp = v["inputs"]
     payload = pqmod.hybrid_payload(
-        inp["mandate_id"], inp["agent"], inp["bounds_hash"], inp["expires_at"]
+        inp["mandate_id"], inp["agent"], inp["bounds_hash"], inp["expires_at_ms"]
     )
     assert payload.hex() == v["expected"]["payload_hex"]
 
@@ -401,6 +407,7 @@ def test_classic_credential_unaffected_by_pq_install():
         principal="user:alice",
         agent="agent:bot",
         bounds=Bounds(max_amount=500, currency="GBP", allowed_payees=["store.example"]),
+        issued_at=float(int(time.time()) - 60),
     )
     cred = issue_classic(m, key)
     from mandata.credentials import verify_credential as verify_classic_path
@@ -415,10 +422,12 @@ def test_classic_credential_unaffected_by_pq_install():
 
 # --------------------------------------------------------------- cross-verification
 
-def test_python_verifies_node_signed_artifacts():
-    """PQ-XV-NODE-1: credential and checkpoint signed by the TypeScript
-    implementation in hedged production mode must verify here — the
-    cross-verification half of the byte-identical claim (draft 3.5)."""
+def test_cross_verification_node_signed_credential_verifies():
+    """Positive cross-verification, node to python: the TypeScript gate signed
+    this credential and checkpoint with hedged production-mode ML-DSA under
+    the v0.6 canonical contract. Python MUST verify both: hedged signatures
+    are never byte-reproducible, so this is precisely the property the frozen
+    deterministic vectors cannot pin."""
     import mandata.pq as pqmod
 
     fixture = json.loads((DRAFT_VECTORS / "pq-cross-node.json").read_text())[0]
@@ -427,7 +436,7 @@ def test_python_verifies_node_signed_artifacts():
         mandate_id=nc["mandate_id"],
         agent=nc["agent"],
         bounds_hash=nc["bounds_hash"],
-        expires_at=nc["expires_at"],
+        expires_at_ms=nc["expires_at_ms"],
         signature=nc["signature"],
         public_key=nc["public_key"],
         pq_algorithm=nc["pq_algorithm"],
@@ -450,19 +459,105 @@ def test_python_verifies_node_signed_artifacts():
         issued_at=1700000000.0,
     )
     ok, reason = verify_credential(
+        artifact, m, nc["public_key"], nc["pq_public_key"], at=fixture["inputs"]["verify_at"]
+    )
+    assert ok and reason == "credential valid", (
+        f"the node-signed v0.6 credential must verify in python: {reason}"
+    )
+    cp = fixture["checkpoint"]
+    checkpoint = pqmod.Checkpoint(
+        head_hash=cp["head_hash"], record_count=cp["record_count"], timestamp=cp["timestamp"],
+        pq_algorithm=cp["pq_algorithm"], pq_public_key=cp["pq_public_key"],
+        pq_signature=cp["pq_signature"],
+    )
+    ok_cp, reason_cp = pqmod.verify_checkpoint(checkpoint, cp["pq_public_key"])
+    assert ok_cp, f"the node-signed checkpoint must verify in python: {reason_cp}"
+
+
+def test_legacy_cross_artifacts_fail_closed():
+    """The archived v0.5-era cross-verification fixtures were produced under
+    the vulnerable canonical format. They are a live negative test:
+    single-version verification MUST reject them as unsupported format rather
+    than honor their signatures, exactly the no-fallback rule applied to real
+    foreign artifacts. The regenerated v0.6 fixtures restore positive
+    cross-verification above; the archived ones pin the boundary it crosses."""
+    import mandata.pq as pqmod
+
+    archived = DRAFT_VECTORS / "archive" / "pq-cross-node-v0.5-pre-canonical-correction.json"
+    fixture = json.loads(archived.read_text())[0]
+    nc = fixture["credential"]
+    artifact = pqmod.PQCredential(
+        mandate_id=nc["mandate_id"],
+        agent=nc["agent"],
+        bounds_hash=nc["bounds_hash"],
+        expires_at_ms=1702592000000,  # any integer: the format gate fires first
+        signature=nc["signature"],
+        public_key=nc["public_key"],
+        pq_algorithm=nc["pq_algorithm"],
+        pq_public_key=nc["pq_public_key"],
+        pq_signature=nc["pq_signature"],
+        credential_format="",  # a v0.5 artifact carries no format declaration
+    )
+    m = Mandate(
+        principal="alice@corp",
+        agent="procurement-bot",
+        bounds=Bounds(
+            max_amount=50000,
+            currency="GBP",
+            allowed_payees=["tesco.com", "amazon.co.uk"],
+            expires_in_days=30,
+            velocity_limit=10,
+            total_budget=200000,
+            budget_window_days=30,
+        ),
+        mandate_id="m-root",
+        issued_at=1700000000.0,
+    )
+    ok, reason = verify_credential(
         artifact, m, nc["public_key"], nc["pq_public_key"], at=1700000100.0
     )
-    assert ok and reason == "credential valid"
-
-    ncp = fixture["checkpoint"]
-    cp = pqmod.Checkpoint(
-        head_hash=ncp["head_hash"],
-        record_count=ncp["record_count"],
-        timestamp=ncp["timestamp"],
-        pq_algorithm=ncp["pq_algorithm"],
-        pq_public_key=ncp["pq_public_key"],
-        pq_signature=ncp["pq_signature"],
+    assert not ok and reason == "unsupported credential format", (
+        "a v0.5-era artifact must never verify under v0.6, however genuine its signatures"
     )
-    ok, reason = verify_checkpoint(cp, ncp["pq_public_key"])
-    assert ok and reason == "checkpoint valid"
 
+
+
+
+class TestValidityWindowConsistency:
+    """The classic and hybrid verification paths implement the same validity
+    window: floored clock, exclusive expiry, signed-issuance lower bound. A
+    divergence between mechanisms would let an attacker shop for the lenient
+    path."""
+
+    def test_expiry_boundary_identical_across_profiles(self):
+        ed_key, _pq_key, m, hybrid = make()
+        vk = ed_key.verify_key.encode().hex()
+        pqvk = hybrid.pq_public_key
+        classic = issue_classic(m, ed_key)
+        from mandata.credentials import verify_credential as verify_classic_path
+
+        exp_sec = hybrid.expires_at_ms / 1000
+        for probe, expect in ((exp_sec - 0.002, True), (exp_sec + 0.001, False)):
+            ok_c, _ = verify_classic_path(classic, m, vk, at=probe)
+            ok_h, _ = verify_credential(hybrid, m, vk, pqvk, at=probe)
+            assert ok_c == expect and ok_h == expect, (
+                f"at {probe}: classic {ok_c}, hybrid {ok_h} — the mechanisms must agree"
+            )
+
+    def test_not_yet_valid_identical_across_profiles(self):
+        ed_key, pq_key, m, _hybrid = make()
+        vk = ed_key.verify_key.encode().hex()
+        issue_classic(m, ed_key)
+        from mandata.credentials import verify_credential as verify_classic_path
+
+        # fractional issuance: the ceiling dead zone rejects both mechanisms
+        m2 = Mandate(principal="user:alice", agent="agent:bot", mandate_id="m-frac",
+                     issued_at=1700000000.0002,
+                     bounds=Bounds(max_amount=500, currency="GBP"))
+        import mandata.pq as pqmod
+        hybrid2 = pqmod.issue_credential(m2, ed_key, pq_key)
+        classic2 = issue_classic(m2, ed_key)
+        ok_c, why_c = verify_classic_path(classic2, m2, vk, at=1700000000.0002)
+        ok_h, why_h = verify_credential(hybrid2, m2, vk, hybrid2.pq_public_key, at=1700000000.0002)
+        assert not ok_c and not ok_h
+        assert "not yet valid" in why_c and "not yet valid" in why_h

@@ -6,12 +6,44 @@
  * signing key (each record's hash is signed with Ed25519).
  */
 
-import type { KeyObject } from "node:crypto";
+import { createHmac, type KeyObject } from "node:crypto";
 
 import { privateKeyFromSeedHex, publicKeyHex, signHex, verifyHex } from "./ed25519";
 import { ValueError } from "./errors";
+import { lpFields } from "./canonical";
 import { EVENTS, EvidenceRecord } from "./models";
 import type { StateStore } from "./state";
+
+export const DEST_COMMITMENT_DOMAIN = "MMF-DEST-COMMIT-v1";
+
+/**
+ * Keyed commitment to a canonical destination identity, for evidence records.
+ *
+ * HMAC-SHA256 over the domain-separated, length-prefixed canonical form of
+ * the mandate identity, transaction identity and destination triple. The
+ * identity binding is load-bearing: a commitment valid for one transaction
+ * verifies against no other, so commitments cannot be transplanted between
+ * records, and repeated payments to the same account under different
+ * transaction identities produce unlinkable commitments. The same
+ * transaction's decision and claim records therefore carry the identical
+ * commitment, while distinct transactions never collide.
+ *
+ * The key matters as much as the hash: account numbers are low-entropy and
+ * predictable, so an unkeyed hash is enumerable. With a keyed commitment the
+ * exported evidence binds the destination without disclosing it; an auditor
+ * receives the key through the channel that authorizes audit access.
+ */
+export function destinationCommitment(
+  key: Buffer,
+  mandateId: string,
+  txId: string,
+  payee: string,
+  namespace: string,
+  account: string,
+): string {
+  const msg = lpFields(DEST_COMMITMENT_DOMAIN, mandateId, txId, payee, namespace, account);
+  return createHmac("sha256", key).update(msg, "utf8").digest("hex");
+}
 
 export interface EvidenceFields {
   mandateId: string;
@@ -31,6 +63,8 @@ export interface EvidenceFields {
   clamped?: boolean;
   requestedAmount?: number | null;
   effectiveCap?: number | null;
+  artifactDigest?: string;
+  destinationCommitment?: string;
 }
 
 /**
@@ -52,9 +86,17 @@ export class EvidenceLog {
   private readonly signingKey?: KeyObject;
   private readonly store?: StateStore;
 
-  constructor(opts: { signingKeyHex?: string; store?: StateStore } = {}) {
+  readonly commitmentKey?: Buffer;
+
+  constructor(opts: { signingKeyHex?: string; store?: StateStore; commitmentKey?: Buffer } = {}) {
     this.signingKey = opts.signingKeyHex ? privateKeyFromSeedHex(opts.signingKeyHex) : undefined;
     this.store = opts.store;
+    if (opts.commitmentKey !== undefined && opts.commitmentKey.length < 32) {
+      // Low-entropy inputs defendable only by a genuinely random key: a
+      // short or reused key reopens endpoint enumeration.
+      throw new ValueError("commitmentKey must be at least 32 random bytes");
+    }
+    this.commitmentKey = opts.commitmentKey;
     if (this.store?.evidenceRecords) this.records.push(...this.store.evidenceRecords());
   }
 
@@ -90,6 +132,8 @@ export class EvidenceLog {
       clamped: fields.clamped,
       requestedAmount: fields.requestedAmount,
       effectiveCap: fields.effectiveCap,
+      artifactDigest: fields.artifactDigest,
+      destinationCommitment: fields.destinationCommitment,
     });
     if (this.signingKey) {
       record.signature = signHex(this.signingKey, record.hash);

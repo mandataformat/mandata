@@ -47,7 +47,7 @@ export function isMinorAmount(x: unknown): x is number {
   return typeof x === "number" && Number.isSafeInteger(x) && x > 0 && x <= MAX_AMOUNT;
 }
 
-const DEC_RE = /^([+-]?)(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/;
+const DEC_RE = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
 
 /**
  * Convert a major-unit decimal (`"49.99"`) to minor units (`4999`).
@@ -62,8 +62,13 @@ export function toMinor(value: string | number | bigint, currency: string): numb
   }
   const m = DEC_RE.exec(String(value).trim());
   if (!m) throw new ValueError(`not a decimal amount: ${value}`);
-  const shift = exponent(currency) + (m[4] ? Number(m[4]) : 0) - (m[3]?.length ?? 0);
-  let scaled = BigInt((m[1] === "-" ? "-" : "") + m[2] + (m[3] ?? ""));
+  // Groups: m[2]/m[3] are the integer/fraction of the leading-digit form,
+  // m[4] is the fraction of the leading-dot form (".5"); the alternatives
+  // are exclusive. m[5] is the scientific exponent.
+  const intPart = m[2] ?? "0";
+  const fracPart = m[3] ?? m[4] ?? "";
+  const shift = exponent(currency) + (m[5] ? Number(m[5]) : 0) - fracPart.length;
+  let scaled = BigInt((m[1] === "-" ? "-" : "") + intPart + fracPart);
   if (shift >= 0) {
     scaled *= 10n ** BigInt(shift);
   } else {
@@ -72,6 +77,12 @@ export function toMinor(value: string | number | bigint, currency: string): numb
       throw new ValueError(`${value} has more precision than ${currency} allows`);
     }
     scaled /= div;
+  }
+  if (scaled > BigInt(MAX_AMOUNT) || scaled < BigInt(-MAX_AMOUNT)) {
+    // Beyond the shared safe-integer ceiling a JavaScript number cannot
+    // represent the value exactly, so conversion must refuse rather than
+    // round the amount silently.
+    throw new ValueError(`${value} exceeds the maximum representable amount`);
   }
   return Number(scaled);
 }

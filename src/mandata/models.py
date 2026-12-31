@@ -174,20 +174,60 @@ class Bounds:
     # ``geo_scope`` carries ISO 3166-1 alpha-2 countries or alpha-2 plus
     # subdivision ("US", "US-OR"). A request whose rail context does not
     # supply the declared dimension is out of scope — the gate fails
-    # closed (SCOPE_UNVERIFIED), or parks the transaction for principal
-    # confirmation when ``confirm_unscoped`` is set.
+    # closed (SCOPE_UNVERIFIED). Scope restrictions are hard authority
+    # boundaries: an unbound confirmation cannot establish the missing
+    # context, so there is no confirmation substitute. (An earlier draft
+    # parked unscoped requests for confirmation; that path let a
+    # restriction progress to dispatch without ever being established
+    # and was removed. Context-collecting clarification is #81/#89
+    # design work.)
     merchant_categories: tuple[str, ...] | list[str] = ()
     geo_scope: tuple[str, ...] | list[str] = ()
+    # MMF operation-kind scope (draft): restrict which kinds of operation
+    # the mandate authorizes within the rail's namespace ("transfer",
+    # "buy_airtime", "pay_bill", "purchase"; rail-native labels). Motivating
+    # measurement: in the Yola intent-failure benchmark replay, wrong
+    # airtime purchases proposed against transfer instructions satisfied
+    # every payee/amount dimension the gate can see. Non-empty ⇒ the
+    # request must carry a matching ``action_kind`` context; absent
+    # context fails closed (SCOPE_UNVERIFIED).
+    action_kinds: tuple[str, ...] | list[str] = ()
+    # MMF destination-account scope (draft): restrict which destination
+    # accounts the mandate authorizes, bound to the payee they belong to.
+    # Each entry is a structured triple ``(payee, namespace, account)``:
+    # payee is the mandate-namespace payee identity, namespace is an opaque
+    # rail-defined string uniquely qualifying the account space (network
+    # and institution, e.g. a rail-assigned network/institution code), and
+    # account is the stable account identifier within that namespace —
+    # never a display alias. The triple structure is deliberate: no
+    # concatenated canonical string exists anywhere in the mechanism, so
+    # there is no delimiter for payee or account text to collide with.
+    # Binding is payee-aware: an entry authorizing account A for payee X
+    # authorizes nothing for payee Y, and a different account belonging to
+    # the same payee is a substitution, denied like any other. Empty =>
+    # destinations unrestricted (existing behaviour preserved); non-empty
+    # => the request must carry matching destination context or fail
+    # closed. What this cannot establish: when two accounts are both
+    # legitimately authorized, which one the customer intended. That
+    # remains an intent-binding problem.
+    allowed_destinations: tuple[tuple[str, str, str], ...] | list = ()
     # MMF confirm scope (draft): a transaction that passes every hard bound
     # parks as PENDING_CONFIRM instead of AUTHORIZED when it crosses a soft
     # threshold. ``confirm_above`` triggers on the effective amount;
-    # ``confirm_new_payee`` on a payee the mandate has never authorized to;
-    # ``confirm_unscoped`` on a request that omits declared scope context.
+    # ``confirm_new_payee`` on a payee the mandate has never authorized to.
     # Reservations ARE held while pending and released by reject() or the
-    # TTL auto-void. Leaf governs, like clamp.
+    # TTL auto-void. Leaf governs, like clamp. Confirmation is coherent
+    # here because the parked transaction is fully scoped: the envelope
+    # was proven at decision time, which is what the confirmation-step
+    # assumption ("no re-evaluation") relies on. There is deliberately no
+    # unscoped-parking flag: parking a transaction whose scope context is
+    # missing cannot be resolved by confirmation, because confirm() does
+    # not collect or bind the missing context — the restriction would
+    # progress to dispatch without ever being established. Missing scope
+    # context denies; completing it means a fresh evaluation carrying the
+    # context under proper request identity.
     confirm_above: int | None = None
     confirm_new_payee: bool = False
-    confirm_unscoped: bool = False
     # Seconds a PENDING_CONFIRM transaction waits for the principal before
     # auto-voiding; the slot consumes an authorization either way.
     confirm_ttl_seconds: int = 86400
@@ -208,7 +248,11 @@ class Bounds:
             errors.append("max_amount must be an integer > 0 in minor units")
         if not isinstance(self.currency, str) or not self.currency:
             errors.append("currency must be a non-empty string")
-        if isinstance(self.allowed_payees, str) or not all(
+        # Collection-typed authority fields must be genuine sequences:
+        # iteration-based validation alone passes empty strings, empty
+        # mappings and other malformed containers vacuously, silently
+        # reading a malformed restriction as no restriction at all.
+        if not isinstance(self.allowed_payees, (tuple, list)) or not all(
             isinstance(p, str) and p for p in self.allowed_payees
         ):
             errors.append("allowed_payees must be a list of non-empty strings")
@@ -222,16 +266,32 @@ class Bounds:
             errors.append("budget_window_days must be an integer >= 1")
         if not isinstance(self.clamp, bool):
             errors.append("clamp must be a boolean")
-        for name in ("merchant_categories", "geo_scope"):
+        for name in ("merchant_categories", "geo_scope", "action_kinds"):
             seq = getattr(self, name)
-            if isinstance(seq, str) or not all(isinstance(v, str) and v for v in seq):
+            if not isinstance(seq, (tuple, list)) or not all(
+                isinstance(v, str) and v for v in seq
+            ):
                 errors.append(f"{name} must be a list of non-empty strings")
+        if not isinstance(self.allowed_destinations, (tuple, list)):
+            errors.append(
+                "allowed_destinations must be a list of (payee, namespace, account) triples"
+            )
+        else:
+            for entry in self.allowed_destinations:
+                if (
+                    not isinstance(entry, (tuple, list))
+                    or len(entry) != 3
+                    or not all(isinstance(v, str) and v for v in entry)
+                ):
+                    errors.append(
+                        "allowed_destinations entries must be (payee, namespace, account) "
+                        "triples of non-empty strings"
+                    )
+                    break
         if self.confirm_above is not None and not is_minor_amount(self.confirm_above):
             errors.append("confirm_above must be null or an integer > 0 in minor units")
         if not isinstance(self.confirm_new_payee, bool):
             errors.append("confirm_new_payee must be a boolean")
-        if not isinstance(self.confirm_unscoped, bool):
-            errors.append("confirm_unscoped must be a boolean")
         if (
             not isinstance(self.confirm_ttl_seconds, int)
             or self.confirm_ttl_seconds < 1
@@ -267,7 +327,12 @@ class Mandate:
     agent: str
     bounds: Bounds
     mandate_id: str = field(default_factory=lambda: uuid.uuid4().hex)
-    issued_at: float = field(default_factory=time.time)
+    # Newly generated issuance timestamps are integer-native milliseconds
+    # (expressed in seconds for the float-seconds object model): normalization
+    # is then the identity in both directions, so a credential is usable from
+    # its issuance millisecond. Caller-supplied fractional timestamps are
+    # normalized per the MMF v0.6 boundary rules instead.
+    issued_at: float = field(default_factory=lambda: math.floor(time.time() * 1000) / 1000)
     revoked: bool = False
     # Timestamp of the latest principal revalidation signal (revalidate());
     # falls back to issued_at when never renewed. Only meaningful when
@@ -289,8 +354,22 @@ class Mandate:
     def expires_at(self) -> float:
         return self.issued_at + self.bounds.expires_in_days * 86400
 
+    def expires_at_ms(self) -> int:
+        """The expiry boundary in canonical integer milliseconds: floored
+        from exact issuance-plus-window arithmetic, the identical value the
+        credential layer signs. One boundary definition across signing,
+        verification and enforcement (MMF v0.6 timestamp rule)."""
+        from mandata.canon import expiry_ms_from
+        return expiry_ms_from(self.issued_at, self.bounds.expires_in_days)
+
     def is_expired(self, at: float | None = None) -> bool:
-        return (time.time() if at is None else at) > self.expires_at
+        """Exclusive expiry boundary with a floored verification clock:
+        expired when floor(now_ms) >= expiry_ms. Flooring the clock can never
+        accept beyond the floored expiry, and the exclusive boundary matches
+        the credential validity window exactly."""
+        from mandata.canon import ms_floor
+        now = time.time() if at is None else at
+        return ms_floor(now) >= self.expires_at_ms()
 
     def chain(self) -> list[Mandate]:
         """This mandate followed by its resolved ancestors (leaf -> root).
@@ -309,8 +388,10 @@ class Mandate:
         """Return (resolvable prefix, structural error or None).
 
         The error is set when an ancestor link cannot be resolved
-        (``parent_mandate_id`` set but no parent bound) or the chain is
-        cyclic — both deny with ``INVALID_CHAIN`` (MMF §5.1).
+        (``parent_mandate_id`` set but no parent bound), when the resolved
+        parent's identity differs from the declared ``parent_mandate_id``,
+        when a parent object is attached with no declared parent identity,
+        or the chain is cyclic — all deny with ``INVALID_CHAIN`` (MMF §5.1).
         """
         out, node, seen = [], self, set()
         while node is not None:
@@ -318,7 +399,20 @@ class Mandate:
                 return out, "cyclic delegation chain"
             seen.add(id(node))
             out.append(node)
-            if node._parent is None and node.parent_mandate_id:
+            if node._parent is not None:
+                # The resolved object must BE the declared parent. v0.6 signs
+                # parent_mandate_id into the credential, so enforcement has to
+                # verify the object hierarchy actually embodies that identity:
+                # a substituted ancestor would let evaluation run under the
+                # wrong revocation status, budget state and restrictions.
+                if not node.parent_mandate_id:
+                    return out, "attached parent without declared parent identity"
+                if node._parent.mandate_id != node.parent_mandate_id:
+                    return out, (
+                        f"resolved parent identity {node._parent.mandate_id} does not "
+                        f"match declared parent {node.parent_mandate_id}"
+                    )
+            elif node.parent_mandate_id:
                 return out, f"parent mandate {node.parent_mandate_id} unresolvable"
             node = node._parent
         return out, None
@@ -350,6 +444,13 @@ class Decision:
     ``status`` is the transaction's lifecycle state (AUTHORIZED, SETTLED,
     VOIDED, DENIED or PENDING_CONFIRM) at the time of the call.
 
+    ``dispatchable`` distinguishes currently executable authority from
+    historical fact: a replayed decision reports what was originally
+    authorized, but a pre-v0.6 or chain-mismatched authorization is
+    historical-only and this flag is False. Callers never need to remember
+    the migration rules themselves; claim() enforces the same boundary
+    independently (MMF v0.6 migration rules).
+
     MMF v0.5 draft (clamp): ``amount`` is the **effective** amount — the
     amount authorized and reserved. When ``clamped`` is true the gate reduced
     an over-cap request to ``effective_cap``; ``requested_amount``,
@@ -368,6 +469,7 @@ class Decision:
     currency: str | None = None
     replayed: bool = False
     status: str = ""
+    dispatchable: bool = False
     clamped: bool = False
     requested_amount: int | None = None
     effective_amount: int | None = None
@@ -422,6 +524,43 @@ class EvidenceRecord:
     # the record, so the chain commits byte-for-byte to the artifact as
     # presented; "" on every other record, which serialise identically.
     artifact_digest: str = ""
+    # Destination-account draft: set on DECISION/REPLAY/CLAIM records for
+    # requests carrying complete destination context when the log holds a
+    # commitment key — the keyed HMAC commitment to the canonical
+    # destination identity, bound to this record's mandate and transaction
+    # identity. Hashed into the record like artifact_digest, so the chain
+    # itself commits to the destination: removal or substitution of the
+    # commitment invalidates the record hash, which is the whole point.
+    # "" on every other record, which serialise identically.
+    destination_commitment: str = ""
+
+    def __post_init__(self) -> None:
+        # Digest-valued canonical fields must be well-formed lowercase hex
+        # SHA-256 digests when present. Beyond catching corruption early, the
+        # format constraint is part of the canonical-ambiguity defense: the
+        # optional-field positions are only unambiguous because tagged and
+        # untagged appends cannot be length-crafted into one another.
+        for value, name in (
+            (self.artifact_digest, "artifact_digest"),
+            (self.destination_commitment, "destination_commitment"),
+        ):
+            if value and (
+                len(value) != 64
+                or not all(c in "0123456789abcdef" for c in value)
+            ):
+                raise ValueError(f"{name} must be a lowercase hex SHA-256 digest")
+        # Permitted combinations: each digest binds a specific record purpose.
+        # A REVALIDATED record is not a payment decision and carries no
+        # destination; a decision-shaped record carries no revalidation
+        # artifact. The exclusivity is a schema invariant, not a coincidence.
+        if self.artifact_digest and self.event != "REVALIDATED":
+            raise ValueError("artifact_digest is only valid on REVALIDATED records")
+        if self.destination_commitment and self.event not in ("DECISION", "REPLAY", "CLAIM"):
+            raise ValueError(
+                "destination_commitment is only valid on DECISION, REPLAY or CLAIM records"
+            )
+        if self.artifact_digest and self.destination_commitment:
+            raise ValueError("a record cannot carry both artifact and destination digests")
 
     @property
     def reason(self) -> str:
@@ -466,8 +605,20 @@ class EvidenceRecord:
         # so every existing record hash stays byte-identical.
         if self.clamped:
             fields += ["true", str(self.requested_amount), str(self.effective_cap)]
+        # Optional digest fields carry their field identity into the canonical
+        # form. Length-prefixing prevents delimiter collisions but not
+        # ambiguity between optional fields: two same-position digests would
+        # otherwise serialize identically whichever field supplied them, so a
+        # record could lose one commitment while keeping its hash. The domain
+        # tag makes the two positions structurally distinct — a tagged append
+        # is two fields, an untagged value can never collide with it because
+        # length-prefixes make the field count self-evident in the bytes.
+        # Both tags append only when their field is present, so records
+        # without either digest serialize exactly as before.
         if self.artifact_digest:
-            fields.append(self.artifact_digest)
+            fields += ["MMF-ARTIFACT-DIGEST-v1", self.artifact_digest]
+        if self.destination_commitment:
+            fields += ["MMF-DEST-COMMIT-v1", self.destination_commitment]
         fields.append(self.prev_hash)
         return lp_fields(*fields)
 

@@ -42,7 +42,15 @@ export class SQLiteStore implements StateStore {
       ["decided_at", "REAL NOT NULL DEFAULT 0"],
       ["refunded_amount", "INTEGER NOT NULL DEFAULT 0"],
       ["dispute_state", "TEXT NOT NULL DEFAULT ''"],
-    ] as const) {  // migrate a pre-0.5 store
+      ["merchant_category", "TEXT"],
+      ["merchant_geo", "TEXT"],
+      ["action_kind", "TEXT"],
+      ["destination_namespace", "TEXT"],
+      ["destination_account", "TEXT"],
+      ["identity_version", "INTEGER NOT NULL DEFAULT 0"],
+      ["credential_format", "TEXT"],
+      ["chain_digest", "TEXT"],
+    ] as const) {  // migrate a pre-0.5 / pre-v0.6 store
       if (!tcols.has(col)) this.conn.exec(`ALTER TABLE txs ADD COLUMN ${col} ${ddl}`);
     }
     this.conn.exec(
@@ -59,7 +67,9 @@ export class SQLiteStore implements StateStore {
       ["clamped", "INTEGER NOT NULL DEFAULT 0"],
       ["requested_amount", "INTEGER"],
       ["effective_cap", "INTEGER"],
-    ] as const) {  // migrate a pre-0.5 store
+      ["artifact_digest", "TEXT NOT NULL DEFAULT ''"],
+      ["destination_commitment", "TEXT NOT NULL DEFAULT ''"],
+    ] as const) {  // migrate a pre-0.5 / pre-v0.6 store
       if (!ecols.has(col)) this.conn.exec(`ALTER TABLE evidence ADD COLUMN ${col} ${ddl}`);
     }
   }
@@ -126,7 +136,9 @@ export class SQLiteStore implements StateStore {
       .prepare(
         "SELECT tx_id, mandate_id, payee, amount, currency, allowed, check_id, " +
           "status, clamped, requested_amount, effective_amount, effective_cap, " +
-          "decided_at, refunded_amount, dispute_state " +
+          "decided_at, refunded_amount, dispute_state, merchant_category, merchant_geo, " +
+          "action_kind, destination_namespace, destination_account, identity_version, " +
+          "credential_format, chain_digest " +
           "FROM txs WHERE tx_id = ?",
       )
       .get(txId) as Record<string, unknown> | undefined;
@@ -139,14 +151,19 @@ export class SQLiteStore implements StateStore {
       .prepare(
         "INSERT OR REPLACE INTO txs (tx_id, mandate_id, payee, amount, currency, " +
           "allowed, check_id, status, clamped, requested_amount, effective_amount, effective_cap, " +
-          "decided_at, refunded_amount, dispute_state) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "decided_at, refunded_amount, dispute_state, merchant_category, merchant_geo, " +
+          "action_kind, destination_namespace, destination_account, identity_version, " +
+          "credential_format, chain_digest) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         tx.txId, tx.mandateId, tx.payee, tx.amount, tx.currency,
         tx.allowed ? 1 : 0, tx.check, tx.status,
         tx.clamped ? 1 : 0, tx.requestedAmount, tx.effectiveAmount, tx.effectiveCap,
         tx.decidedAt, tx.refundedAmount, tx.disputeState,
+        tx.merchantCategory, tx.merchantGeo, tx.actionKind,
+        tx.destinationNamespace, tx.destinationAccount, tx.identityVersion,
+        tx.credentialFormat, tx.chainDigest,
       );
   }
 
@@ -164,7 +181,9 @@ export class SQLiteStore implements StateStore {
       .prepare(
         "SELECT tx_id, mandate_id, payee, amount, currency, allowed, check_id, " +
           "status, clamped, requested_amount, effective_amount, effective_cap, " +
-          "decided_at, refunded_amount, dispute_state " +
+          "decided_at, refunded_amount, dispute_state, merchant_category, merchant_geo, " +
+          "action_kind, destination_namespace, destination_account, identity_version, " +
+          "credential_format, chain_digest " +
           "FROM txs WHERE mandate_id = ? ORDER BY rowid",
       )
       .all(mandateId) as unknown as Array<Record<string, unknown>>;
@@ -184,8 +203,8 @@ export class SQLiteStore implements StateStore {
         "INSERT INTO evidence (event, tx_id, mandate_id, agent, payee, " +
           "amount, currency, allowed, check_id, status, ts, prev_hash, " +
           "hash, detail, reference, signature, clamped, requested_amount, " +
-          "effective_cap) " +
-          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+          "effective_cap, artifact_digest, destination_commitment) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       )
       .run(
         record.event, record.txId, record.mandateId, record.agent, record.payee,
@@ -193,6 +212,7 @@ export class SQLiteStore implements StateStore {
         record.status, record.timestamp, record.prevHash, record.hash,
         record.detail, record.reference, record.signature,
         record.clamped ? 1 : 0, record.requestedAmount, record.effectiveCap,
+        record.artifactDigest, record.destinationCommitment,
       );
   }
 
@@ -202,7 +222,7 @@ export class SQLiteStore implements StateStore {
       .prepare(
         "SELECT event, tx_id, mandate_id, agent, payee, amount, currency, " +
           "allowed, check_id, status, ts, prev_hash, detail, reference, signature, " +
-          "clamped, requested_amount, effective_cap " +
+          "clamped, requested_amount, effective_cap, artifact_digest, destination_commitment " +
           "FROM evidence ORDER BY seq",
       )
       .all() as unknown as Array<Record<string, unknown>>;
@@ -227,6 +247,8 @@ export class SQLiteStore implements StateStore {
           clamped: Boolean(r.clamped),
           requestedAmount: (r.requested_amount as number | null) ?? null,
           effectiveCap: (r.effective_cap as number | null) ?? null,
+          artifactDigest: (r.artifact_digest as string) || "",
+          destinationCommitment: (r.destination_commitment as string) || "",
         }),
     );
   }
@@ -249,5 +271,13 @@ function rowToTx(r: Record<string, unknown>): TxRecord {
     (r.decided_at as number) ?? 0,
     (r.refunded_amount as number) ?? 0,
     (r.dispute_state as string) ?? "",
+    (r.merchant_category as string | null) ?? null,
+    (r.merchant_geo as string | null) ?? null,
+    (r.action_kind as string | null) ?? null,
+    (r.destination_namespace as string | null) ?? null,
+    (r.destination_account as string | null) ?? null,
+    (r.identity_version as number) ?? 0,
+    (r.credential_format as string | null) ?? null,
+    (r.chain_digest as string | null) ?? null,
   );
 }

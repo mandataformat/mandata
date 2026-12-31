@@ -2,6 +2,7 @@
 
 import { createHash, randomUUID } from "node:crypto";
 
+import { expiryMsFrom, msFloor } from "./canon";
 import { canonicalNumber, lpFields } from "./canonical";
 import { ValueError } from "./errors";
 import { isMinorAmount } from "./money";
@@ -79,18 +80,15 @@ export class Bounds {
   // MMF intent-scope draft: the merchant envelope — rail merchant
   // categories (MCC strings) and ISO 3166 geo entries (a country "US"
   // covers its subdivisions "US-OR"). A declared scope makes the context
-  // mandatory: absent context fails closed (SCOPE_UNVERIFIED) or parks
-  // for confirmation when `confirmUnscoped` is set.
+  // mandatory: absent context fails closed (SCOPE_UNVERIFIED).
   readonly merchantCategories: readonly string[];
   readonly geoScope: readonly string[];
   // MMF confirm draft: soft thresholds that park a passed transaction
   // PENDING_CONFIRM instead of authorizing it. `confirmAbove` triggers on
   // the effective amount; `confirmNewPayee` on a payee the mandate has
-  // never authorized to; `confirmUnscoped` on a request omitting declared
-  // scope context. `confirmTtlSeconds` bounds the parked window.
+  // never authorized to; `confirmTtlSeconds` bounds the parked window.
   readonly confirmAbove: number | null;
   readonly confirmNewPayee: boolean;
-  readonly confirmUnscoped: boolean;
   readonly confirmTtlSeconds: number;
   // MMF confidence decay (draft): `confirmAbove` halves once per halflife
   // period since the last principal signal — a stale mandate parks more
@@ -100,6 +98,14 @@ export class Bounds {
   // MMF revalidation draft: stale mandates stop authorizing (and stop
   // dispatching claims) past this interval until revalidate() renews.
   readonly revalidateAfterDays: number | null;
+  // MMF action-scope (v0.6): the action vocabulary the mandate covers
+  // ("purchase", "refund", ...); empty means unrestricted, exactly like the
+  // payee allowlist.
+  readonly actionKinds: readonly string[];
+  // MMF destination binding (#107): permitted (payee, namespace, account)
+  // triples. Empty means unrestricted; a populated list binds dispatch to
+  // one of the enumerated endpoints.
+  readonly allowedDestinations: readonly [string, string, string][];
 
   constructor(init: {
     maxAmount: number;
@@ -114,10 +120,11 @@ export class Bounds {
     geoScope?: string[];
     confirmAbove?: number | null;
     confirmNewPayee?: boolean;
-    confirmUnscoped?: boolean;
     confirmTtlSeconds?: number;
     decayHalflifeDays?: number | null;
     revalidateAfterDays?: number | null;
+    actionKinds?: string[];
+    allowedDestinations?: [string, string, string][];
   }) {
     this.maxAmount = init.maxAmount;
     this.currency = init.currency ?? "GBP";
@@ -131,10 +138,11 @@ export class Bounds {
     this.geoScope = init.geoScope ?? [];
     this.confirmAbove = init.confirmAbove ?? null;
     this.confirmNewPayee = init.confirmNewPayee ?? false;
-    this.confirmUnscoped = init.confirmUnscoped ?? false;
     this.confirmTtlSeconds = init.confirmTtlSeconds ?? 86400;
     this.decayHalflifeDays = init.decayHalflifeDays ?? null;
     this.revalidateAfterDays = init.revalidateAfterDays ?? null;
+    this.actionKinds = init.actionKinds ?? [];
+    this.allowedDestinations = init.allowedDestinations ?? [];
 
     const errors: string[] = [];
     if (!isMinorAmount(this.maxAmount))
@@ -155,16 +163,23 @@ export class Bounds {
     for (const [name, list] of [
       ["merchant_categories", this.merchantCategories],
       ["geo_scope", this.geoScope],
+      ["action_kinds", this.actionKinds],
     ] as const) {
       if (!Array.isArray(list) || !list.every((v) => typeof v === "string" && v))
         errors.push(`${name} must be a list of non-empty strings`);
     }
+    if (
+      !Array.isArray(this.allowedDestinations) ||
+      !this.allowedDestinations.every(
+        (t) =>
+          Array.isArray(t) && t.length === 3 && t.every((v) => typeof v === "string" && v),
+      )
+    )
+      errors.push("allowed_destinations must be a list of non-empty [payee, namespace, account] triples");
     if (this.confirmAbove !== null && !isMinorAmount(this.confirmAbove))
       errors.push("confirm_above must be null or an integer > 0 in minor units");
     if (typeof this.confirmNewPayee !== "boolean")
       errors.push("confirm_new_payee must be a boolean");
-    if (typeof this.confirmUnscoped !== "boolean")
-      errors.push("confirm_unscoped must be a boolean");
     if (!Number.isInteger(this.confirmTtlSeconds) || this.confirmTtlSeconds < 1)
       errors.push("confirm_ttl_seconds must be an integer >= 1");
     if (
@@ -218,8 +233,20 @@ export class Mandate {
     return this.issuedAt + this.bounds.expiresInDays * 86400;
   }
 
+  /** The expiry boundary in canonical integer milliseconds: floored from
+   * exact issuance-plus-window arithmetic, the identical value the credential
+   * layer signs. One boundary definition across signing, verification and
+   * enforcement (MMF v0.6 timestamp rule). */
+  expiresAtMs(): number {
+    return expiryMsFrom(this.issuedAt, this.bounds.expiresInDays);
+  }
+
   isExpired(at?: number): boolean {
-    return (at ?? now()) > this.expiresAt;
+    // Exclusive expiry boundary with a floored verification clock, identical
+    // to Python: expired when floor(now_ms) >= expiry_ms. Flooring the clock
+    // can never accept beyond the floored expiry, and the exclusive boundary
+    // matches the credential validity window exactly.
+    return msFloor(at ?? now()) >= this.expiresAtMs();
   }
 
   /** This mandate followed by its resolved ancestors (leaf -> root). */
@@ -250,7 +277,22 @@ export class Mandate {
       if (seen.has(node)) return [out, "cyclic delegation chain"];
       seen.add(node);
       out.push(node);
-      if (node.parent === null && node.parentMandateId) {
+      if (node.parent !== null) {
+        // The resolved object must BE the declared parent. v0.6 signs
+        // parentMandateId into the credential, so enforcement has to verify
+        // the object hierarchy actually embodies that identity: a substituted
+        // ancestor would let evaluation run under the wrong revocation
+        // status, budget state and restrictions.
+        if (!node.parentMandateId) {
+          return [out, "attached parent without declared parent identity"];
+        }
+        if (node.parent.mandateId !== node.parentMandateId) {
+          return [
+            out,
+            `resolved parent identity ${node.parent.mandateId} does not match declared parent ${node.parentMandateId}`,
+          ];
+        }
+      } else if (node.parentMandateId) {
         return [out, `parent mandate ${node.parentMandateId} unresolvable`];
       }
       node = node.parent;
@@ -303,6 +345,12 @@ export class Decision {
   requestedAmount: number | null = null;
   effectiveAmount: number | null = null;
   effectiveCap: number | null = null;
+  /** Currently executable authority versus historical fact: a replayed
+   * decision reports what was originally authorized, but a pre-v0.6 or
+   * chain-mismatched authorization is historical-only and this flag is
+   * false. Callers never need to remember the migration rules themselves;
+   * claim() enforces the same boundary independently (MMF v0.6). */
+  dispatchable = false;
 
   constructor(init: Partial<Decision> & Pick<Decision, "allowed" | "reason" | "evidence">) {
     Object.assign(this, init);
@@ -344,6 +392,8 @@ export interface EvidenceRecordInit {
   clamped?: boolean;
   requestedAmount?: number | null;
   effectiveCap?: number | null;
+  artifactDigest?: string;
+  destinationCommitment?: string;
 }
 
 /**
@@ -376,6 +426,10 @@ export class EvidenceRecord {
   clamped: boolean;
   requestedAmount: number | null;
   effectiveCap: number | null;
+  /** Digest of the revalidation instrument on REVALIDATED records ("" absent). */
+  artifactDigest: string;
+  /** Keyed commitment to the destination identity; never raw values ("" absent). */
+  destinationCommitment: string;
 
   constructor(init: EvidenceRecordInit) {
     this.mandateId = init.mandateId;
@@ -396,7 +450,34 @@ export class EvidenceRecord {
     this.clamped = init.clamped ?? false;
     this.requestedAmount = init.requestedAmount ?? null;
     this.effectiveCap = init.effectiveCap ?? null;
+    this.artifactDigest = init.artifactDigest ?? "";
+    this.destinationCommitment = init.destinationCommitment ?? "";
+    for (const [name, value] of [
+      ["artifact_digest", this.artifactDigest],
+      ["destination_commitment", this.destinationCommitment],
+    ] as const) {
+      if (value && (value.length !== 64 || !/^[0-9a-f]+$/.test(value))) {
+        throw new ValueError(`${name} must be a lowercase hex SHA-256 digest`);
+      }
+    }
+    // Permitted combinations: each digest binds a specific record purpose.
+    // A REVALIDATED record is not a payment decision and carries no
+    // destination; a decision-shaped record carries no revalidation
+    // artifact. The exclusivity is a schema invariant, not a coincidence.
+    if (this.artifactDigest && this.event !== "REVALIDATED") {
+      throw new ValueError("artifact_digest is only valid on REVALIDATED records");
+    }
+    if (this.destinationCommitment && !["DECISION", "REPLAY", "CLAIM"].includes(this.event)) {
+      throw new ValueError(
+        "destination_commitment is only valid on DECISION, REPLAY or CLAIM records",
+      );
+    }
+    if (this.artifactDigest && this.destinationCommitment) {
+      throw new ValueError("a record cannot carry both artifact and destination digests");
+    }
   }
+
+
 
   /** Backward-compatible alias: advisory detail, falling back to the check ID. */
   get reason(): string {
@@ -435,6 +516,18 @@ export class EvidenceRecord {
     // so every existing record hash stays byte-identical.
     if (this.clamped) {
       fields.push("true", String(this.requestedAmount), String(this.effectiveCap));
+    }
+    // Optional digest fields carry their field identity into the canonical
+    // form: two same-position digests would otherwise serialize identically
+    // whichever field supplied them, so a record could lose one commitment
+    // while keeping its hash. The domain tag makes the positions
+    // structurally distinct. Both append only when present, so records
+    // without either digest serialize exactly as before.
+    if (this.artifactDigest) {
+      fields.push("MMF-ARTIFACT-DIGEST-v1", this.artifactDigest);
+    }
+    if (this.destinationCommitment) {
+      fields.push("MMF-DEST-COMMIT-v1", this.destinationCommitment);
     }
     fields.push(this.prevHash);
     return lpFields(...fields);

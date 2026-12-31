@@ -13,7 +13,9 @@ from mandata.models import EvidenceRecord, canonical_number
 
 
 def mk(**kw) -> Mandate:
-    return Mandate(principal="u", agent="a", bounds=Bounds(max_amount=100, **kw))
+    import time as _time
+    return Mandate(principal="u", agent="a", bounds=Bounds(max_amount=100, **kw),
+                   issued_at=float(int(_time.time()) - 60))
 
 
 # --- fail-safe defaults -------------------------------------------------------

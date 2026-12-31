@@ -44,7 +44,33 @@ INPUTS = {
         "budget_window_days": 30,
     },
 }
-BOUNDS_HASH = "e36b67c582352d6e1244eed5fa0f783a019959154f0cb15aca976cde9c6de2c1"
+def _live_mandate():
+    """The vector mandate under the MMF-CREDENTIAL-v1 canonical format (v0.6):
+    hash and expiry are derived, never hardcoded, so the generator cannot drift
+    from the canonical contract it encodes."""
+    import sys
+    sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
+    from mandata.models import Bounds, Mandate
+    b = INPUTS["bounds"]
+    return Mandate(
+        principal=INPUTS["principal"], agent=INPUTS["agent"],
+        bounds=Bounds(
+            max_amount=b["max_amount"], currency=b["currency"],
+            allowed_payees=b["allowed_payees"], expires_in_days=b["expires_in_days"],
+            velocity_limit=b["velocity_limit"], total_budget=b["total_budget"],
+            budget_window_days=b["budget_window_days"],
+        ),
+        mandate_id=INPUTS["mandate_id"], issued_at=INPUTS["issued_at"],
+    )
+
+
+def _derived():
+    from mandata.credentials import bounds_hash, expiry_ms
+    m = _live_mandate()
+    return bounds_hash(m), expiry_ms(m)
+
+
+BOUNDS_HASH, EXPIRES_AT_MS = None, None  # bound in main() before use
 
 
 def flip_first_byte(hexsig: str) -> str:
@@ -55,11 +81,13 @@ def flip_first_byte(hexsig: str) -> str:
 
 
 def main() -> None:
+    global BOUNDS_HASH, EXPIRES_AT_MS
+    BOUNDS_HASH, EXPIRES_AT_MS = _derived()
     ed_key = SigningKey(bytes.fromhex(ED_SEED_HEX))
     pq_pk, pq_sk = ML_DSA_87.key_derive(bytes.fromhex(PQ_SEED_HEX))
 
     payload = hybrid_payload(
-        INPUTS["mandate_id"], INPUTS["agent"], BOUNDS_HASH, INPUTS["expires_at"]
+        INPUTS["mandate_id"], INPUTS["agent"], BOUNDS_HASH, EXPIRES_AT_MS
     )
     ed_sig = ed_key.sign(payload).signature.hex()
     pq_sig = ML_DSA_87.sign(pq_sk, payload, ctx=CONTEXT_CREDENTIAL, deterministic=True).hex()
@@ -76,7 +104,7 @@ def main() -> None:
             "mandate_id": INPUTS["mandate_id"],
             "agent": INPUTS["agent"],
             "bounds_hash": BOUNDS_HASH,
-            "expires_at": INPUTS["expires_at"],
+            "expires_at_ms": EXPIRES_AT_MS,
         },
     }
 
@@ -87,8 +115,9 @@ def main() -> None:
     c01["note"] = (
         "First hybrid credential vector. Same mandate, agent, bounds_hash and Ed25519 seed as the "
         "frozen classic vector C01, so the only delta is the profile-prefixed payload and the added "
-        "ML-DSA-87 component. Payload per draft 3.2: lp_fields(profile, mandate_id, agent, "
-        "bounds_hash, expires_at). ML-DSA uses context 'MMF-PQ-1/credential' in deterministic "
+        "ML-DSA-87 component. Payload per draft 3.2 under the v0.6 canonical contract: named type-tagged "
+        "entries for profile, credential format, mandate_id, agent, bounds_hash and "
+        "integer-millisecond expiry. ML-DSA uses context 'MMF-PQ-1/credential' in deterministic "
         "test-vector mode (draft 3.5); production signing is hedged and signature bytes will differ, "
         "but MUST still verify. A conforming implementation MUST reproduce both public keys "
         "byte-for-byte from the seeds, MUST verify both signatures, and MUST reject when either "
@@ -145,7 +174,7 @@ def main() -> None:
     from mandata.credentials import _payload as classic_payload
 
     cpayload = classic_payload(
-        INPUTS["mandate_id"], INPUTS["agent"], BOUNDS_HASH, INPUTS["expires_at"]
+        INPUTS["mandate_id"], INPUTS["agent"], BOUNDS_HASH, EXPIRES_AT_MS
     )
     classic_sig = ed_key.sign(cpayload).signature.hex()
 
@@ -154,7 +183,7 @@ def main() -> None:
         "mandate_id": INPUTS["mandate_id"],
         "agent": INPUTS["agent"],
         "bounds_hash": BOUNDS_HASH,
-        "expires_at": INPUTS["expires_at"],
+        "expires_at_ms": EXPIRES_AT_MS,
         "signature": ed_sig,
         "public_key": ed_key.verify_key.encode().hex(),
         "pq_algorithm": "ML-DSA-87",
@@ -165,7 +194,7 @@ def main() -> None:
         "mandate_id": INPUTS["mandate_id"],
         "agent": INPUTS["agent"],
         "bounds_hash": BOUNDS_HASH,
-        "expires_at": INPUTS["expires_at"],
+        "expires_at_ms": EXPIRES_AT_MS,
         "signature": classic_sig,
         "public_key": ed_key.verify_key.encode().hex(),
     }
@@ -220,6 +249,15 @@ def main() -> None:
     edited = dict(hybrid_artifact)
     edited["profile"] = "MMF-CLASSIC-1"  # weaker profile declared on a hybrid artifact
 
+    fmt_absent = dict(hybrid_artifact)
+    fmt_absent["credential_format"] = ""
+
+    fmt_legacy = dict(hybrid_artifact)
+    fmt_legacy["credential_format"] = "MMF-CREDENTIAL-v0"
+
+    fmt_forward = dict(hybrid_artifact)
+    fmt_forward["credential_format"] = "MMF-CREDENTIAL-v99"
+
     policy_vectors = [
         policy_entry(
             "PQ-D01",
@@ -269,6 +307,31 @@ def main() -> None:
             "Coexistence control: the classic credential under the default (classic) requirement "
             "MUST verify as before — nothing changes for operators who do not opt in.",
             classic_artifact, "MMF-CLASSIC-1", True, "credential valid",
+        ),
+        policy_entry(
+            "PQ-F01",
+            "Format tampering, absent: the artifact is an otherwise fully valid hybrid credential "
+            "but carries an empty credential_format. Both signatures are genuine and untampered, so "
+            "only the format gate can reject it: the version constant is part of the cryptographic "
+            "contract, and a missing format fails closed before any cryptographic material is "
+            "examined (MMF v0.6 no-fallback rule).",
+            fmt_absent, "MMF-PQ-HYBRID-1", False, "unsupported credential format",
+        ),
+        policy_entry(
+            "PQ-F02",
+            "Format tampering, legacy downgrade: the artifact declares the pre-v0.6 marker "
+            "MMF-CREDENTIAL-v0. Genuine signatures cannot save it: a legacy declaration is "
+            "rejected outright, and there is no code path that retries verification under the "
+            "legacy format.",
+            fmt_legacy, "MMF-PQ-HYBRID-1", False, "unsupported credential format",
+        ),
+        policy_entry(
+            "PQ-F03",
+            "Format tampering, forward substitution: the artifact declares MMF-CREDENTIAL-v99, a "
+            "format the verifier does not know. Unknown or future formats fail closed exactly like "
+            "legacy ones; accepting them would let an attacker smuggle semantics the verifier "
+            "never agreed to.",
+            fmt_forward, "MMF-PQ-HYBRID-1", False, "unsupported credential format",
         ),
         policy_entry(
             "PQ-K01",

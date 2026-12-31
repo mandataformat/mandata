@@ -64,18 +64,87 @@ class TxRecord:
     # ("", "OPEN", "RESOLVED") for a settled transaction.
     refunded_amount: int = 0
     dispute_state: str = ""
+    # Evaluation context the decision was made under (MMF intent-scope
+    # draft). Part of request identity: a retry carrying different context
+    # is a different request, denied as TX_CONFLICT rather than replayed —
+    # the scope dimensions are meaningless if the description they
+    # constrained can be swapped after the fact. NULL/None means the
+    # request carried no such context; identity treats it as a value, so
+    # adding context on retry is a substitution too.
+    merchant_category: str | None = None
+    merchant_geo: str | None = None
+    # Operation kind the request carried (MMF operation-kind draft). Part of
+    # request identity for exactly the reason category and geo are: an
+    # authorization recorded for a transfer must not replay for, or dispatch
+    # as, an airtime purchase under the same tx_id.
+    action_kind: str | None = None
+    # Destination-account identity the request carried (MMF destination-
+    # account draft): the rail-resolved endpoint as a (namespace, account)
+    # pair, never an agent-supplied label. Part of request identity for
+    # exactly the reason the other context is: an authorization recorded
+    # for one destination must not replay for, or dispatch as, a payment
+    # to another under the same tx_id, including adding or removing the
+    # destination on retry.
+    destination_namespace: str | None = None
+    destination_account: str | None = None
+    # 0 = written before request identity covered scope context (a legacy
+    # migration row: NULL context is ambiguous between "the request carried
+    # none" and "context was never recorded"). 1 = written by identity-aware
+    # code covering merchant/geo/action-kind context, but predating the
+    # destination columns — NULL destination is exactly as ambiguous as any
+    # version-0 NULL. 2 = written by destination-aware code, NULL meaningfully
+    # means no context in every dimension. The distinctions are load-bearing
+    # at claim time only for scope-declaring chains; see enforce.claim().
+    identity_version: int = 2
+    # Credential provenance of the authorization (MMF v0.6): the canonical
+    # credential format the decision was verified under, "" when the decision
+    # was uncredentialed, None only in rows written before this column existed.
+    # None means unknown, and unknown is never dispatchable: a pre-upgrade
+    # authorization cannot be legitimized after the fact by the arrival of a
+    # corrected credential. ``chain_digest`` is the canonical digest of the
+    # full authority chain at decision time; dispatch re-verifies continuity
+    # so authority mutated and re-signed after the decision cannot carry the
+    # old authorization forward.
+    credential_format: str | None = None
+    chain_digest: str | None = None
 
     @property
     def authorized_amount(self) -> int | None:
         """The amount the rail instruction must carry (effective when clamped)."""
         return self.effective_amount if self.clamped else self.amount
 
-    def same_request(self, mandate_id: str, payee: str, amount, currency) -> bool:
-        return (self.mandate_id, self.payee, self.amount, self.currency) == (
+    def same_request(
+        self,
+        mandate_id: str,
+        payee: str,
+        amount,
+        currency,
+        merchant_category: str | None = None,
+        merchant_geo: str | None = None,
+        action_kind: str | None = None,
+        destination_namespace: str | None = None,
+        destination_account: str | None = None,
+    ) -> bool:
+        return (
+            self.mandate_id,
+            self.payee,
+            self.amount,
+            self.currency,
+            self.merchant_category,
+            self.merchant_geo,
+            self.action_kind,
+            self.destination_namespace,
+            self.destination_account,
+        ) == (
             mandate_id,
             payee,
             amount,
             currency,
+            merchant_category,
+            merchant_geo,
+            action_kind,
+            destination_namespace,
+            destination_account,
         )
 
 
@@ -248,6 +317,14 @@ class SQLiteStore:
             ("decided_at", "REAL NOT NULL DEFAULT 0"),
             ("refunded_amount", "INTEGER NOT NULL DEFAULT 0"),
             ("dispute_state", "TEXT NOT NULL DEFAULT ''"),
+            ("merchant_category", "TEXT"),
+            ("merchant_geo", "TEXT"),
+            ("action_kind", "TEXT"),
+            ("destination_namespace", "TEXT"),
+            ("destination_account", "TEXT"),
+            ("identity_version", "INTEGER NOT NULL DEFAULT 0"),
+            ("credential_format", "TEXT"),
+            ("chain_digest", "TEXT"),
         ):  # migrate a pre-0.5 store
             if col not in tcols:
                 self._conn.execute(f"ALTER TABLE txs ADD COLUMN {col} {ddl}")
@@ -271,6 +348,8 @@ class SQLiteStore:
                 self._conn.execute(f"ALTER TABLE evidence ADD COLUMN {col} {ddl}")
         if "artifact_digest" not in ecols:  # migrate a store predating signed revalidation
             self._conn.execute("ALTER TABLE evidence ADD COLUMN artifact_digest TEXT")
+        if "destination_commitment" not in ecols:  # migrate a store predating destination binding
+            self._conn.execute("ALTER TABLE evidence ADD COLUMN destination_commitment TEXT")
         self._lock = threading.RLock()
         self._depth = 0
 
@@ -335,7 +414,9 @@ class SQLiteStore:
             row = self._conn.execute(
                 "SELECT tx_id, mandate_id, payee, amount, currency, allowed, check_id, "
                 "status, clamped, requested_amount, effective_amount, effective_cap, "
-                "decided_at, refunded_amount, dispute_state "
+                "decided_at, refunded_amount, dispute_state, merchant_category, merchant_geo, "
+                "action_kind, destination_namespace, destination_account, "
+                "identity_version, credential_format, chain_digest "
                 "FROM txs WHERE tx_id = ?",
                 (tx_id,),
             ).fetchone()
@@ -343,7 +424,11 @@ class SQLiteStore:
             return None
         return TxRecord(*row[:5], bool(row[5]), row[6], row[7],
                         bool(row[8]), row[9], row[10], row[11],
-                        row[12], row[13], row[14] or "")
+                        row[12], row[13], row[14] or "",
+                        merchant_category=row[15], merchant_geo=row[16],
+                        action_kind=row[17], destination_namespace=row[18],
+                        destination_account=row[19], identity_version=row[20],
+                        credential_format=row[21], chain_digest=row[22])
 
     def put_tx(self, tx: TxRecord) -> None:
         with self._lock:
@@ -351,8 +436,10 @@ class SQLiteStore:
                 "INSERT OR REPLACE INTO txs "
                 "(tx_id, mandate_id, payee, amount, currency, allowed, check_id, "
                 "status, clamped, requested_amount, effective_amount, effective_cap, "
-                "decided_at, refunded_amount, dispute_state) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "decided_at, refunded_amount, dispute_state, merchant_category, merchant_geo, "
+                "action_kind, destination_namespace, destination_account, identity_version, "
+                "credential_format, chain_digest) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     tx.tx_id,
                     tx.mandate_id,
@@ -369,6 +456,14 @@ class SQLiteStore:
                     tx.decided_at,
                     tx.refunded_amount,
                     tx.dispute_state,
+                    tx.merchant_category,
+                    tx.merchant_geo,
+                    tx.action_kind,
+                    tx.destination_namespace,
+                    tx.destination_account,
+                    tx.identity_version,
+                    tx.credential_format,
+                    tx.chain_digest,
                 ),
             )
 
@@ -402,8 +497,8 @@ class SQLiteStore:
                 "INSERT INTO evidence (event, tx_id, mandate_id, agent, payee, "
                 "amount, currency, allowed, check_id, status, ts, prev_hash, "
                 "hash, detail, reference, signature, clamped, requested_amount, "
-                "effective_cap, artifact_digest) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "effective_cap, artifact_digest, destination_commitment) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     record.event,
                     record.tx_id,
@@ -425,6 +520,7 @@ class SQLiteStore:
                     record.requested_amount,
                     record.effective_cap,
                     record.artifact_digest or "",
+                    record.destination_commitment or "",
                 ),
             )
 
@@ -436,8 +532,8 @@ class SQLiteStore:
             rows = self._conn.execute(
                 "SELECT event, tx_id, mandate_id, agent, payee, amount, currency, "
                 "allowed, check_id, status, ts, prev_hash, detail, reference, signature, "
-                "clamped, requested_amount, effective_cap, artifact_digest "
-                "FROM evidence ORDER BY seq"
+                "clamped, requested_amount, effective_cap, artifact_digest, "
+                "destination_commitment FROM evidence ORDER BY seq"
             ).fetchall()
         return [
             EvidenceRecord(
@@ -460,6 +556,7 @@ class SQLiteStore:
                 requested_amount=r[16],
                 effective_cap=r[17],
                 artifact_digest=r[18] or "",
+                destination_commitment=r[19] or "",
             )
             for r in rows
         ]
