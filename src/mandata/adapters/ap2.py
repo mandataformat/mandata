@@ -30,6 +30,40 @@ def _minor(value, currency: str):
         return value
 
 
+def _resolve_key(details: dict, *keys: str):
+    """First present non-None key wins. Presence, not truthiness: an explicitly
+    empty collection is an explicit statement, not an invitation to consult a
+    fallback key, and distinguishing presence is what lets validation see the
+    raw value before any normalization touches it."""
+    for key in keys:
+        if key in details and details[key] is not None:
+            return details[key]
+    return None
+
+
+def _authority_collection(value, name: str) -> list:
+    """Validate an authority-bearing collection BEFORE conversion.
+
+    The naive ``list(value or [])`` pattern is a validation bypass twice
+    over: the ``or`` chain normalizes empty dicts and empty strings away
+    before anyone inspects their type (reading a malformed restriction as no
+    restriction), and ``list()`` on a non-empty string becomes a list of its
+    characters — so ``"US"`` would become ``["U", "S"]``, a restriction that
+    looks valid and means nothing the caller intended. Authority fields fail
+    loudly instead: only genuine sequences of non-empty strings pass;
+    anything else is a construction error.
+    """
+    if value is None:
+        return []
+    if not isinstance(value, (list, tuple)):
+        raise TypeError(
+            f"{name} must be a list of non-empty strings, got {type(value).__name__}"
+        )
+    if not all(isinstance(v, str) and v for v in value):
+        raise ValueError(f"{name} entries must be non-empty strings")
+    return list(value)
+
+
 def from_intent_mandate(intent: dict, principal: str, agent: str) -> Mandate:
     """Build a Mandate from an AP2 IntentMandate-style dict.
 
@@ -40,21 +74,26 @@ def from_intent_mandate(intent: dict, principal: str, agent: str) -> Mandate:
     details = intent.get("mandate_details") or intent
     currency = (details.get("currency") or "USD").upper()
     amount = details.get("max_amount") or details.get("amount_cap") or details.get("maxAmount")
-    payees = (
-        details.get("payees") or details.get("allowed_merchants") or details.get("merchants") or []
+    payees = _authority_collection(
+        _resolve_key(details, "payees", "allowed_merchants", "merchants"),
+        "payees",
     )
     days = details.get("expires_in_days") or details.get("validity_days") or 30
     bounds = Bounds(
         max_amount=_minor(amount, currency),
         currency=currency,
-        allowed_payees=list(payees),
+        allowed_payees=payees,
         expires_in_days=int(days),
         velocity_limit=int(details.get("velocity_limit") or 0),
         total_budget=_minor(details.get("total_budget"), currency),
-        merchant_categories=list(
-            details.get("merchant_categories") or details.get("mccs") or []
+        merchant_categories=_authority_collection(
+            _resolve_key(details, "merchant_categories", "mccs"),
+            "merchant_categories",
         ),
-        geo_scope=list(details.get("geo_scope") or details.get("countries") or []),
+        geo_scope=_authority_collection(
+            _resolve_key(details, "geo_scope", "countries"),
+            "geo_scope",
+        ),
         confirm_above=_minor(details.get("confirm_above"), currency),
         confirm_new_payee=bool(details.get("confirm_new_payee") or False),
         decay_halflife_days=(

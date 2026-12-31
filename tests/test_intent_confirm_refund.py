@@ -110,6 +110,19 @@ class TestConfirm:
         assert d.allowed and d.check == "CONFIRM" and d.status == PENDING_CONFIRM
         assert not d.binds("merchant", 60_000, "USD")
 
+    def test_parked_transactions_consume_budget(self):
+        """Financial invariant: a parked confirmation holds its reservation,
+        so parallel pending transactions cannot defeat the budget. The draft
+        text once claimed otherwise; the guarantee is the opposite."""
+        m = make(max_amount=1_000_000, confirm_above=100_000, total_budget=600_000,
+                 budget_window_days=30)
+        d1 = enforce(m, "merchant", 500_000, "USD", at=T0, tx_id="bp1")
+        assert d1.allowed and d1.check == "CONFIRM" and d1.status == PENDING_CONFIRM
+        d2 = enforce(m, "merchant", 500_000, "USD", at=T0 + 60, tx_id="bp2")
+        assert not d2.allowed and d2.check == "BUDGET", (
+            "the parked reservation must count: two parked 500k exceed the 600k budget"
+        )
+
     def test_under_threshold_authorizes(self):
         m = make(confirm_above=50_000)
         d = enforce(m, "merchant", 40_000, "USD", at=T0)

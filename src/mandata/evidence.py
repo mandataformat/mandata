@@ -94,6 +94,19 @@ class EvidenceLog:
         # Without it no commitments are written and exported evidence does
         # not bind destinations — a documented deployment deficiency, never
         # a silent fallback to unkeyed hashing.
+        if commitment_key is not None and (
+            not isinstance(commitment_key, bytes) or len(commitment_key) < 32
+        ):
+            # A weak key defeats the anti-enumeration purpose the key
+            # exists for: short or empty keys are brute-forceable, which
+            # is the same exposure as unkeyed hashing with extra steps.
+            # Generate with os.urandom(32) or stronger, store with the
+            # same care as the gate signing key.
+            raise ValueError(
+                "commitment_key must be at least 32 random bytes — "
+                "generate with os.urandom(32); a weak key defeats the "
+                "anti-enumeration protection it exists for"
+            )
         self.commitment_key = commitment_key
         if store is not None and hasattr(store, "evidence_records"):
             self.records = store.evidence_records()

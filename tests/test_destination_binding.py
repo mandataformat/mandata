@@ -479,6 +479,7 @@ def test_commitment_is_covered_by_the_chain_hash():
     or removing it invalidates the record's hash and breaks chain verification,
     exactly like altering any canonical field."""
     import dataclasses
+
     from mandata import EvidenceLog
     log = EvidenceLog(commitment_key=KEY)
     m = restricted()
@@ -523,6 +524,7 @@ def test_commitment_is_keyed_not_unkeyed_hash():
     impossible, so exported evidence does not disclose predictable account
     numbers to unauthorized holders."""
     import hashlib
+
     from mandata import destination_commitment
     c = destination_commitment(KEY, "m1", "tx-1", "ibrahim", NS, ACCT)
     for candidate in (
@@ -729,3 +731,135 @@ def test_genuine_empty_collection_is_unrestricted():
     assert not b.allowed_destinations
     b2 = Bounds(10_000_000, "NGN", allowed_destinations=[])
     assert not b2.allowed_destinations
+
+
+# --- Review round 3: canonicalization, disclosure, key lifecycle --------
+
+
+def test_cross_field_digest_move_is_schema_invalid():
+    """The review's exploit: moving the destination commitment into the
+    artifact position (or vice versa) must not be representable at all —
+    the schema makes each digest exclusive to its record purpose, and the
+    canonical form domain-tags each position so even a constructed
+    collision is impossible."""
+    import dataclasses
+
+    from mandata.models import EvidenceRecord
+    rec = EvidenceRecord(mandate_id="m", agent="a", payee="p", amount=1, allowed=True,
+                         check="WITHIN", timestamp=1.0, prev_hash="0" * 64, event="DECISION",
+                         tx_id="t", destination_commitment="a" * 64)
+    with pytest.raises(ValueError):
+        dataclasses.replace(rec, artifact_digest=rec.destination_commitment,
+                            destination_commitment="")
+    rev = EvidenceRecord(mandate_id="m", agent="a", payee="p", amount=1, allowed=True,
+                         check="REVALIDATED", timestamp=1.0, prev_hash="0" * 64,
+                         event="REVALIDATED", tx_id="t", artifact_digest="b" * 64)
+    with pytest.raises(ValueError):
+        dataclasses.replace(rev, destination_commitment="b" * 64)
+    with pytest.raises(ValueError):
+        dataclasses.replace(rev, destination_commitment="c" * 64, artifact_digest="")
+
+
+def test_digest_positions_are_domain_tagged():
+    """Even setting schema validation aside: the canonical bytes themselves
+    distinguish positions, so a tagged append can never collide with an
+    untagged value in either direction."""
+    from mandata.models import EvidenceRecord
+    rec = EvidenceRecord(mandate_id="m", agent="a", payee="p", amount=1, allowed=True,
+                         check="WITHIN", timestamp=1.0, prev_hash="0" * 64, event="DECISION",
+                         tx_id="t", destination_commitment="a" * 64)
+    assert "MMF-DEST-COMMIT-v1" in rec.canonical_payload()
+    bare = EvidenceRecord(mandate_id="m", agent="a", payee="p", amount=1, allowed=True,
+                          check="WITHIN", timestamp=1.0, prev_hash="0" * 64, event="DECISION",
+                          tx_id="t")
+    assert bare.canonical_payload() != rec.canonical_payload()
+    # a record without either digest serializes byte-identically to the
+    # pre-commitment form: no tags, no extra fields
+    assert "MMF-" not in bare.canonical_payload()
+
+
+def test_digest_format_validation():
+    from mandata.models import EvidenceRecord
+    base = {"mandate_id": "m", "agent": "a", "payee": "p", "amount": 1, "allowed": True,
+            "check": "WITHIN", "timestamp": 1.0, "prev_hash": "0" * 64, "event": "DECISION",
+            "tx_id": "t"}
+    for bad in ("nothex", "A" * 64, "a" * 63, "a" * 65, "g" * 64):
+        with pytest.raises(ValueError, match="destination_commitment"):
+            EvidenceRecord(**base, destination_commitment=bad)
+    EvidenceRecord(**base, destination_commitment="a" * 64)  # valid passes
+
+
+def test_denial_evidence_discloses_no_account():
+    """The confidentiality model must hold on failure paths, not only
+    successful ones: neither the proposed nor any authorized account appears
+    in denial evidence."""
+    from mandata import EvidenceLog
+    log = EvidenceLog(commitment_key=KEY)
+    m = restricted()
+    d = enforce(m, "ibrahim", 500000, "NGN", at=T0 + 60, tx_id="t-deny",
+                destination_namespace=NS, destination_account=ACCT2, evidence_log=log)
+    assert not d.allowed and d.check == "DESTINATION"
+    rec = _record_for(log, "t-deny", "DECISION")
+    assert ACCT not in rec.detail, "the authorized account must not leak"
+    assert ACCT2 not in rec.detail, "the proposed account must not leak"
+    assert ACCT not in d.reason and ACCT2 not in d.reason
+
+
+def test_rejected_claim_evidence_discloses_no_account():
+    from mandata import EvidenceLog
+    log = EvidenceLog(commitment_key=KEY)
+    m = restricted()
+    pay(m, "t-claimrej", evidence_log=log)
+    with pytest.raises(LifecycleError) as exc_info:
+        claim(m, "t-claimrej", "ibrahim", 500000, "NGN",
+              destination_namespace=NS, destination_account=ACCT2,
+              evidence_log=log, at=T0 + 200)
+    msg = str(exc_info.value)
+    assert ACCT not in msg, "the authorized account must not leak through the exception"
+    assert ACCT2 not in msg, "the attempted account must not leak through the exception"
+    rejected = [r for r in log.records if r.tx_id == "t-claimrej" and not r.allowed]
+    assert rejected, "the rejection must be evidenced"
+    for r in rejected:
+        assert ACCT not in r.detail and ACCT2 not in r.detail
+
+
+def test_commitment_key_validation():
+    from mandata import EvidenceLog
+    for bad in (b"", b"x" * 16, b"x" * 31):
+        with pytest.raises(ValueError, match="commitment_key"):
+            EvidenceLog(commitment_key=bad)
+    EvidenceLog(commitment_key=b"x" * 32)  # minimum length passes
+
+
+def test_changed_key_breaks_commitment_continuity():
+    """Documented draft behavior: key rotation is unsupported, so a changed key
+    between decision and claim produces different commitments — a visible
+    audit discontinuity, never silently matching evidence. Continuity
+    enforcement is #71/#83 design work."""
+    from mandata import EvidenceLog
+    key_a = b"a" * 32
+    key_b = b"b" * 32
+    m = restricted()
+    log_a = EvidenceLog(commitment_key=key_a)
+    pay(m, "t-keys", evidence_log=log_a)
+    d_rec = _record_for(log_a, "t-keys", "DECISION")
+    log_b = EvidenceLog(commitment_key=key_b)
+    claim(m, "t-keys", "ibrahim", 500000, "NGN",
+          destination_namespace=NS, destination_account=ACCT,
+          evidence_log=log_b, at=T0 + 200)
+    c_rec = _record_for(log_b, "t-keys", "CLAIM")
+    assert d_rec.destination_commitment != c_rec.destination_commitment
+
+
+def test_missing_key_at_claim_writes_no_commitment():
+    """Decision keyed, claim unkeyed: the claim record carries no commitment.
+    Absence is the explicit audit limitation, not a zero value."""
+    from mandata import EvidenceLog
+    m = restricted()
+    log_keyed = EvidenceLog(commitment_key=KEY)
+    pay(m, "t-nokey-claim", evidence_log=log_keyed)
+    log_plain = EvidenceLog()
+    claim(m, "t-nokey-claim", "ibrahim", 500000, "NGN",
+          destination_namespace=NS, destination_account=ACCT,
+          evidence_log=log_plain, at=T0 + 200)
+    assert not _record_for(log_plain, "t-nokey-claim", "CLAIM").destination_commitment

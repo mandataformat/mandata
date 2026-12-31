@@ -492,6 +492,34 @@ class EvidenceRecord:
     # "" on every other record, which serialise identically.
     destination_commitment: str = ""
 
+    def __post_init__(self) -> None:
+        # Digest-valued canonical fields must be well-formed lowercase hex
+        # SHA-256 digests when present. Beyond catching corruption early, the
+        # format constraint is part of the canonical-ambiguity defense: the
+        # optional-field positions are only unambiguous because tagged and
+        # untagged appends cannot be length-crafted into one another.
+        for value, name in (
+            (self.artifact_digest, "artifact_digest"),
+            (self.destination_commitment, "destination_commitment"),
+        ):
+            if value and (
+                len(value) != 64
+                or not all(c in "0123456789abcdef" for c in value)
+            ):
+                raise ValueError(f"{name} must be a lowercase hex SHA-256 digest")
+        # Permitted combinations: each digest binds a specific record purpose.
+        # A REVALIDATED record is not a payment decision and carries no
+        # destination; a decision-shaped record carries no revalidation
+        # artifact. The exclusivity is a schema invariant, not a coincidence.
+        if self.artifact_digest and self.event != "REVALIDATED":
+            raise ValueError("artifact_digest is only valid on REVALIDATED records")
+        if self.destination_commitment and self.event not in ("DECISION", "REPLAY", "CLAIM"):
+            raise ValueError(
+                "destination_commitment is only valid on DECISION, REPLAY or CLAIM records"
+            )
+        if self.artifact_digest and self.destination_commitment:
+            raise ValueError("a record cannot carry both artifact and destination digests")
+
     @property
     def reason(self) -> str:
         """Backward-compatible alias: advisory detail, falling back to the check ID."""
@@ -535,13 +563,20 @@ class EvidenceRecord:
         # so every existing record hash stays byte-identical.
         if self.clamped:
             fields += ["true", str(self.requested_amount), str(self.effective_cap)]
+        # Optional digest fields carry their field identity into the canonical
+        # form. Length-prefixing prevents delimiter collisions but not
+        # ambiguity between optional fields: two same-position digests would
+        # otherwise serialize identically whichever field supplied them, so a
+        # record could lose one commitment while keeping its hash. The domain
+        # tag makes the two positions structurally distinct — a tagged append
+        # is two fields, an untagged value can never collide with it because
+        # length-prefixes make the field count self-evident in the bytes.
+        # Both tags append only when their field is present, so records
+        # without either digest serialize exactly as before.
         if self.artifact_digest:
-            fields.append(self.artifact_digest)
-        # Destination-account draft: appended only when present, so records
-        # without the commitment serialize exactly as before and every
-        # existing chain and vector stays byte-identical.
+            fields += ["MMF-ARTIFACT-DIGEST-v1", self.artifact_digest]
         if self.destination_commitment:
-            fields.append(self.destination_commitment)
+            fields += ["MMF-DEST-COMMIT-v1", self.destination_commitment]
         fields.append(self.prev_hash)
         return lp_fields(*fields)
 

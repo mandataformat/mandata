@@ -73,9 +73,9 @@ def enforce(
     merchant_category: str | None = None,
     merchant_geo: str | None = None,
     action_kind: str | None = None,
+    context_hash: str | None = None,
     destination_namespace: str | None = None,
     destination_account: str | None = None,
-    context_hash: str | None = None,
 ) -> Decision:
     """Evaluate a proposed transaction against its mandate (MMF §5).
 
@@ -415,10 +415,16 @@ def claim(
             # the dispatch destination IS the payment endpoint, so a
             # mismatch here is money leaving for the wrong account.
             err = (
-                f"instruction context ({merchant_category!r}, {merchant_geo!r}, {action_kind!r}, "
-                f"{destination_namespace!r}, {destination_account!r}) does not bind to "
-                f"authorized transaction {tx_id} ({tx.merchant_category!r}, {tx.merchant_geo!r}, "
-                f"{tx.action_kind!r}, {tx.destination_namespace!r}, {tx.destination_account!r})"
+                # As with the DESTINATION denial: no raw endpoint values in
+                # either direction. This message would disclose not only the
+                # attempted account but the originally authorized one — the
+                # most sensitive value in the system — into evidence and
+                # logs. The check code carries the semantics; operational
+                # comparison of the two requests happens in protected
+                # channels, not here.
+                f"instruction context does not bind to authorized transaction {tx_id}: "
+                "the dispatch context must reproduce the authorized request exactly "
+                "(scope context and destination endpoint mismatch)"
             )
             cause = "BINDING"
         elif (
@@ -1422,10 +1428,14 @@ def _evaluate(
                 return (
                     False,
                     "DESTINATION",
-                    (
-                        f"destination ({destination_namespace!r}, {destination_account!r}) for payee "
-                        f"{payee!r} outside {_label(node, mandate)} permitted set"
-                    ),
+                    # No raw endpoint values in the detail: denial text flows
+                    # into evidence records, decision reasons and downstream
+                    # logging, and the keyed-commitment confidentiality model
+                    # is pointless if the rejection paths disclose what the
+                    # commitments protect. The check code carries the
+                    # semantics; operational diagnosis uses the protected
+                    # channels, not the evidence chain.
+                    f"destination for payee {payee!r} outside {_label(node, mandate)} permitted set",
                     None,
                     None,
                 )

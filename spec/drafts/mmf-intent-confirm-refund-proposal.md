@@ -73,8 +73,15 @@ triggers because those parked transactions are fully scoped: the
 envelope was proven at decision time.
 
 Semantics:
-- A CONFIRM decision reserves nothing; it produces `PENDING` evidence
-  (`DECISION CONFIRM` record) and is not claimable.
+- A CONFIRM decision HOLDS its reservation against every chain member
+  while parked — this is load-bearing, not a detail: without it, an
+  agent could park unlimited value in parallel pending transactions and
+  defeat the budget entirely. The reservation releases on reject(),
+  expiry auto-void or settlement-path resolution. The decision produces
+  `PENDING` evidence (`DECISION CONFIRM` record) and is not claimable
+  until confirmed. (An earlier revision of this paragraph said the
+  opposite; it was wrong about the implementation and about the
+  financial guarantee, which is the second of those that matters.)
 - `confirm(mandate, tx_id)` — principal acknowledgment — transitions the
   stored authorization to AUTHORIZED and appends `CONFIRMED` evidence
   naming the confirming principal.
@@ -540,16 +547,34 @@ the commitment invalidates the record hash exactly like any other
 canonical field tampering. Second, the mandate and transaction identity
 are inside the HMAC: a commitment valid for one transaction verifies
 against no other, so commitments cannot be transplanted between records,
-and repeated payments to the same account produce unlinkable commitments,
-while the same transaction's decision and claim records carry the
-identical value — the consistency property audit verifies. Third, the
-key exists because account numbers are low-entropy: an unkeyed hash
-would be enumerable by anyone holding exported evidence. Verification is
-independent but authorized — the principal or gate operator discloses
-the commitment key to auditors through the same channel that authorizes
-audit access. The field serializes conditionally, so records without it
-are byte-identical to pre-commitment records and every existing chain
-and vector is unaffected.
+and the commitment itself does not correlate repeated payments to the
+same account — parties without the key cannot use it to link transactions
+by endpoint. (The precision matters: transaction records remain linkable
+through everything else they contain; the commitment merely adds no
+account-correlation channel of its own.) The same transaction's decision
+and claim records carry the identical value — the consistency property
+audit verifies. Third, the key exists because account numbers are
+low-entropy: an unkeyed hash would be enumerable by anyone holding
+exported evidence. Verification is independent but authorized — the
+principal or gate operator discloses the commitment key to auditors
+through the same channel that authorizes audit access. The field
+serializes conditionally, so records without it are byte-identical to
+pre-commitment records and every existing chain and vector is unaffected.
+
+Two trust properties must be stated rather than assumed. An HMAC is
+symmetric: any party holding the commitment key can produce any
+commitment, so the commitment provides no non-repudiation against key
+holders — the evidence's independence derives from the gate signature
+and external anchoring trust model, not from the HMAC. And the key is
+deployment configuration with no rotation support in this draft: a
+changed key makes prior commitments unverifiable and produces visibly
+discontinuous evidence rather than silently matching evidence, which is
+the correct failure shape but an operational dead end for in-flight
+audit. Key versioning, rotation, scoped auditor access and continuity
+enforcement are #71/#83 follow-up design work. Keys must be generated
+with os.urandom(32) or stronger and protected like the gate signing key;
+the implementation rejects shorter keys because a weak key is the same
+exposure as unkeyed hashing with extra steps.
 
 **Audit limitation, stated explicitly.** A log without a configured key
 writes no commitment, and there is no fallback to unkeyed hashing. The
