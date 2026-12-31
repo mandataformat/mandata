@@ -1247,7 +1247,6 @@ export function revalidate(
   mandate: Mandate,
   opts: { evidenceLog?: EvidenceLog; at?: number; clock?: () => number } = {},
 ): void {
-  const at = opts.at ?? (opts.clock ?? now)();
   if (
     mandate.bounds.revalidateAfterDays === null &&
     mandate.bounds.decayHalflifeDays === null
@@ -1257,22 +1256,18 @@ export function revalidate(
         "revalidate_after_days nor decay_halflife_days",
     );
   }
-  const log = opts.evidenceLog ?? DEFAULT_LOG;
-  mandate.revalidatedAt = at;
-  log.append({
-    mandateId: mandate.mandateId,
-    agent: mandate.agent,
-    payee: "",
-    amount: null,
-    allowed: true,
-    check: "REVALIDATED",
-    timestamp: at,
-    detail: `mandate ${mandate.mandateId} revalidated by principal`,
-    txId: "",
-    event: "REVALIDATED",
-    currency: "",
-    status: "",
-  });
+  // Revalidation extends effective spending authority, so renewal must be
+  // an artifact signed by the principal, never a bare call: an
+  // unauthenticated renewal lets any holder of the mandate reference reset
+  // the revalidation clock and bypass the interval. Signed revalidation
+  // instructions are a Python-only draft capability in this release, so
+  // TypeScript fails closed: a mandate past its interval halts rather than
+  // renewing without authentication. Parity is tracked as a follow-up.
+  throw new LifecycleError(
+    "revalidation requires a principal-signed instruction, which is not " +
+      "implemented in the TypeScript gate in this release (Python-only draft " +
+      "capability); unsigned renewal is never permitted",
+  );
 }
 
 export interface PostSettlementOptions extends LifecycleOptions {

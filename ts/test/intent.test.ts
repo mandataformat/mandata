@@ -59,6 +59,14 @@ function buildMandate(spec: any): Mandate {
 const DECISION_KEYS = ["allowed", "check", "status", "replayed"];
 
 for (const v of INTENT) {
+  if ((v.requires ?? []).includes("signed-revalidation")) {
+    // Signed revalidation instructions are a Python-only draft capability
+    // in this release (MMF v0.6): the TypeScript gate fails closed rather
+    // than renewing authority without authentication, so the renewal
+    // vectors do not apply. The skip is explicit, never silent.
+    test.skip(`intent ${v.id}: ${v.desc} [requires signed-revalidation]`, () => {});
+    continue;
+  }
   test(`intent ${v.id}: ${v.desc}`, () => {
     const m = buildMandate(v.mandate);
     const log = new EvidenceLog();
@@ -138,3 +146,19 @@ for (const v of INTENT) {
     assert(log.verifyChain());
   });
 }
+
+test("unsigned revalidation fails closed in TypeScript", () => {
+  // Revalidation extends effective spending authority, so renewal must be a
+  // principal-signed artifact. The TypeScript gate has no signed-instruction
+  // support in this release and must never permit an unauthenticated renewal:
+  // the bare path throws rather than resetting the revalidation clock.
+  const m = new Mandate("u", "a", buildBounds({ max_amount: 1000, revalidate_after_days: 7 }), {
+    issuedAt: 0,
+  });
+  assert.throws(() => revalidate(m, { at: 1000 }), (e: unknown) => {
+    assert.ok(e instanceof LifecycleError);
+    assert.match((e as Error).message, /principal-signed instruction/);
+    return true;
+  });
+  assert.equal(m.revalidatedAt, null); // no state mutation
+});

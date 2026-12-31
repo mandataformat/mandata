@@ -343,6 +343,12 @@ def verify_checkpoint(checkpoint: Checkpoint, expected_pq_public_key: str) -> tu
     """Verify a checkpoint's PQ signature and key binding. Returns (ok, reason)."""
     if checkpoint.profile != PROFILE_HYBRID:
         return False, f"unknown signing profile {checkpoint.profile!r}"
+    if checkpoint.pq_algorithm != PQ_ALGORITHM:
+        # The algorithm field is outside the signed payload, so verification
+        # must not silently accept or ignore an unrecognized identifier:
+        # fail closed rather than let a foreign artifact ride on the single
+        # supported verification path (MMF v0.6 spec section 11).
+        return False, f"unsupported pq algorithm {checkpoint.pq_algorithm!r}"
     if checkpoint.pq_public_key != expected_pq_public_key:
         return False, "checkpoint signed by unexpected pq key"
     if not verify(

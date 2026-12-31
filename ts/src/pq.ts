@@ -388,6 +388,12 @@ export function signCheckpoint(headHash: string, recordCount: number, pqKey: Key
 /** Verify a checkpoint's PQ signature and key binding. Returns `[ok, reason]`. */
 export function verifyCheckpoint(checkpoint: Checkpoint, expectedPqPublicKey: string): [boolean, string] {
   if (checkpoint.profile !== PROFILE_HYBRID) return [false, `unknown signing profile '${checkpoint.profile}'`];
+  if (checkpoint.pqAlgorithm !== PQ_ALGORITHM) {
+    // The algorithm field is outside the signed payload, so verification
+    // must not silently accept or ignore an unrecognized identifier: fail
+    // closed (MMF v0.6 spec section 11).
+    return [false, `unsupported pq algorithm '${checkpoint.pqAlgorithm}'`];
+  }
   if (checkpoint.pqPublicKey !== expectedPqPublicKey) return [false, "checkpoint signed by unexpected pq key"];
   if (!verify(checkpoint.pqPublicKey, checkpoint.payload(), checkpoint.pqSignature, CONTEXT_CHECKPOINT)) {
     return [false, "invalid ml-dsa signature"];
