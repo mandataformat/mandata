@@ -1,0 +1,408 @@
+{
+ "format": "mmf-expiry-vectors-1",
+ "notes": [
+  "MMF v0.6 expiry boundary semantics, exact and shared across implementations.",
+  "The boundary is exclusive integer milliseconds: expired when floor(now_ms) >= expiry_ms.",
+  "Fractional probe timestamps use exactly representable binary fractions so no decimal-to-double conversion noise enters the expectation: 87399.998046875 is 87399 + 1020/1024 s = exactly 87399998.046875 ms, and 87400.9990234375 is 87400 + 1023/1024 s = exactly 87400999.0234375 ms.",
+  "integer issuance 1000.0 with a one-day window expires at exactly 87400000 ms (87400.0 s); fractional issuance 1000.9995 expires at floor(1000999.5 + 86400000) = 87400999 ms.",
+  "credentialed vectors present a genuine harness-issued credential (fixed test-only key) over the same mandate; the credential validity window derives from the same timestamps, so at the exact boundary the credential fails first in check precedence.",
+  "chain vectors delegate level by level and enforce at the leaf; chain-wide expiry means the earliest ancestor boundary governs dispatch."
+ ],
+ "vectors": [
+  {
+   "id": "EXP01",
+   "desc": "immediately before expiry the evaluation is allowed (uncredentialed, integer issuance)",
+   "mandate": {
+    "issued_at": 1000.0,
+    "bounds": {
+     "max_amount": 10000,
+     "expires_in_days": 1
+    }
+   },
+   "steps": [
+    {
+     "tx": {
+      "payee": "x",
+      "amount": 500,
+      "currency": "GBP",
+      "at": 87399.998046875,
+      "tx_id": "t1"
+     },
+     "expect": {
+      "allowed": true,
+      "check": "WITHIN",
+      "status": "AUTHORIZED"
+     }
+    }
+   ],
+   "events": [
+    "DECISION"
+   ]
+  },
+  {
+   "id": "EXP02",
+   "desc": "exactly at expiry the evaluation denies EXPIRED (exclusive boundary)",
+   "mandate": {
+    "issued_at": 1000.0,
+    "bounds": {
+     "max_amount": 10000,
+     "expires_in_days": 1
+    }
+   },
+   "steps": [
+    {
+     "tx": {
+      "payee": "x",
+      "amount": 500,
+      "currency": "GBP",
+      "at": 87400.0,
+      "tx_id": "t1"
+     },
+     "expect": {
+      "allowed": false,
+      "check": "EXPIRED",
+      "status": "DENIED"
+     }
+    }
+   ],
+   "events": [
+    "DECISION"
+   ]
+  },
+  {
+   "id": "EXP03",
+   "desc": "immediately after expiry denies EXPIRED",
+   "mandate": {
+    "issued_at": 1000.0,
+    "bounds": {
+     "max_amount": 10000,
+     "expires_in_days": 1
+    }
+   },
+   "steps": [
+    {
+     "tx": {
+      "payee": "x",
+      "amount": 500,
+      "currency": "GBP",
+      "at": 87400.5,
+      "tx_id": "t1"
+     },
+     "expect": {
+      "allowed": false,
+      "check": "EXPIRED",
+      "status": "DENIED"
+     }
+    }
+   ],
+   "events": [
+    "DECISION"
+   ]
+  },
+  {
+   "id": "EXP04",
+   "desc": "fractional-second issuance: one representable instant before the floored expiry boundary is still valid",
+   "mandate": {
+    "issued_at": 1000.9995,
+    "bounds": {
+     "max_amount": 10000,
+     "expires_in_days": 1
+    }
+   },
+   "steps": [
+    {
+     "tx": {
+      "payee": "x",
+      "amount": 500,
+      "currency": "GBP",
+      "at": 87400.998046875,
+      "tx_id": "t1"
+     },
+     "expect": {
+      "allowed": true,
+      "check": "WITHIN",
+      "status": "AUTHORIZED"
+     }
+    }
+   ],
+   "events": [
+    "DECISION"
+   ]
+  },
+  {
+   "id": "EXP05",
+   "desc": "fractional-second issuance: the first representable instant whose floor reaches the expiry boundary denies",
+   "mandate": {
+    "issued_at": 1000.9995,
+    "bounds": {
+     "max_amount": 10000,
+     "expires_in_days": 1
+    }
+   },
+   "steps": [
+    {
+     "tx": {
+      "payee": "x",
+      "amount": 500,
+      "currency": "GBP",
+      "at": 87400.9990234375,
+      "tx_id": "t1"
+     },
+     "expect": {
+      "allowed": false,
+      "check": "EXPIRED",
+      "status": "DENIED"
+     }
+    }
+   ],
+   "events": [
+    "DECISION"
+   ]
+  },
+  {
+   "id": "EXP06",
+   "desc": "authorize before expiry, claim exactly at expiry: dispatch refuses CLAIM:EXPIRED",
+   "mandate": {
+    "issued_at": 1000.0,
+    "bounds": {
+     "max_amount": 10000,
+     "expires_in_days": 1
+    }
+   },
+   "steps": [
+    {
+     "tx": {
+      "payee": "x",
+      "amount": 500,
+      "currency": "GBP",
+      "at": 2000.0,
+      "tx_id": "t1"
+     },
+     "expect": {
+      "allowed": true,
+      "check": "WITHIN",
+      "status": "AUTHORIZED"
+     }
+    },
+    {
+     "claim": {
+      "tx_id": "t1",
+      "payee": "x",
+      "amount": 500,
+      "currency": "GBP"
+     },
+     "at": 87400.0,
+     "expect": {
+      "error": true,
+      "check": "CLAIM:EXPIRED"
+     }
+    }
+   ],
+   "events": [
+    "DECISION",
+    "REJECTED"
+   ]
+  },
+  {
+   "id": "EXP07",
+   "desc": "authorize before expiry, claim before expiry: control, dispatch proceeds",
+   "mandate": {
+    "issued_at": 1000.0,
+    "bounds": {
+     "max_amount": 10000,
+     "expires_in_days": 1
+    }
+   },
+   "steps": [
+    {
+     "tx": {
+      "payee": "x",
+      "amount": 500,
+      "currency": "GBP",
+      "at": 2000.0,
+      "tx_id": "t1"
+     },
+     "expect": {
+      "allowed": true,
+      "check": "WITHIN",
+      "status": "AUTHORIZED"
+     }
+    },
+    {
+     "claim": {
+      "tx_id": "t1",
+      "payee": "x",
+      "amount": 500,
+      "currency": "GBP"
+     },
+     "at": 87399.998046875,
+     "expect": {
+      "status": "CLAIMED"
+     }
+    }
+   ],
+   "events": [
+    "DECISION",
+    "CLAIM"
+   ]
+  },
+  {
+   "id": "EXP08",
+   "desc": "credentialed: one instant before expiry the genuine credential and mandate both admit",
+   "mandate": {
+    "issued_at": 1000.0,
+    "bounds": {
+     "max_amount": 10000,
+     "expires_in_days": 1
+    },
+    "credential": true
+   },
+   "steps": [
+    {
+     "tx": {
+      "payee": "x",
+      "amount": 500,
+      "currency": "GBP",
+      "at": 87399.998046875,
+      "tx_id": "t1"
+     },
+     "expect": {
+      "allowed": true,
+      "check": "WITHIN",
+      "status": "AUTHORIZED"
+     }
+    }
+   ],
+   "events": [
+    "DECISION"
+   ]
+  },
+  {
+   "id": "EXP09",
+   "desc": "credentialed at the exact boundary: the credential validity window fails first in check precedence",
+   "mandate": {
+    "issued_at": 1000.0,
+    "bounds": {
+     "max_amount": 10000,
+     "expires_in_days": 1
+    },
+    "credential": true
+   },
+   "steps": [
+    {
+     "tx": {
+      "payee": "x",
+      "amount": 500,
+      "currency": "GBP",
+      "at": 87400.0,
+      "tx_id": "t1"
+     },
+     "expect": {
+      "allowed": false,
+      "check": "CREDENTIAL",
+      "status": "DENIED"
+     }
+    }
+   ],
+   "events": [
+    "DECISION"
+   ]
+  },
+  {
+   "id": "EXP10",
+   "desc": "ancestor expiry during dispatch: the leaf is within its own window but the root has expired, so dispatch refuses",
+   "chain": [
+    {
+     "agent": "root",
+     "issued_at": 1000.0,
+     "bounds": {
+      "max_amount": 10000,
+      "expires_in_days": 1
+     }
+    },
+    {
+     "agent": "leaf",
+     "issued_at": 2000.0,
+     "bounds": {
+      "max_amount": 5000,
+      "expires_in_days": 1
+     }
+    }
+   ],
+   "steps": [
+    {
+     "tx": {
+      "payee": "x",
+      "amount": 500,
+      "currency": "GBP",
+      "at": 2100.0,
+      "tx_id": "t1"
+     },
+     "expect": {
+      "allowed": true,
+      "check": "WITHIN",
+      "status": "AUTHORIZED"
+     }
+    },
+    {
+     "claim": {
+      "tx_id": "t1",
+      "payee": "x",
+      "amount": 500,
+      "currency": "GBP"
+     },
+     "at": 87500.0,
+     "expect": {
+      "error": true,
+      "check": "CLAIM:EXPIRED"
+     }
+    }
+   ],
+   "events": [
+    "DECISION",
+    "REJECTED"
+   ]
+  },
+  {
+   "id": "EXP11",
+   "desc": "ancestor expiry governs evaluation too: leaf evaluation after the root boundary denies EXPIRED even inside the leaf window",
+   "chain": [
+    {
+     "agent": "root",
+     "issued_at": 1000.0,
+     "bounds": {
+      "max_amount": 10000,
+      "expires_in_days": 1
+     }
+    },
+    {
+     "agent": "leaf",
+     "issued_at": 2000.0,
+     "bounds": {
+      "max_amount": 5000,
+      "expires_in_days": 1
+     }
+    }
+   ],
+   "steps": [
+    {
+     "tx": {
+      "payee": "x",
+      "amount": 500,
+      "currency": "GBP",
+      "at": 87500.0,
+      "tx_id": "t1"
+     },
+     "expect": {
+      "allowed": false,
+      "check": "EXPIRED",
+      "status": "DENIED"
+     }
+    }
+   ],
+   "events": [
+    "DECISION"
+   ]
+  }
+ ]
+}

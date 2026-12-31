@@ -23,15 +23,22 @@ import {
   canonicalNumber,
   claim,
   credentialPayload,
+  canonicalMandateBytes,
+  expiryMs,
+  issueCredential,
   delegate,
   enforce,
   lpFields,
   privateKeyFromSeedHex,
   publicKeyHex,
+  chainDigest,
+  confirm,
   settle,
   signHex,
   verifyCredential,
   void_,
+  CREDENTIAL_FORMAT,
+  TxRecord,
   type Mandate as MandateT,
   type RevocationRegistry,
 } from "../src/index";
@@ -44,6 +51,8 @@ const loadDraft = (name: string) => JSON.parse(readFileSync(path.join(DRAFT, nam
 const CORE = load("core.json").vectors;
 const DELEGATION = load("delegation.json").vectors;
 const LIFECYCLE = load("lifecycle.json").vectors;
+const MIGRATION = load("migration.json").vectors;
+const EXPIRY = load("expiry.json").vectors;
 const EVIDENCE = [...load("evidence.json").vectors, ...loadDraft("clamp-evidence.json").vectors];
 const CREDENTIAL: any[] = [...load("credential.json"), ...loadDraft("clamp-credential.json").vectors];
 // MMF v0.5 draft vectors — this gate implements clamp, so every one MUST pass.
@@ -104,14 +113,121 @@ function amountOf(tx: any): number {
   return JSON.parse(raw);
 }
 
-function run(m: MandateT, tx: any, log: EvidenceLog, registry?: RevocationRegistry) {
+function run(m: MandateT, tx: any, log: EvidenceLog, registry?: RevocationRegistry, cred?: any) {
   return enforce(m, tx.payee, amountOf(tx), {
     currency: tx.currency ?? null,
     at: tx.at,
     evidenceLog: log,
     registry,
     txId: tx.tx_id,
+    ...cred,
   });
+}
+
+/**
+ * The enforcement target of a step-sequenced vector: a single mandate, or
+ * the leaf of a delegation chain built by successive delegate() calls, plus
+ * credential options when the vector asks for genuine credentialed
+ * evaluation. The harness seed is fixed and test-only; signatures need no
+ * cross-language byte equality because each language issues and verifies
+ * its own credential over the identical mandate definition.
+ */
+function buildTarget(v: any): { leaf: MandateT; cred: any } {
+  const one = (spec: any, parent?: MandateT): MandateT => {
+    let m: MandateT;
+    if (parent === undefined) {
+      m = buildMandate(spec);
+    } else {
+      m = delegate(parent, spec.agent ?? "sub", buildBounds(spec.bounds ?? {}), spec.issued_at ?? parent.issuedAt);
+      if (spec.mandate_id !== undefined) m.mandateId = spec.mandate_id;
+    }
+    if (spec.revoked) m.revoke();
+    return m;
+  };
+  const chainSpecs = v.chain;
+  let leaf: MandateT;
+  let leafSpec: any;
+  if (chainSpecs) {
+    let parent: MandateT | undefined;
+    for (const spec of chainSpecs) {
+      leaf = one(spec, parent);
+      parent = leaf!;
+    }
+    leafSpec = chainSpecs[chainSpecs.length - 1];
+  } else {
+    leaf = one(v.mandate);
+    leafSpec = v.mandate;
+  }
+  const cred: any = {};
+  if (leafSpec.credential) {
+    const seedHex = "02".repeat(32);
+    cred.credential = issueCredential(leaf!, seedHex);
+    cred.principalKey = publicKeyHex(privateKeyFromSeedHex(seedHex));
+  }
+  return { leaf: leaf!, cred };
+}
+
+function assertTransition(step: any, expect: any, v: any, m: MandateT, log: EvidenceLog, registry: any) {
+  const before = log.records.length;
+  try {
+    let tx;
+    if ("claim" in step) {
+      const c = step.claim;
+      tx = claim(m, c.tx_id, c.payee, c.amount, c.currency, {
+        evidenceLog: log,
+        at: step.at,
+        registry,
+      });
+    } else if ("confirm" in step) {
+      tx = confirm(m, step.confirm, { evidenceLog: log, at: step.at });
+    } else if ("settle" in step) {
+      tx = settle(m, step.settle, { evidenceLog: log, at: step.at });
+    } else {
+      tx = void_(m, step.void, {
+        evidenceLog: log,
+        at: step.at,
+        cancellation: step.cancellation,
+      });
+    }
+    assert.ok(!expect.error, `${v.id}: expected rejection`);
+    assert.equal(tx.status, expect.status);
+  } catch (e) {
+    assert.ok(e instanceof LifecycleError, `${v.id}: unexpected error ${e}`);
+    assert.ok(expect.error, `${v.id}: unexpected rejection`);
+    assert.equal(log.records.length, before + 1);
+    const rec = log.records.at(-1)!;
+    assert.equal(rec.event, "REJECTED");
+    if ("check" in expect) assert.equal(rec.check, expect.check);
+  }
+}
+
+/**
+ * The shared step-sequence runner behind the migration and expiry corpora
+ * (spec/vectors/migration.json, spec/vectors/expiry.json), consumed
+ * identically by Python.
+ */
+function runStepVectors(v: any): void {
+  const { leaf: m, cred } = buildTarget(v);
+  const registry = buildRegistry(v.registry);
+  const log = new EvidenceLog();
+  for (const step of v.steps) {
+    if ("inject" in step) {
+      injectRow(m, step.inject);
+      continue;
+    }
+    const expect = step.expect;
+    if ("tx" in step) {
+      const d = run(m, step.tx, log, registry, cred);
+      assertDecision(d, expect, v.id);
+      continue;
+    }
+    assertTransition(step, expect, v, m, log, registry);
+  }
+  assert.deepEqual(
+    log.records.map((r) => r.event),
+    v.events,
+  );
+  assert.ok(log.verifyChain());
 }
 
 const FIELD: Record<string, string> = {
@@ -135,6 +251,7 @@ const decisionGot = (d: any): Record<string, unknown> => ({
   check: d.check,
   replayed: d.replayed,
   status: d.status,
+  dispatchable: d.dispatchable,
   clamped: d.clamped,
   requestedAmount: d.requestedAmount,
   effectiveAmount: d.effectiveAmount,
@@ -289,6 +406,52 @@ for (const v of LIFECYCLE) {
   });
 }
 
+/**
+ * Write a raw ledger row simulating pre-upgrade or crafted state
+ * (spec/vectors/migration.json): legacy = NULL format and digest;
+ * unsupported = format MMF-CREDENTIAL-v0 with the valid chain digest;
+ * mismatch = format MMF-CREDENTIAL-v1 with a zero digest; valid = correct
+ * format and digest. Rows carry identity_version 2 to isolate the
+ * provenance dimension.
+ */
+function injectRow(m: MandateT, row: any): void {
+  const [chain, err] = m.resolveChain();
+  assert.equal(err, null);
+  const digest = chainDigest(chain);
+  let fmt: string | null;
+  let dg: string | null;
+  if (row.provenance === "legacy") {
+    fmt = null;
+    dg = null;
+  } else if (row.provenance === "unsupported") {
+    fmt = "MMF-CREDENTIAL-v0";
+    dg = digest;
+  } else if (row.provenance === "mismatch") {
+    fmt = CREDENTIAL_FORMAT;
+    dg = "0".repeat(64);
+  } else {
+    fmt = row.credentialed ? CREDENTIAL_FORMAT : "";
+    dg = digest;
+  }
+  m.state.putTx(new TxRecord(
+    row.tx_id, m.mandateId, row.payee, row.amount, row.currency,
+    row.allowed, row.check, row.status,
+    false, null, null, null,
+    0, 0, "",
+    null, null, null, null, null,
+    row.identity_version ?? 2,
+    fmt, dg,
+  ));
+}
+
+for (const v of MIGRATION) {
+  test(`migration ${v.id}: ${v.desc}`, () => runStepVectors(v));
+}
+
+for (const v of EXPIRY) {
+  test(`expiry ${v.id}: ${v.desc}`, () => runStepVectors(v));
+}
+
 for (const v of EVIDENCE) {
   test(`evidence ${v.id}: ${v.desc}`, () => {
     // Canonical serialization + SHA-256 must match byte-for-byte (MMF §5.2).
@@ -312,6 +475,8 @@ for (const v of EVIDENCE) {
         clamped: r.clamped,
         requestedAmount: r.requested_amount,
         effectiveCap: r.effective_cap,
+        artifactDigest: r.artifact_digest,
+        destinationCommitment: r.destination_commitment,
       });
       assert.equal(rec.canonicalPayload(), v.expect[i].payload, `${v.id}: payload`);
       assert.equal(rec.hash, v.expect[i].hash, `${v.id}: hash`);
@@ -322,20 +487,21 @@ for (const v of EVIDENCE) {
 }
 
 for (const v of CREDENTIAL) {
-  test(`credential ${v.id}: ${v.desc}`, () => {
-    // Golden credential vectors: canonical bytes, bounds_hash and the
-    // deterministic Ed25519 signature must reproduce exactly for C01, and
-    // every negative credential (C02+) MUST fail verification (MMF §7).
+  test(`credential ${v.id}: ${v.desc ?? v.kind}`, () => {
+    // MMF v0.6 credential vectors: canonical mandate bytes, payload bytes and
+    // the deterministic Ed25519 signature reproduce exactly for C01; every
+    // negative credential (C02+) MUST fail verification with the pinned
+    // outcome. The v0.5 form of these vectors is archived and must fail here.
     const i = v.inputs ?? v.mandate_inputs;
     const b = i.bounds;
     const bounds = new Bounds({
       maxAmount: b.max_amount,
       currency: b.currency,
-      allowedPayees: b.allowed_payees,
-      expiresInDays: b.expires_in_days,
-      velocityLimit: b.velocity_limit,
-      totalBudget: b.total_budget,
-      budgetWindowDays: b.budget_window_days,
+      allowedPayees: b.allowed_payees ?? [],
+      expiresInDays: b.expires_in_days ?? 30,
+      velocityLimit: b.velocity_limit ?? 0,
+      totalBudget: b.total_budget ?? null,
+      budgetWindowDays: b.budget_window_days ?? 30,
       clamp: b.clamp ?? false,
     });
     const m = new Mandate(i.principal, i.agent, bounds, {
@@ -344,22 +510,6 @@ for (const v of CREDENTIAL) {
     });
     m.parentMandateId = i.parent_mandate_id || null;
 
-    const boundsPayload = Buffer.from(
-      lpFields(
-        m.principal,
-        canonicalNumber(m.issuedAt),
-        m.parentMandateId ?? "",
-        String(bounds.maxAmount),
-        bounds.currency,
-        [...bounds.allowedPayees].sort().join(","),
-        String(bounds.expiresInDays),
-        String(bounds.velocityLimit),
-        bounds.totalBudget === null ? "" : String(bounds.totalBudget),
-        String(bounds.budgetWindowDays),
-        ...(bounds.clamp ? ["true"] : []),
-      ),
-      "utf8",
-    );
     const exp = v.expected;
     if ("credential" in v) {
       // negative vectors: verification MUST fail as specified
@@ -368,21 +518,29 @@ for (const v of CREDENTIAL) {
         mandateId: c.mandate_id,
         agent: c.agent,
         boundsHash: c.bounds_hash,
-        expiresAt: c.expires_at,
+        expiresAtMs: c.expires_at_ms,
         signature: c.signature,
         publicKey: c.public_key,
+        ...(c.credential_format !== undefined ? { credentialFormat: c.credential_format } : {}),
       });
+      // the conformance contract: verification inside the validity window
+      // (issued_at + 100s is deep inside for a 30-day mandate)
       const [ok] = verifyCredential(cred, m, v.principal_public_key_hex, m.issuedAt + 100);
       assert.equal(ok, exp.valid, `${v.id}: expected valid=${exp.valid}`);
       return;
     }
-    assert.equal(boundsPayload.toString("hex"), exp.bounds_payload_hex);
-    assert.equal(boundsHash(m), exp.bounds_hash);
-    const payload = credentialPayload(m.mandateId, m.agent, exp.bounds_hash, m.expiresAt);
-    assert.equal(payload.toString("hex"), exp.payload_hex);
+    assert.equal(
+      canonicalMandateBytes(m).toString("hex"),
+      exp.canonical_mandate_hex,
+      `${v.id}: canonical mandate bytes diverge`,
+    );
+    assert.equal(boundsHash(m), exp.bounds_hash, `${v.id}: bounds hash diverges`);
+    assert.equal(expiryMs(m), exp.expires_at_ms, `${v.id}: expiry derivation diverges`);
+    const payload = credentialPayload(m.mandateId, m.agent, exp.bounds_hash, exp.expires_at_ms);
+    assert.equal(payload.toString("hex"), exp.payload_hex, `${v.id}: payload bytes diverge`);
     const sk = privateKeyFromSeedHex(v.seed_hex);
     assert.equal(publicKeyHex(sk), v.public_key_hex);
-    assert.equal(signHex(sk, payload), exp.signature);
+    assert.equal(signHex(sk, payload), exp.signature, `${v.id}: signature diverges`);
   });
 }
 

@@ -156,18 +156,30 @@ def test_sqlite_context_survives_restart(tmp_path):
     assert d2.replayed and d2.allowed
 
 def insert_legacy_row(db_path, tx_id, mandate_id, payee="tesco", amount=500,
-                      currency="GBP", status="AUTHORIZED"):
+                      currency="GBP", status="AUTHORIZED", with_provenance=None):
     """Write a row exactly as pre-identity code would have: no context
-    columns populated, no identity version. Simulates a pre-fix database."""
+    columns populated, no identity version. ``with_provenance`` supplies the
+    (credential_format, chain_digest) pair so identity-guard tests isolate
+    that dimension from the v0.6 provenance migration; leave it None to
+    simulate a genuinely pre-v0.6 row."""
     import sqlite3
     conn = sqlite3.connect(db_path)
+    cols = "tx_id, mandate_id, payee, amount, currency, allowed, check_id, status"
+    vals = (tx_id, mandate_id, payee, amount, currency, 1, "WITHIN", status)
+    if with_provenance is not None:
+        cols += ", credential_format, chain_digest"
+        vals += with_provenance
     conn.execute(
-        "INSERT OR REPLACE INTO txs (tx_id, mandate_id, payee, amount, currency, "
-        "allowed, check_id, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        (tx_id, mandate_id, payee, amount, currency, 1, "WITHIN", status),
+        f"INSERT OR REPLACE INTO txs ({cols}) VALUES ({', '.join('?' * len(vals))})",
+        vals,
     )
     conn.commit()
     conn.close()
+
+
+def _provenance(m):
+    from mandata.credentials import chain_digest
+    return ("", chain_digest(m.resolve_chain()[0]))
 
 
 def test_legacy_row_on_scope_declaring_chain_cannot_claim(tmp_path):
@@ -175,7 +187,7 @@ def test_legacy_row_on_scope_declaring_chain_cannot_claim(tmp_path):
     db = tmp_path / "legacy.db"
     store = SQLiteStore(db)  # creates migrated schema
     m = make_in_store(store, merchant_categories=["5411"])
-    insert_legacy_row(db, "TX-L1", m.mandate_id)
+    insert_legacy_row(db, "TX-L1", m.mandate_id, with_provenance=_provenance(m))
     with pytest.raises(LifecycleError) as exc:
         claim(m, "TX-L1", "tesco", 500, "GBP", at=T0 + 90)
     assert "identity" in str(exc.value).lower() and "new tx_id" in str(exc.value), (
@@ -188,7 +200,7 @@ def test_legacy_row_on_scope_free_chain_claims_normally(tmp_path):
     db = tmp_path / "legacy2.db"
     store = SQLiteStore(db)
     m = make_in_store(store)  # no scope bounds anywhere
-    insert_legacy_row(db, "TX-L2", m.mandate_id)
+    insert_legacy_row(db, "TX-L2", m.mandate_id, with_provenance=_provenance(m))
     rec = claim(m, "TX-L2", "tesco", 500, "GBP", at=T0 + 90)
     assert rec.status == "CLAIMED", (
         "context could not have influenced a scope-free decision, so legacy "

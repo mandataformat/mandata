@@ -1,0 +1,437 @@
+{
+ "format": "MMF migration/continuity lifecycle vectors v1 (MMF v0.6)",
+ "notes": [
+  "inject steps write a raw ledger row directly, simulating pre-upgrade or crafted state.",
+  "provenance: legacy = NULL format and digest; unsupported = format MMF-CREDENTIAL-v0 with the valid chain digest; mismatch = format MMF-CREDENTIAL-v1 with a digest of all-zero bytes; valid = correct format and chain digest.",
+  "injected rows carry identity_version 2 so the provenance dimension is isolated."
+ ],
+ "vectors": [
+  {
+   "id": "MIG01",
+   "desc": "legacy authorization (no provenance) refuses dispatch even though a valid v0.6 credential now exists for the mandate",
+   "mandate": {
+    "bounds": {
+     "max_amount": 10000,
+     "total_budget": 100000
+    }
+   },
+   "steps": [
+    {
+     "inject": {
+      "tx_id": "t1",
+      "payee": "x",
+      "amount": 60,
+      "currency": "GBP",
+      "allowed": true,
+      "check": "WITHIN",
+      "status": "AUTHORIZED",
+      "provenance": "legacy"
+     }
+    },
+    {
+     "claim": {
+      "tx_id": "t1",
+      "payee": "x",
+      "amount": 60,
+      "currency": "GBP"
+     },
+     "at": 2100,
+     "expect": {
+      "error": true,
+      "check": "CLAIM:MIGRATION_REQUIRED"
+     }
+    }
+   ],
+   "events": [
+    "REJECTED"
+   ]
+  },
+  {
+   "id": "MIG02",
+   "desc": "authorization recorded under an unsupported credential format refuses dispatch as migration-required",
+   "mandate": {
+    "bounds": {
+     "max_amount": 10000,
+     "total_budget": 100000
+    }
+   },
+   "steps": [
+    {
+     "inject": {
+      "tx_id": "t1",
+      "payee": "x",
+      "amount": 60,
+      "currency": "GBP",
+      "allowed": true,
+      "check": "WITHIN",
+      "status": "AUTHORIZED",
+      "provenance": "unsupported"
+     }
+    },
+    {
+     "claim": {
+      "tx_id": "t1",
+      "payee": "x",
+      "amount": 60,
+      "currency": "GBP"
+     },
+     "at": 2100,
+     "expect": {
+      "error": true,
+      "check": "CLAIM:MIGRATION_REQUIRED"
+     }
+    }
+   ],
+   "events": [
+    "REJECTED"
+   ]
+  },
+  {
+   "id": "MIG03",
+   "desc": "authority chain digest mismatch refuses dispatch under AUTHORITY_CONTINUITY even when the row otherwise carries v0.6 provenance",
+   "mandate": {
+    "bounds": {
+     "max_amount": 10000,
+     "total_budget": 100000
+    }
+   },
+   "steps": [
+    {
+     "inject": {
+      "tx_id": "t1",
+      "payee": "x",
+      "amount": 60,
+      "currency": "GBP",
+      "allowed": true,
+      "check": "WITHIN",
+      "status": "AUTHORIZED",
+      "provenance": "mismatch"
+     }
+    },
+    {
+     "claim": {
+      "tx_id": "t1",
+      "payee": "x",
+      "amount": 60,
+      "currency": "GBP"
+     },
+     "at": 2100,
+     "expect": {
+      "error": true,
+      "check": "CLAIM:AUTHORITY_CONTINUITY"
+     }
+    }
+   ],
+   "events": [
+    "REJECTED"
+   ]
+  },
+  {
+   "id": "MIG04",
+   "desc": "control: authorization with valid v0.6 provenance dispatches normally",
+   "mandate": {
+    "bounds": {
+     "max_amount": 10000,
+     "total_budget": 100000
+    }
+   },
+   "steps": [
+    {
+     "inject": {
+      "tx_id": "t1",
+      "payee": "x",
+      "amount": 60,
+      "currency": "GBP",
+      "allowed": true,
+      "check": "WITHIN",
+      "status": "AUTHORIZED",
+      "provenance": "valid"
+     }
+    },
+    {
+     "claim": {
+      "tx_id": "t1",
+      "payee": "x",
+      "amount": 60,
+      "currency": "GBP"
+     },
+     "at": 2100,
+     "expect": {
+      "status": "CLAIMED"
+     }
+    }
+   ],
+   "events": [
+    "CLAIM"
+   ]
+  },
+  {
+   "id": "MIG05",
+   "desc": "re-presenting a legacy authorization replays the historical decision but reports dispatchable=false with the historical-only reason",
+   "mandate": {
+    "bounds": {
+     "max_amount": 10000,
+     "total_budget": 100000
+    }
+   },
+   "steps": [
+    {
+     "inject": {
+      "tx_id": "t1",
+      "payee": "x",
+      "amount": 60,
+      "currency": "GBP",
+      "allowed": true,
+      "check": "WITHIN",
+      "status": "AUTHORIZED",
+      "provenance": "legacy"
+     }
+    },
+    {
+     "tx": {
+      "tx_id": "t1",
+      "payee": "x",
+      "amount": 60,
+      "at": 2000,
+      "currency": "GBP"
+     },
+     "expect": {
+      "allowed": true,
+      "check": "WITHIN",
+      "replayed": true,
+      "status": "AUTHORIZED",
+      "dispatchable": false
+     }
+    }
+   ],
+   "events": [
+    "REPLAY"
+   ]
+  },
+  {
+   "id": "MIG06",
+   "desc": "control: re-presenting a valid-provenance authorization replays as dispatchable",
+   "mandate": {
+    "bounds": {
+     "max_amount": 10000,
+     "total_budget": 100000
+    }
+   },
+   "steps": [
+    {
+     "inject": {
+      "tx_id": "t1",
+      "payee": "x",
+      "amount": 60,
+      "currency": "GBP",
+      "allowed": true,
+      "check": "WITHIN",
+      "status": "AUTHORIZED",
+      "provenance": "valid"
+     }
+    },
+    {
+     "tx": {
+      "tx_id": "t1",
+      "payee": "x",
+      "amount": 60,
+      "at": 2000,
+      "currency": "GBP"
+     },
+     "expect": {
+      "allowed": true,
+      "check": "WITHIN",
+      "replayed": true,
+      "status": "AUTHORIZED",
+      "dispatchable": true
+     }
+    }
+   ],
+   "events": [
+    "REPLAY"
+   ]
+  },
+  {
+   "id": "MIG07",
+   "desc": "legacy claimed transaction preserves its reservation and settles: reconciliation is not new dispatch authority",
+   "mandate": {
+    "bounds": {
+     "max_amount": 10000,
+     "total_budget": 100000
+    }
+   },
+   "steps": [
+    {
+     "inject": {
+      "tx_id": "t1",
+      "payee": "x",
+      "amount": 60,
+      "currency": "GBP",
+      "allowed": true,
+      "check": "WITHIN",
+      "status": "CLAIMED",
+      "provenance": "legacy"
+     }
+    },
+    {
+     "settle": "t1",
+     "at": 2100,
+     "expect": {
+      "status": "SETTLED"
+     }
+    }
+   ],
+   "events": [
+    "SETTLE"
+   ]
+  },
+  {
+   "id": "MIG08",
+   "desc": "legacy pending-confirm cannot become authorized through confirmation, but rejection stays available",
+   "mandate": {
+    "bounds": {
+     "max_amount": 10000,
+     "total_budget": 100000
+    }
+   },
+   "steps": [
+    {
+     "inject": {
+      "tx_id": "t1",
+      "payee": "x",
+      "amount": 60,
+      "currency": "GBP",
+      "allowed": true,
+      "check": "WITHIN",
+      "status": "PENDING_CONFIRM",
+      "provenance": "legacy"
+     }
+    },
+    {
+     "confirm": "t1",
+     "at": 2100,
+     "expect": {
+      "error": true,
+      "check": "CONFIRM:MIGRATION_REQUIRED"
+     }
+    }
+   ],
+   "events": [
+    "REJECTED"
+   ]
+  },
+  {
+   "id": "MIG09",
+   "desc": "the migration path forward: a fresh tx_id evaluates under the corrected contract and dispatches, while the legacy row stays blocked",
+   "mandate": {
+    "bounds": {
+     "max_amount": 10000,
+     "total_budget": 100000
+    }
+   },
+   "steps": [
+    {
+     "inject": {
+      "tx_id": "t1",
+      "payee": "x",
+      "amount": 60,
+      "currency": "GBP",
+      "allowed": true,
+      "check": "WITHIN",
+      "status": "AUTHORIZED",
+      "provenance": "legacy"
+     }
+    },
+    {
+     "tx": {
+      "tx_id": "t2",
+      "payee": "x",
+      "amount": 60,
+      "at": 2000,
+      "currency": "GBP"
+     },
+     "expect": {
+      "allowed": true,
+      "check": "WITHIN",
+      "replayed": false,
+      "status": "AUTHORIZED",
+      "dispatchable": true
+     }
+    },
+    {
+     "claim": {
+      "tx_id": "t2",
+      "payee": "x",
+      "amount": 60,
+      "currency": "GBP"
+     },
+     "at": 2100,
+     "expect": {
+      "status": "CLAIMED"
+     }
+    },
+    {
+     "claim": {
+      "tx_id": "t1",
+      "payee": "x",
+      "amount": 60,
+      "currency": "GBP"
+     },
+     "at": 2200,
+     "expect": {
+      "error": true,
+      "check": "CLAIM:MIGRATION_REQUIRED"
+     }
+    }
+   ],
+   "events": [
+    "DECISION",
+    "CLAIM",
+    "REJECTED"
+   ]
+  },
+  {
+   "id": "MIG10",
+   "desc": "legacy denied transaction replays its denial unchanged: terminal states are not disturbed by migration",
+   "mandate": {
+    "bounds": {
+     "max_amount": 10000,
+     "total_budget": 100000
+    }
+   },
+   "steps": [
+    {
+     "inject": {
+      "tx_id": "t1",
+      "payee": "x",
+      "amount": 60,
+      "currency": "GBP",
+      "allowed": false,
+      "check": "CAP_EXCEEDED",
+      "status": "DENIED",
+      "provenance": "legacy"
+     }
+    },
+    {
+     "tx": {
+      "tx_id": "t1",
+      "payee": "x",
+      "amount": 60,
+      "at": 2000,
+      "currency": "GBP"
+     },
+     "expect": {
+      "allowed": false,
+      "check": "CAP_EXCEEDED",
+      "replayed": true,
+      "status": "DENIED",
+      "dispatchable": false
+     }
+    }
+   ],
+   "events": [
+    "REPLAY"
+   ]
+  }
+ ]
+}

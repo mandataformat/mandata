@@ -160,12 +160,14 @@ def test_clamp_evidence_hash_vector(v):
 
 @pytest.mark.parametrize("v", CLAMP_CRED, ids=[v["id"] for v in CLAMP_CRED])
 def test_clamp_credential_vector(v):
-    """Golden bounds_hash for clamp: true — the appended '4:true' field must
-    reproduce byte-for-byte (draft §2), pinning credential interop."""
+    """Golden canonical bytes, bounds_hash, payload and signature for a
+    clamp:true mandate under the MMF-CREDENTIAL-v1 format: clamp is a typed
+    boolean canonical entry, present in both states, so neither insertion
+    nor removal of the restriction is byte-invisible."""
     from nacl.signing import SigningKey
 
-    from mandata.credentials import _payload, bounds_hash
-    from mandata.models import canonical_number, lp_fields
+    from mandata.canon import canonical_mandate_bytes
+    from mandata.credentials import bounds_hash, expiry_ms, issue_credential
 
     i = v["inputs"]
     bounds = build_bounds(i["bounds"])
@@ -174,20 +176,10 @@ def test_clamp_credential_vector(v):
         mandate_id=i["mandate_id"], issued_at=i["issued_at"],
         parent_mandate_id=i["parent_mandate_id"] or None,
     )
-    bounds_payload = lp_fields(
-        m.principal, canonical_number(m.issued_at), m.parent_mandate_id or "",
-        str(bounds.max_amount), bounds.currency,
-        ",".join(sorted(bounds.allowed_payees)),
-        str(bounds.expires_in_days), str(bounds.velocity_limit),
-        "" if bounds.total_budget is None else str(bounds.total_budget),
-        str(bounds.budget_window_days),
-        *(["true"] if bounds.clamp else []),
-    ).encode()
     exp = v["expected"]
-    assert bounds_payload.hex() == exp["bounds_payload_hex"]
+    assert canonical_mandate_bytes(m).hex() == exp["canonical_mandate_hex"]
     assert bounds_hash(m) == exp["bounds_hash"]
-    payload = _payload(m.mandate_id, m.agent, exp["bounds_hash"], m.expires_at)
-    assert payload.hex() == exp["payload_hex"]
-    sk = SigningKey(bytes.fromhex(v["seed_hex"]))
-    assert sk.verify_key.encode().hex() == v["public_key_hex"]
-    assert sk.sign(payload).signature.hex() == exp["signature"]
+    assert expiry_ms(m) == exp["expires_at_ms"]
+    cred = issue_credential(m, SigningKey(bytes.fromhex(v["seed_hex"])))
+    assert cred.payload().hex() == exp["payload_hex"]
+    assert cred.signature == exp["signature"]

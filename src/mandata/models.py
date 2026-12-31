@@ -327,7 +327,12 @@ class Mandate:
     agent: str
     bounds: Bounds
     mandate_id: str = field(default_factory=lambda: uuid.uuid4().hex)
-    issued_at: float = field(default_factory=time.time)
+    # Newly generated issuance timestamps are integer-native milliseconds
+    # (expressed in seconds for the float-seconds object model): normalization
+    # is then the identity in both directions, so a credential is usable from
+    # its issuance millisecond. Caller-supplied fractional timestamps are
+    # normalized per the MMF v0.6 boundary rules instead.
+    issued_at: float = field(default_factory=lambda: math.floor(time.time() * 1000) / 1000)
     revoked: bool = False
     # Timestamp of the latest principal revalidation signal (revalidate());
     # falls back to issued_at when never renewed. Only meaningful when
@@ -349,8 +354,22 @@ class Mandate:
     def expires_at(self) -> float:
         return self.issued_at + self.bounds.expires_in_days * 86400
 
+    def expires_at_ms(self) -> int:
+        """The expiry boundary in canonical integer milliseconds: floored
+        from exact issuance-plus-window arithmetic, the identical value the
+        credential layer signs. One boundary definition across signing,
+        verification and enforcement (MMF v0.6 timestamp rule)."""
+        from mandata.canon import expiry_ms_from
+        return expiry_ms_from(self.issued_at, self.bounds.expires_in_days)
+
     def is_expired(self, at: float | None = None) -> bool:
-        return (time.time() if at is None else at) > self.expires_at
+        """Exclusive expiry boundary with a floored verification clock:
+        expired when floor(now_ms) >= expiry_ms. Flooring the clock can never
+        accept beyond the floored expiry, and the exclusive boundary matches
+        the credential validity window exactly."""
+        from mandata.canon import ms_floor
+        now = time.time() if at is None else at
+        return ms_floor(now) >= self.expires_at_ms()
 
     def chain(self) -> list[Mandate]:
         """This mandate followed by its resolved ancestors (leaf -> root).
@@ -369,8 +388,10 @@ class Mandate:
         """Return (resolvable prefix, structural error or None).
 
         The error is set when an ancestor link cannot be resolved
-        (``parent_mandate_id`` set but no parent bound) or the chain is
-        cyclic — both deny with ``INVALID_CHAIN`` (MMF §5.1).
+        (``parent_mandate_id`` set but no parent bound), when the resolved
+        parent's identity differs from the declared ``parent_mandate_id``,
+        when a parent object is attached with no declared parent identity,
+        or the chain is cyclic — all deny with ``INVALID_CHAIN`` (MMF §5.1).
         """
         out, node, seen = [], self, set()
         while node is not None:
@@ -378,7 +399,20 @@ class Mandate:
                 return out, "cyclic delegation chain"
             seen.add(id(node))
             out.append(node)
-            if node._parent is None and node.parent_mandate_id:
+            if node._parent is not None:
+                # The resolved object must BE the declared parent. v0.6 signs
+                # parent_mandate_id into the credential, so enforcement has to
+                # verify the object hierarchy actually embodies that identity:
+                # a substituted ancestor would let evaluation run under the
+                # wrong revocation status, budget state and restrictions.
+                if not node.parent_mandate_id:
+                    return out, "attached parent without declared parent identity"
+                if node._parent.mandate_id != node.parent_mandate_id:
+                    return out, (
+                        f"resolved parent identity {node._parent.mandate_id} does not "
+                        f"match declared parent {node.parent_mandate_id}"
+                    )
+            elif node.parent_mandate_id:
                 return out, f"parent mandate {node.parent_mandate_id} unresolvable"
             node = node._parent
         return out, None
@@ -410,6 +444,13 @@ class Decision:
     ``status`` is the transaction's lifecycle state (AUTHORIZED, SETTLED,
     VOIDED, DENIED or PENDING_CONFIRM) at the time of the call.
 
+    ``dispatchable`` distinguishes currently executable authority from
+    historical fact: a replayed decision reports what was originally
+    authorized, but a pre-v0.6 or chain-mismatched authorization is
+    historical-only and this flag is False. Callers never need to remember
+    the migration rules themselves; claim() enforces the same boundary
+    independently (MMF v0.6 migration rules).
+
     MMF v0.5 draft (clamp): ``amount`` is the **effective** amount — the
     amount authorized and reserved. When ``clamped`` is true the gate reduced
     an over-cap request to ``effective_cap``; ``requested_amount``,
@@ -428,6 +469,7 @@ class Decision:
     currency: str | None = None
     replayed: bool = False
     status: str = ""
+    dispatchable: bool = False
     clamped: bool = False
     requested_amount: int | None = None
     effective_amount: int | None = None
