@@ -154,10 +154,13 @@ documentation:
    time.
 
 The same registry discipline applies to `EvidenceRecord`: every
-evidence field is classified as canonical, advisory or runtime, with
-the same three mechanical rules, closing the class of defect found in
-the v0.5 evidence chain review (cross-field positional ambiguity
-between conditionally appended digests).
+evidence field is classified as signed (it enters the canonical
+payload), advisory (deliberately unsigned prose, such as the
+implementation-specific detail string) or self (the record's own
+signature, which cannot cover itself), with the same three mechanical
+rules, closing the class of defect found in the v0.5 evidence chain
+review (cross-field positional ambiguity between conditionally
+appended digests).
 
 ## 5. What the credential signs
 

@@ -47,13 +47,30 @@ A SQLite store was written by PyPI v0.4.30 containing one AUTHORIZED transaction
 - The legacy CLAIMED row settles normally. Reservations and reconciliation preserved.
 - A fresh authorization evaluated after migration dispatches normally, and spend accounting is continuous across the migration boundary (4 authorizations, 14000 outstanding, matching hand computation).
 
+## 2b. Post-#107 targeted regression comparison
+
+The capabilities absent from published v0.4.30 (destination binding, action-kind enforcement, request identity) were compared separately against main at 6b1f44a, the branch base, using a worktree of that exact commit. Eight scenarios, all byte-identical:
+
+| Scenario | Result |
+| --- | --- |
+| Action-kind enforcement (in-scope, wrong kind, missing context) | Identical |
+| Destination binding (exact triple, wrong account, wrong payee, missing context, partial context) | Identical |
+| Request identity: exact retry replays | Identical |
+| Request identity: altered or dropped context denies as TX_CONFLICT | Identical |
+| Claim requires exact context, including destination substitution at dispatch | Identical |
+| Delegation attenuation with destination restrictions | Identical |
+| Confirm flow carrying scope context | Identical |
+| Multi-level destination chains (ancestor and leaf) | Identical |
+
+`confirm_unscoped` is absent at 6b1f44a as well as in the candidate, so the fail-closed scope behavior is unchanged across this boundary. The candidate's additional dispatch-time validation (provenance ordering, migration rules) is invisible to rows written by the same version, correctly: it activates only for legacy or crafted provenance, which the migration vectors exercise directly.
+
 ## 3. Pre-existing test suite as regression evidence
 
 The candidate passes 752 Python tests with 3 skips (environment-dependent), including the complete pre-existing conformance corpus: core, delegation, lifecycle, evidence, clamp and intent vectors predating this branch. TypeScript: 320 pass, 2 explicit capability skips (signed revalidation, see below), 0 failures under Node 24. The branch base is main-after-#107, so suite passage establishes behavioral preservation against the recent-draft reference point.
 
 ## 4. Mahmud baseline reproduction
 
-The intent-binding replay harness (evaluation/intent_binding, Yola study dataset, pinned DOI 10.5281/zenodo.25795714, dataset hash verified against the registered manifest) was run against the candidate in strict mode. **The measurement is byte-identical to the frozen 2026-12-31 baseline** across every population, arm and tally: broad arm admits 9 of 16 wrong proposals with identical denial-check distributions; correct-completion tallies identical at 1522/1666 admitted; repeat populations identical. The credential security work changes no uncredentialed enforcement semantics, and the measurement confirms it. Candidate artifacts are written to separate files (`candidate-v0.6-2026-02-04.*`); historical measurements are untouched.
+The intent-binding replay harness (evaluation/intent_binding, Yola study dataset, pinned DOI 10.5281/zenodo.25795714) was run against the candidate in strict mode. Dataset integrity covers all three pinned files, verified twice: the strict harness checks `04-scenarios/scenario_cards_v1.2.json`, `05-results/study/answers.jsonl` and `05-results/study/scores-registered.jsonl` against EXPECTED_DATASET_HASHES before measuring (the candidate run records `dataset_identity_verified: true`, and strict mode refuses otherwise), and each hash was additionally recomputed by hand during this audit, all three matching the pinned values. **The measurement is byte-identical to the frozen 2026-12-31 baseline** across every population, arm and tally: broad arm admits 9 of 16 wrong proposals with identical denial-check distributions; correct-completion tallies identical at 1522/1666 admitted; repeat populations identical. The credential security work changes no uncredentialed enforcement semantics, and the measurement confirms it. Candidate artifacts are written to separate files (`candidate-v0.6-2026-02-04.*`); historical measurements are untouched.
 
 ## 5. Classified differences
 

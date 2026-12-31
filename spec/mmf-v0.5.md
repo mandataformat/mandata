@@ -1,5 +1,20 @@
 # The Mandata Mandate Format (MMF) — v0.5
 
+> **Security supersession notice (credential sections).** The credential
+> format and canonicalization rules of this specification (section 7 and the
+> canonical-form rules it depends on) are superseded by the v0.6 canonical
+> format draft (`drafts/mmf-v0.6-canonical-format.md`) and MUST NOT be
+> implemented for new deployments. The signed authority representation
+> defined here omits authority-bearing scope fields added after the original
+> credential design, so a credential can remain valid over authority
+> materially different from what the principal signed, and verification
+> accepts historical formats without a version boundary. This document is
+> preserved for historical reference; its non-credential sections remain the
+> current draft for the surfaces they cover. Conformance vectors generated
+> against the v0.5 credential format are archived under
+> `spec/vectors/archive/` and `spec/drafts/vectors/archive/` with explicit
+> provenance notes.
+
 **Status:** Draft specification (v0.5; supersedes [v0.3.24](mmf-v0.3.24.md), [v0.3.23](mmf-v0.3.23.md), [v0.3.22](mmf-v0.3.22.md), [v0.3.21](mmf-v0.3.21.md), [v0.3.20](mmf-v0.3.20.md), [v0.3.19](mmf-v0.3.19.md), [v0.3.18](mmf-v0.3.18.md), [v0.3.17](mmf-v0.3.17.md), [v0.3.16](mmf-v0.3.16.md), [v0.3.15](mmf-v0.3.15.md), [v0.3.14](mmf-v0.3.14.md), [v0.3.13](mmf-v0.3.13.md), [v0.3.12](mmf-v0.3.12.md), [v0.3.11](mmf-v0.3.11.md), [v0.3.10](mmf-v0.3.10.md), [v0.3.9](mmf-v0.3.9.md), [v0.3.8](mmf-v0.3.8.md), [v0.3.7](mmf-v0.3.7.md), [v0.3.6](mmf-v0.3.6.md), [v0.3.5](mmf-v0.3.5.md), [v0.3.4](mmf-v0.3.4.md), [v0.3.3](mmf-v0.3.3.md), [v0.3.2](mmf-v0.3.2.md), [v0.3.1](mmf-v0.3.1.md), [v0.3](mmf-v0.3.md) and [v0.2](mmf-v0.2.md))
 **Reference implementation:** `mandata` ≥ 0.4.25 (Python), `@mandataformat/mandata` ≥ 0.4.25 (TypeScript)
 **License:** Apache-2.0
@@ -1104,6 +1119,12 @@ expiry is the earliest expiry in its chain, revoking any ancestor stops every
 descendant, and sibling delegates share their ancestors' velocity and budget.
 
 ## 7. Credentials
+
+> **Superseded.** This section is replaced in full by the v0.6 canonical
+> format draft. It is retained here only as the historical record of the
+> format the security remediation replaces; see the notice at the top of
+> this document.
+
 
 A credential is the principal's Ed25519 signature over
 the length-prefixed canonical form of §5.6:

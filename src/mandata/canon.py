@@ -93,8 +93,10 @@ def v_tuple(fields: list[tuple[str, bytes, bytes]]) -> tuple[bytes, bytes]:
 # an authorization window nor accept outside one. New timestamps should be
 # generated integer-native; where a
 # float-seconds timestamp is supplied, the conversion below is exact because
-# repr() of a double round-trips, so Decimal arithmetic on it is exact
-# arithmetic on the supplied value.
+# repr() of a double round-trips, so exact rational arithmetic on it is exact
+# arithmetic on the supplied value. Fraction arithmetic depends on no ambient
+# state: the decimal-context dependence that made the earlier Decimal-based
+# conversion unsound cannot occur.
 
 import math
 from fractions import Fraction
