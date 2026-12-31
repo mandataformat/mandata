@@ -349,6 +349,52 @@ payment. In-flight authorizations are typically minutes old, so the
 expected blast radius of the re-authorization requirement is empty in
 practice; it exists for correctness of the worst case, not the expected
 one.
+### 2.11 Confirmation security invariants (normative for any CONFIRM mechanism)
+
+**Status: requirements, established before the implementation they
+constrain. Every confirmation mechanism in this draft family — the
+current soft-threshold CONFIRM, and any future transaction-specific or
+intent-bound confirmation — MUST satisfy all four. A mechanism that
+cannot violates the invariant, not the other way round.**
+
+1. **No self-approval.** The proposing agent cannot approve its own
+   interpretation. Confirmation authority originates outside the agent:
+   the principal, or a verifier the principal's deployment anchors.
+   Evidence of confirmation MUST identify the confirming party, and the
+   gate MUST treat agent-originated confirmation as absent. A compromised
+   or merely overconfident agent is the threat model's center; a control
+   it can satisfy by assertion is not a control.
+
+2. **Whole-instruction binding.** Confirmation binds to the complete
+   transaction instruction, not to a subset of it. What the principal
+   approves and what the gate enforces MUST be the same object: payee,
+   amount, currency, and every evaluation-context dimension the decision
+   depends on, with the substitution resistance of section 2.10 applying
+   through authorisation, replay, claim and dispatch. Approval of
+   "something like this" is approval of nothing.
+
+3. **No authority amplification.** Confirmation answers "is this the
+   payment the principal meant"; it never answers "may the agent spend
+   more". A confirmed transaction is still evaluated against every hard
+   bound, expiry, revocation, velocity and budget, at confirmation time
+   and again at claim. Confirmation MUST NOT lift a cap, widen a scope,
+   revive an expired or revoked mandate, or convert a denial into an
+   authorization. Where confirmation and denial both apply, denial wins.
+
+4. **Invalidation on change.** Any material change to a confirmed
+   instruction — amount, payee, currency, scope context, or the
+   instruction revision it was read back from — invalidates the
+   confirmation. The changed instruction is a new instruction requiring
+   its own. Confirmation artifacts MUST NOT be replayable across
+   transactions, sessions or revisions, and staleness MUST fail closed.
+
+These invariants are the contract the conformance suite measures: each
+carries negative vectors (self-signed approval, partial-instruction
+approval, confirmation overriding cap or revocation, edited-after-approval
+execution, cross-transaction replay), and a release that cannot produce
+them green does not ship. They are stated before the intent-binding
+design (issues #69-#71, IB-02/IB-04 of the review correspondence) so
+that the design is constrained by them rather than retrofitted to them.
 
 ## 3. Conformance vector plan
 
@@ -367,6 +413,10 @@ one.
 - `revalidate_after` boundary (equal vs past), REVALIDATED evidence
 - Negative vectors: re-claim after confirm-TTL expiry; dispute on
   AUTHORIZED; refund exceeding settled amount
+- Confirmation invariant vectors (V-CONFIRM-SEC set): self-originated
+  approval rejected; partial-instruction binding rejected; confirmation
+  cannot override cap, expiry or revocation; edited-after-confirmation
+  execution denied; cross-transaction confirmation replay denied
 
 ## 4. Backwards compatibility
 
