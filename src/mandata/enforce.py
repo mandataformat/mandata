@@ -72,6 +72,7 @@ def enforce(
     tx_id: str | None = None,
     merchant_category: str | None = None,
     merchant_geo: str | None = None,
+    action_kind: str | None = None,
     context_hash: str | None = None,
 ) -> Decision:
     """Evaluate a proposed transaction against its mandate (MMF §5).
@@ -106,6 +107,7 @@ def enforce(
     _check_scalars(
         tx_id=tx_id, payee=payee, currency=currency,
         merchant_category=merchant_category, merchant_geo=merchant_geo,
+        action_kind=action_kind,
         context_hash=context_hash,
         mandate_id=mandate.mandate_id, agent=mandate.agent,
     )
@@ -142,6 +144,7 @@ def enforce(
         if prior is not None and prior.same_request(
             mandate.mandate_id, payee, stored_amount, currency,
             merchant_category=merchant_category, merchant_geo=merchant_geo,
+            action_kind=action_kind,
         ):
             prior = ledger.get_tx(tx_id)  # reflect a just-applied TTL void
             check, allowed, status, replayed = prior.check, prior.allowed, prior.status, True
@@ -173,6 +176,7 @@ def enforce(
                     status,
                     merchant_category=merchant_category,
                     merchant_geo=merchant_geo,
+                    action_kind=action_kind,
                 )
             )
         else:
@@ -189,6 +193,7 @@ def enforce(
                 principal_key,
                 merchant_category,
                 merchant_geo,
+                action_kind,
                 ledger,
                 log,
             )
@@ -228,6 +233,7 @@ def enforce(
                     decided_at=at,
                     merchant_category=merchant_category,
                     merchant_geo=merchant_geo,
+                    action_kind=action_kind,
                 )
             )
         record = log.append(
@@ -278,6 +284,7 @@ def claim(
     currency: str | None = None,
     merchant_category: str | None = None,
     merchant_geo: str | None = None,
+    action_kind: str | None = None,
     evidence_log: EvidenceLog | None = None,
     store=None,
     at: float | None = None,
@@ -319,6 +326,7 @@ def claim(
     _check_scalars(
         tx_id=tx_id, payee=payee, currency=currency,
         merchant_category=merchant_category, merchant_geo=merchant_geo,
+        action_kind=action_kind,
         mandate_id=mandate.mandate_id, agent=mandate.agent,
     )
     chain, chain_error = mandate.resolve_chain()
@@ -350,17 +358,20 @@ def claim(
                 f"authorized transaction {tx_id} ({tx.payee!r}, {tx.authorized_amount!r}, {tx.currency!r})"
             )
             cause = "BINDING"
-        elif (tx.merchant_category, tx.merchant_geo) != (merchant_category, merchant_geo):
+        elif (tx.merchant_category, tx.merchant_geo, tx.action_kind) != (
+            merchant_category, merchant_geo, action_kind
+        ):
             # Scope context binds at dispatch exactly like the payee tuple:
             # the rail instruction must be the request that was authorized,
             # not a re-dressed one (request identity, issue #74).
             err = (
-                f"instruction context ({merchant_category!r}, {merchant_geo!r}) does not bind to "
-                f"authorized transaction {tx_id} ({tx.merchant_category!r}, {tx.merchant_geo!r})"
+                f"instruction context ({merchant_category!r}, {merchant_geo!r}, {action_kind!r}) does not bind to "
+                f"authorized transaction {tx_id} ({tx.merchant_category!r}, {tx.merchant_geo!r}, {tx.action_kind!r})"
             )
             cause = "BINDING"
         elif tx.identity_version == 0 and any(
-            node.bounds.merchant_categories or node.bounds.geo_scope for node in chain
+            node.bounds.merchant_categories or node.bounds.geo_scope or node.bounds.action_kinds
+            for node in chain
         ):
             # Legacy-migration fail-closed (issue #74): a pre-identity row's
             # NULL context cannot be distinguished between "the request
@@ -1110,7 +1121,7 @@ def _spend(node: Mandate, store, at: float, window_days: int | None) -> tuple[in
 
 def _evaluate(
     mandate, chain, payee, amount, currency, at, store, registry, credential, key,
-    merchant_category=None, merchant_geo=None, ledger=None, log=None,
+    merchant_category=None, merchant_geo=None, action_kind=None, ledger=None, log=None,
 ):
     """Return (allowed, check_id, advisory_detail, effective_amount, effective_cap).
 
@@ -1216,6 +1227,35 @@ def _evaluate(
         if node.bounds.allowed_payees and payee not in node.bounds.allowed_payees:
             return False, "PAYEE", f"payee '{payee}' not in allowed set", None, None
 
+    # Operation-kind scope (MMF operation-kind draft): when a mandate
+    # declares the permitted operation kinds, the rail must supply the
+    # request's kind. Missing context fails closed as SCOPE_UNVERIFIED
+    # unless the leaf opts to park it for confirmation; a supplied kind
+    # outside the declared set denies as ACTION_KIND. Evaluated before the
+    # merchant envelope: operation kind is the coarsest scope dimension.
+    for node in chain:
+        if node.bounds.action_kinds:
+            if action_kind is None:
+                if not mandate.bounds.confirm_unscoped:
+                    return (
+                        False,
+                        "SCOPE_UNVERIFIED",
+                        (
+                            f"{_label(node, mandate)} declares action_kinds "
+                            "but the request carries no action_kind context"
+                        ),
+                        None,
+                        None,
+                    )
+            elif action_kind not in node.bounds.action_kinds:
+                return (
+                    False,
+                    "ACTION_KIND",
+                    f"operation kind {action_kind!r} outside {_label(node, mandate)} scope",
+                    None,
+                    None,
+                )
+
     # Intent scope (MMF confirm draft): when a mandate declares the merchant
     # envelope, the rail must supply it. Missing context fails closed as
     # SCOPE_UNVERIFIED unless the leaf opts to park it for confirmation.
@@ -1286,7 +1326,8 @@ def _evaluate(
     unscoped = (
         b.confirm_unscoped
         and ((b.merchant_categories and merchant_category is None)
-             or (b.geo_scope and merchant_geo is None))
+             or (b.geo_scope and merchant_geo is None)
+             or (b.action_kinds and action_kind is None))
     )
     if unscoped:
         return (

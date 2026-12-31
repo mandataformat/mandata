@@ -301,6 +301,50 @@ merchant+total only, which is exactly the Portland-Maine hole. Extend:
 - `confirm_unscoped` interacts with AP2's "human present vs absent"
   signal where available
 
+### 2.9 Operation-kind scope (`action_kinds`)
+
+**Status: implemented in the Python reference (unreleased draft);
+`pytest tests/test_action_kind_scope.py` exercises every rule.**
+
+`Bounds.action_kinds: tuple[str, ...] = ()` — rail-native operation kind
+labels ("transfer", "buy_airtime", "pay_bill", "purchase"). Non-empty ⇒
+the request must carry a matching `action_kind` evaluation context.
+Absent context fails closed (`SCOPE_UNVERIFIED`) or parks under
+`confirm_unscoped`; a supplied kind outside the declared set denies as
+`ACTION_KIND`. Evaluation order: payee, then operation kind, then the
+merchant envelope, then velocity and budget — operation kind is the
+coarsest scope dimension, so its failure wins first. Chain evaluation is
+per-node like the other scope fields: a child cannot escape the ancestor
+envelope by declaring wider kinds (enforced at evaluation; delegation-time
+validation of the draft scope fields is a separate hardening question,
+tracked for the ratification pass).
+
+**Motivating measurement** (`evaluation/intent_binding/`): in the replay
+of Yola's intent-failure benchmark against the unchanged gate, wrong
+airtime purchases proposed against transfer instructions satisfied every
+dimension the gate could see; the only denials were payee-allowlist
+accidents of namespace, at an 8.6% false-block cost on correct payments.
+
+**Measured limits — read before relying on this field.** Operation-kind
+scope is an envelope dimension, not intent verification. A flat
+`action_kinds` set binds kinds to the mandate, not kinds to payees: in a
+mandate permitting both "transfer" and "buy_airtime", an airtime
+substitution against a transfer instruction still passes, because both
+the kind and the payee are individually in scope. The dimension catches
+out-of-scope-kind failures only when the delegation legitimately excludes
+the kind (a transfer-only payments mandate) — a real and useful deployment
+shape, but a conditional one. Binding a proposed operation against what
+the customer actually instructed is the intent-verification layer
+(GitHub issues #67-#72, IB-02/IB-04 of the 30 December review pack);
+this field is the mandate-side surface that layer composes with, not a
+substitute for it.
+
+Request identity (section 2.10) covers `action_kind` from the first
+implementation: an authorization recorded for one operation kind neither
+replays for nor dispatches as another under the same tx_id, at the gate
+and at claim, and the legacy migration fail-closed rule treats
+action-kind declarations exactly like the merchant envelope.
+
 ### 2.10 Request identity includes evaluation context
 
 **Status: implemented in the Python reference (unreleased draft);
@@ -310,7 +354,8 @@ Idempotency identity (§5.3 of the base spec) covers `(mandate_id, payee,
 amount, currency)`. Once scope context can influence a decision, that
 tuple is no longer the whole request: a retry reusing a `tx_id` with the
 same payee/amount/currency but altered or dropped `merchant_category` /
-`merchant_geo` context is a materially different instruction and MUST
+`merchant_geo` / `action_kind` context is a materially different
+instruction and MUST
 deny as `TX_CONFLICT` rather than replay the original decision. Identity
 is strict in both directions and independent of whether the mandate
 declares scope bounds: the context is part of the payment description a
@@ -413,6 +458,9 @@ that the design is constrained by them rather than retrofitted to them.
 - `revalidate_after` boundary (equal vs past), REVALIDATED evidence
 - Negative vectors: re-claim after confirm-TTL expiry; dispute on
   AUTHORIZED; refund exceeding settled amount
+- Operation-kind allow/mismatch/absent-context; confirm_unscoped parking;
+  ancestor-envelope narrowing; first-failure ordering against the
+  merchant envelope (V-ACTION set, when vectors are cut)
 - Confirmation invariant vectors (V-CONFIRM-SEC set): self-originated
   approval rejected; partial-instruction binding rejected; confirmation
   cannot override cap, expiry or revocation; edited-after-confirmation

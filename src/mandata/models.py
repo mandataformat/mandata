@@ -178,6 +178,15 @@ class Bounds:
     # confirmation when ``confirm_unscoped`` is set.
     merchant_categories: tuple[str, ...] | list[str] = ()
     geo_scope: tuple[str, ...] | list[str] = ()
+    # MMF operation-kind scope (draft): restrict which kinds of operation
+    # the mandate authorizes within the rail's namespace ("transfer",
+    # "buy_airtime", "pay_bill", "purchase"; rail-native labels). Motivating
+    # measurement: in the Yola intent-failure benchmark replay, wrong
+    # airtime purchases proposed against transfer instructions satisfied
+    # every payee/amount dimension the gate can see. Non-empty ⇒ the
+    # request must carry a matching ``action_kind`` context; absent context
+    # fails closed (SCOPE_UNVERIFIED) or parks under ``confirm_unscoped``.
+    action_kinds: tuple[str, ...] | list[str] = ()
     # MMF confirm scope (draft): a transaction that passes every hard bound
     # parks as PENDING_CONFIRM instead of AUTHORIZED when it crosses a soft
     # threshold. ``confirm_above`` triggers on the effective amount;
@@ -222,7 +231,7 @@ class Bounds:
             errors.append("budget_window_days must be an integer >= 1")
         if not isinstance(self.clamp, bool):
             errors.append("clamp must be a boolean")
-        for name in ("merchant_categories", "geo_scope"):
+        for name in ("merchant_categories", "geo_scope", "action_kinds"):
             seq = getattr(self, name)
             if isinstance(seq, str) or not all(isinstance(v, str) and v for v in seq):
                 errors.append(f"{name} must be a list of non-empty strings")

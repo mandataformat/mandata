@@ -73,6 +73,11 @@ class TxRecord:
     # adding context on retry is a substitution too.
     merchant_category: str | None = None
     merchant_geo: str | None = None
+    # Operation kind the request carried (MMF operation-kind draft). Part of
+    # request identity for exactly the reason category and geo are: an
+    # authorization recorded for a transfer must not replay for, or dispatch
+    # as, an airtime purchase under the same tx_id.
+    action_kind: str | None = None
     # 0 = written before request identity covered scope context (a legacy
     # migration row: NULL context is ambiguous between "the request carried
     # none" and "context was never recorded"). 1 = written by identity-aware
@@ -93,6 +98,7 @@ class TxRecord:
         currency,
         merchant_category: str | None = None,
         merchant_geo: str | None = None,
+        action_kind: str | None = None,
     ) -> bool:
         return (
             self.mandate_id,
@@ -101,6 +107,7 @@ class TxRecord:
             self.currency,
             self.merchant_category,
             self.merchant_geo,
+            self.action_kind,
         ) == (
             mandate_id,
             payee,
@@ -108,6 +115,7 @@ class TxRecord:
             currency,
             merchant_category,
             merchant_geo,
+            action_kind,
         )
 
 
@@ -282,6 +290,7 @@ class SQLiteStore:
             ("dispute_state", "TEXT NOT NULL DEFAULT ''"),
             ("merchant_category", "TEXT"),
             ("merchant_geo", "TEXT"),
+            ("action_kind", "TEXT"),
             ("identity_version", "INTEGER NOT NULL DEFAULT 0"),
         ):  # migrate a pre-0.5 store
             if col not in tcols:
@@ -371,7 +380,7 @@ class SQLiteStore:
                 "SELECT tx_id, mandate_id, payee, amount, currency, allowed, check_id, "
                 "status, clamped, requested_amount, effective_amount, effective_cap, "
                 "decided_at, refunded_amount, dispute_state, merchant_category, merchant_geo, "
-                "identity_version FROM txs WHERE tx_id = ?",
+                "action_kind, identity_version FROM txs WHERE tx_id = ?",
                 (tx_id,),
             ).fetchone()
         if row is None:
@@ -380,7 +389,7 @@ class SQLiteStore:
                         bool(row[8]), row[9], row[10], row[11],
                         row[12], row[13], row[14] or "",
                         merchant_category=row[15], merchant_geo=row[16],
-                        identity_version=row[17])
+                        action_kind=row[17], identity_version=row[18])
 
     def put_tx(self, tx: TxRecord) -> None:
         with self._lock:
@@ -389,8 +398,8 @@ class SQLiteStore:
                 "(tx_id, mandate_id, payee, amount, currency, allowed, check_id, "
                 "status, clamped, requested_amount, effective_amount, effective_cap, "
                 "decided_at, refunded_amount, dispute_state, merchant_category, merchant_geo, "
-                "identity_version) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "action_kind, identity_version) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     tx.tx_id,
                     tx.mandate_id,
@@ -409,6 +418,7 @@ class SQLiteStore:
                     tx.dispute_state,
                     tx.merchant_category,
                     tx.merchant_geo,
+                    tx.action_kind,
                     tx.identity_version,
                 ),
             )

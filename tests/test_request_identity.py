@@ -244,3 +244,65 @@ def test_migrated_schema_preserves_existing_rows(tmp_path):
     tx = store.get_tx("TX-OLD")
     assert tx is not None and tx.payee == "tesco" and tx.identity_version == 0
 
+def test_kind_substitution_on_retry_conflicts(store):
+    """The reviewer's scenario verbatim: authorized as transfer, retried as
+    airtime under the same tx_id."""
+    m = make_in_store(store, action_kinds=["transfer", "buy_airtime"])
+    d1 = enforce(m, "mama", 500, "GBP", at=T0 + 60, action_kind="transfer", tx_id="TX-K1")
+    assert d1.allowed
+    d2 = enforce(m, "mama", 500, "GBP", at=T0 + 120, action_kind="buy_airtime", tx_id="TX-K1")
+    assert not d2.allowed and d2.check == "TX_CONFLICT"
+
+
+def test_kind_dropped_on_retry_conflicts(store):
+    m = make_in_store(store, action_kinds=["transfer", "buy_airtime"])
+    enforce(m, "mama", 500, "GBP", at=T0 + 60, action_kind="transfer", tx_id="TX-K2")
+    d2 = enforce(m, "mama", 500, "GBP", at=T0 + 120, tx_id="TX-K2")
+    assert not d2.allowed and d2.check == "TX_CONFLICT"
+
+
+def test_kind_identical_retry_replays(store):
+    m = make_in_store(store, action_kinds=["transfer"])
+    enforce(m, "mama", 500, "GBP", at=T0 + 60, action_kind="transfer", tx_id="TX-K3")
+    d2 = enforce(m, "mama", 500, "GBP", at=T0 + 120, action_kind="transfer", tx_id="TX-K3")
+    assert d2.replayed and d2.allowed
+
+
+def test_claim_kind_substitution_rejected(store):
+    from mandata.enforce import LifecycleError
+    m = make_in_store(store, action_kinds=["transfer", "buy_airtime"])
+    enforce(m, "mama", 500, "GBP", at=T0 + 60, action_kind="transfer", tx_id="TX-K4")
+    with pytest.raises(LifecycleError):
+        claim(m, "TX-K4", "mama", 500, "GBP", action_kind="buy_airtime", at=T0 + 90)
+
+
+def test_claim_binds_with_correct_kind(store):
+    m = make_in_store(store, action_kinds=["transfer"])
+    enforce(m, "mama", 500, "GBP", at=T0 + 60, action_kind="transfer", tx_id="TX-K5")
+    rec = claim(m, "TX-K5", "mama", 500, "GBP", action_kind="transfer", at=T0 + 90)
+    assert rec.status == "CLAIMED"
+
+
+def test_legacy_row_on_kind_declaring_chain_cannot_claim(tmp_path):
+    from mandata.enforce import LifecycleError
+    db = tmp_path / "legacy-kind.db"
+    store = SQLiteStore(db)
+    m = make_in_store(store, action_kinds=["transfer"])
+    insert_legacy_row(db, "TX-K6", m.mandate_id)
+    with pytest.raises(LifecycleError):
+        claim(m, "TX-K6", "tesco", 500, "GBP", action_kind="transfer", at=T0 + 90)
+
+
+def test_kind_context_survives_sqlite_restart(tmp_path):
+    db = tmp_path / "restart-kind.db"
+    store1 = SQLiteStore(db)
+    m = make_in_store(store1, action_kinds=["transfer", "buy_airtime"])
+    enforce(m, "mama", 500, "GBP", at=T0 + 60, action_kind="transfer", tx_id="TX-K7")
+    store2 = SQLiteStore(db)
+    m2 = make_in_store(store2, action_kinds=["transfer", "buy_airtime"])
+    m2.mandate_id = m.mandate_id
+    d = enforce(m2, "mama", 500, "GBP", at=T0 + 120, action_kind="buy_airtime", tx_id="TX-K7")
+    assert not d.allowed and d.check == "TX_CONFLICT"
+    d2 = enforce(m2, "mama", 500, "GBP", at=T0 + 130, action_kind="transfer", tx_id="TX-K7")
+    assert d2.replayed and d2.allowed
+
