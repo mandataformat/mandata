@@ -676,6 +676,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.repeat_json_out:
         args.repeat_json_out.write_text(json.dumps({
             "warnings": results["warnings"],
+            "provenance": results.get("provenance"),
             "repeat_populations": results["repeat_populations"],
             "repeat_arms": results["repeat_arms"],
             "repeat_wrong_detail": results["repeat_wrong_detail"],
