@@ -199,10 +199,8 @@ def verify_credential(
         return False, "credential is for a different agent"
     if credential.bounds_hash != bounds_hash(mandate):
         return False, "bounds altered since credential issued"
-    from ..canon import ms_ceil
-
-    if ms_ceil(at) > credential.expires_at_ms:
-        return False, "credential expired"
+    if not isinstance(credential.expires_at_ms, int) or isinstance(credential.expires_at_ms, bool):
+        return False, "malformed credential expiry"
     payload = hybrid_payload(
         credential.mandate_id, credential.agent, credential.bounds_hash, credential.expires_at_ms
     )
@@ -216,6 +214,17 @@ def verify_credential(
         credential.pq_public_key, payload, credential.pq_signature, CONTEXT_CREDENTIAL
     ):
         return False, "invalid ml-dsa signature"
+    # The identical validity window as the classic path: floored verification
+    # clock, exclusive expiry, signed issuance as lower bound. Authenticity
+    # precedes currency in both mechanisms so the two profiles can never
+    # disagree about a credential's standing (MMF v0.6 timestamp rules).
+    from ..canon import ms_ceil, ms_floor
+
+    now_ms = ms_floor(at)
+    if now_ms < ms_ceil(mandate.issued_at):
+        return False, "credential not yet valid"
+    if now_ms >= credential.expires_at_ms:
+        return False, "credential expired"
     return True, "credential valid"
 
 

@@ -54,7 +54,7 @@ export interface EnforceOptions {
   txId?: string;
   /** MMF intent-scope draft: rail merchant context (MCC string, ISO 3166
    * transacting location). Required when the mandate declares the matching
-   * scope; absent context fails closed or parks under confirmUnscoped. */
+   * scope; absent context fails closed. */
   merchantCategory?: string | null;
   merchantGeo?: string | null;
   /** MMF context-binding draft: digest of the agent's instruction context,
@@ -349,16 +349,19 @@ function evaluate(
   for (const node of chain) {
     if (node.bounds.merchantCategories.length) {
       if (merchantCategory === null) {
-        if (!mandate.bounds.confirmUnscoped) {
-          return [
-            false,
-            "SCOPE_UNVERIFIED",
-            `${label(node, mandate)} declares merchant_categories ` +
-              "but the request carries no merchant_category context",
-            amount,
-            null,
-          ];
-        }
+        // Missing scope context denies. There is deliberately no
+        // unscoped-parking path: confirm() does not collect or bind the
+        // missing context, so a parked unscoped transaction would progress
+        // to dispatch with the restriction never established (the bypass
+        // the Python reference removed; parity required here).
+        return [
+          false,
+          "SCOPE_UNVERIFIED",
+          `${label(node, mandate)} declares merchant_categories ` +
+            "but the request carries no merchant_category context",
+          amount,
+          null,
+        ];
       } else if (!node.bounds.merchantCategories.includes(merchantCategory)) {
         return [
           false,
@@ -373,16 +376,14 @@ function evaluate(
   for (const node of chain) {
     if (node.bounds.geoScope.length) {
       if (merchantGeo === null) {
-        if (!mandate.bounds.confirmUnscoped) {
-          return [
-            false,
-            "SCOPE_UNVERIFIED",
-            `${label(node, mandate)} declares geo_scope ` +
-              "but the request carries no merchant_geo context",
-            amount,
-            null,
-          ];
-        }
+        return [
+          false,
+          "SCOPE_UNVERIFIED",
+          `${label(node, mandate)} declares geo_scope ` +
+            "but the request carries no merchant_geo context",
+          amount,
+          null,
+        ];
       } else if (!geoInScope(merchantGeo, node.bounds.geoScope)) {
         return [
           false,
@@ -416,22 +417,9 @@ function evaluate(
 
   // Confirm scope (leaf governs, like clamp): every hard bound passed, so
   // park for the principal when a soft threshold fires. Unscoped context
-  // reaches here only under confirmUnscoped — a hard denial already
-  // returned otherwise.
+  // never reaches here: it denied above, since confirmation cannot bind
+  // what the request never carried.
   const b = mandate.bounds;
-  const unscoped =
-    b.confirmUnscoped &&
-    ((b.merchantCategories.length > 0 && merchantCategory === null) ||
-      (b.geoScope.length > 0 && merchantGeo === null));
-  if (unscoped) {
-    return [
-      true,
-      "CONFIRM",
-      "request omits declared scope context — parked for principal confirmation",
-      effAmount,
-      effCap,
-    ];
-  }
   // Confidence decay (MMF decay draft): the effective confirm threshold
   // halves once per halflife period since the last principal signal —
   // integer shifts keep the rule deterministic. At zero every positive

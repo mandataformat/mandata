@@ -23,6 +23,8 @@ import {
   canonicalNumber,
   claim,
   credentialPayload,
+  canonicalMandateBytes,
+  expiryMs,
   delegate,
   enforce,
   lpFields,
@@ -322,20 +324,21 @@ for (const v of EVIDENCE) {
 }
 
 for (const v of CREDENTIAL) {
-  test(`credential ${v.id}: ${v.desc}`, () => {
-    // Golden credential vectors: canonical bytes, bounds_hash and the
-    // deterministic Ed25519 signature must reproduce exactly for C01, and
-    // every negative credential (C02+) MUST fail verification (MMF §7).
+  test(`credential ${v.id}: ${v.desc ?? v.kind}`, () => {
+    // MMF v0.6 credential vectors: canonical mandate bytes, payload bytes and
+    // the deterministic Ed25519 signature reproduce exactly for C01; every
+    // negative credential (C02+) MUST fail verification with the pinned
+    // outcome. The v0.5 form of these vectors is archived and must fail here.
     const i = v.inputs ?? v.mandate_inputs;
     const b = i.bounds;
     const bounds = new Bounds({
       maxAmount: b.max_amount,
       currency: b.currency,
-      allowedPayees: b.allowed_payees,
-      expiresInDays: b.expires_in_days,
-      velocityLimit: b.velocity_limit,
-      totalBudget: b.total_budget,
-      budgetWindowDays: b.budget_window_days,
+      allowedPayees: b.allowed_payees ?? [],
+      expiresInDays: b.expires_in_days ?? 30,
+      velocityLimit: b.velocity_limit ?? 0,
+      totalBudget: b.total_budget ?? null,
+      budgetWindowDays: b.budget_window_days ?? 30,
       clamp: b.clamp ?? false,
     });
     const m = new Mandate(i.principal, i.agent, bounds, {
@@ -344,22 +347,6 @@ for (const v of CREDENTIAL) {
     });
     m.parentMandateId = i.parent_mandate_id || null;
 
-    const boundsPayload = Buffer.from(
-      lpFields(
-        m.principal,
-        canonicalNumber(m.issuedAt),
-        m.parentMandateId ?? "",
-        String(bounds.maxAmount),
-        bounds.currency,
-        [...bounds.allowedPayees].sort().join(","),
-        String(bounds.expiresInDays),
-        String(bounds.velocityLimit),
-        bounds.totalBudget === null ? "" : String(bounds.totalBudget),
-        String(bounds.budgetWindowDays),
-        ...(bounds.clamp ? ["true"] : []),
-      ),
-      "utf8",
-    );
     const exp = v.expected;
     if ("credential" in v) {
       // negative vectors: verification MUST fail as specified
@@ -368,21 +355,29 @@ for (const v of CREDENTIAL) {
         mandateId: c.mandate_id,
         agent: c.agent,
         boundsHash: c.bounds_hash,
-        expiresAt: c.expires_at,
+        expiresAtMs: c.expires_at_ms,
         signature: c.signature,
         publicKey: c.public_key,
+        ...(c.credential_format !== undefined ? { credentialFormat: c.credential_format } : {}),
       });
+      // the conformance contract: verification inside the validity window
+      // (issued_at + 100s is deep inside for a 30-day mandate)
       const [ok] = verifyCredential(cred, m, v.principal_public_key_hex, m.issuedAt + 100);
       assert.equal(ok, exp.valid, `${v.id}: expected valid=${exp.valid}`);
       return;
     }
-    assert.equal(boundsPayload.toString("hex"), exp.bounds_payload_hex);
-    assert.equal(boundsHash(m), exp.bounds_hash);
-    const payload = credentialPayload(m.mandateId, m.agent, exp.bounds_hash, m.expiresAt);
-    assert.equal(payload.toString("hex"), exp.payload_hex);
+    assert.equal(
+      canonicalMandateBytes(m).toString("hex"),
+      exp.canonical_mandate_hex,
+      `${v.id}: canonical mandate bytes diverge`,
+    );
+    assert.equal(boundsHash(m), exp.bounds_hash, `${v.id}: bounds hash diverges`);
+    assert.equal(expiryMs(m), exp.expires_at_ms, `${v.id}: expiry derivation diverges`);
+    const payload = credentialPayload(m.mandateId, m.agent, exp.bounds_hash, exp.expires_at_ms);
+    assert.equal(payload.toString("hex"), exp.payload_hex, `${v.id}: payload bytes diverge`);
     const sk = privateKeyFromSeedHex(v.seed_hex);
     assert.equal(publicKeyHex(sk), v.public_key_hex);
-    assert.equal(signHex(sk, payload), exp.signature);
+    assert.equal(signHex(sk, payload), exp.signature, `${v.id}: signature diverges`);
   });
 }
 

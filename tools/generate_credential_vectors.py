@@ -127,9 +127,15 @@ def main():
              "read as compatible.",
              dataclasses.replace(cred, credential_format="MMF-CREDENTIAL-v2"))
     negative("C08", "expiry-type-confusion",
-             "A float expiry is malformed under the integer-millisecond contract even when "
-             "numerically equal.",
-             dataclasses.replace(cred, expires_at_ms=1702592000000.0))
+             "A fractional-millisecond expiry is malformed under the integer-millisecond "
+             "contract. The value is unambiguously non-integral in every language: JSON "
+             "cannot express the int/float type distinction of any implementation "
+             "language, so the cross-language type-confusion contract pins the case "
+             "every implementation can detect. (Stricter typing internal to one "
+             "implementation, such as Python's int/float distinction for numerically "
+             "integral values, is an implementation strictness beyond the shared "
+             "contract and is pinned in that implementation's own suite.)",
+             dataclasses.replace(cred, expires_at_ms=1702592000000.5))
 
     with open("spec/vectors/credential.json", "w") as fh:
         json.dump(vectors, fh, indent=1)

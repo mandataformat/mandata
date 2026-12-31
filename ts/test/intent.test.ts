@@ -42,7 +42,6 @@ function buildBounds(b: any): Bounds {
     geoScope: b.geo_scope ?? [],
     confirmAbove: b.confirm_above ?? null,
     confirmNewPayee: b.confirm_new_payee ?? false,
-    confirmUnscoped: b.confirm_unscoped ?? false,
     confirmTtlSeconds: b.confirm_ttl_seconds ?? 86400,
     decayHalflifeDays: b.decay_halflife_days ?? null,
     revalidateAfterDays: b.revalidate_after_days ?? null,

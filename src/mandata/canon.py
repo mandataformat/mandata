@@ -87,10 +87,11 @@ def v_tuple(fields: list[tuple[str, bytes, bytes]]) -> tuple[bytes, bytes]:
 
 # --- canonical timestamps --------------------------------------------------------
 #
-# Integer Unix milliseconds, exact decimal conversion, conservative direction by
-# purpose: issuance and not-before ceiling, expiry floor, so normalization can
-# never expand either boundary of an authorization window. Verification
-# instants ceiling. New timestamps should be generated integer-native; where a
+# Integer Unix milliseconds, exact conversion, conservative direction by
+# purpose: issuance and not-before ceiling, expiry floor, verification instants
+# floor with an exclusive expiry boundary, so normalization can neither expand
+# an authorization window nor accept outside one. New timestamps should be
+# generated integer-native; where a
 # float-seconds timestamp is supplied, the conversion below is exact because
 # repr() of a double round-trips, so Decimal arithmetic on it is exact
 # arithmetic on the supplied value.

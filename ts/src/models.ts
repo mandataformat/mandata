@@ -79,18 +79,15 @@ export class Bounds {
   // MMF intent-scope draft: the merchant envelope — rail merchant
   // categories (MCC strings) and ISO 3166 geo entries (a country "US"
   // covers its subdivisions "US-OR"). A declared scope makes the context
-  // mandatory: absent context fails closed (SCOPE_UNVERIFIED) or parks
-  // for confirmation when `confirmUnscoped` is set.
+  // mandatory: absent context fails closed (SCOPE_UNVERIFIED).
   readonly merchantCategories: readonly string[];
   readonly geoScope: readonly string[];
   // MMF confirm draft: soft thresholds that park a passed transaction
   // PENDING_CONFIRM instead of authorizing it. `confirmAbove` triggers on
   // the effective amount; `confirmNewPayee` on a payee the mandate has
-  // never authorized to; `confirmUnscoped` on a request omitting declared
-  // scope context. `confirmTtlSeconds` bounds the parked window.
+  // never authorized to; `confirmTtlSeconds` bounds the parked window.
   readonly confirmAbove: number | null;
   readonly confirmNewPayee: boolean;
-  readonly confirmUnscoped: boolean;
   readonly confirmTtlSeconds: number;
   // MMF confidence decay (draft): `confirmAbove` halves once per halflife
   // period since the last principal signal — a stale mandate parks more
@@ -100,6 +97,14 @@ export class Bounds {
   // MMF revalidation draft: stale mandates stop authorizing (and stop
   // dispatching claims) past this interval until revalidate() renews.
   readonly revalidateAfterDays: number | null;
+  // MMF action-scope (v0.6): the action vocabulary the mandate covers
+  // ("purchase", "refund", ...); empty means unrestricted, exactly like the
+  // payee allowlist.
+  readonly actionKinds: readonly string[];
+  // MMF destination binding (#107): permitted (payee, namespace, account)
+  // triples. Empty means unrestricted; a populated list binds dispatch to
+  // one of the enumerated endpoints.
+  readonly allowedDestinations: readonly [string, string, string][];
 
   constructor(init: {
     maxAmount: number;
@@ -114,10 +119,11 @@ export class Bounds {
     geoScope?: string[];
     confirmAbove?: number | null;
     confirmNewPayee?: boolean;
-    confirmUnscoped?: boolean;
     confirmTtlSeconds?: number;
     decayHalflifeDays?: number | null;
     revalidateAfterDays?: number | null;
+    actionKinds?: string[];
+    allowedDestinations?: [string, string, string][];
   }) {
     this.maxAmount = init.maxAmount;
     this.currency = init.currency ?? "GBP";
@@ -131,10 +137,11 @@ export class Bounds {
     this.geoScope = init.geoScope ?? [];
     this.confirmAbove = init.confirmAbove ?? null;
     this.confirmNewPayee = init.confirmNewPayee ?? false;
-    this.confirmUnscoped = init.confirmUnscoped ?? false;
     this.confirmTtlSeconds = init.confirmTtlSeconds ?? 86400;
     this.decayHalflifeDays = init.decayHalflifeDays ?? null;
     this.revalidateAfterDays = init.revalidateAfterDays ?? null;
+    this.actionKinds = init.actionKinds ?? [];
+    this.allowedDestinations = init.allowedDestinations ?? [];
 
     const errors: string[] = [];
     if (!isMinorAmount(this.maxAmount))
@@ -155,16 +162,23 @@ export class Bounds {
     for (const [name, list] of [
       ["merchant_categories", this.merchantCategories],
       ["geo_scope", this.geoScope],
+      ["action_kinds", this.actionKinds],
     ] as const) {
       if (!Array.isArray(list) || !list.every((v) => typeof v === "string" && v))
         errors.push(`${name} must be a list of non-empty strings`);
     }
+    if (
+      !Array.isArray(this.allowedDestinations) ||
+      !this.allowedDestinations.every(
+        (t) =>
+          Array.isArray(t) && t.length === 3 && t.every((v) => typeof v === "string" && v),
+      )
+    )
+      errors.push("allowed_destinations must be a list of non-empty [payee, namespace, account] triples");
     if (this.confirmAbove !== null && !isMinorAmount(this.confirmAbove))
       errors.push("confirm_above must be null or an integer > 0 in minor units");
     if (typeof this.confirmNewPayee !== "boolean")
       errors.push("confirm_new_payee must be a boolean");
-    if (typeof this.confirmUnscoped !== "boolean")
-      errors.push("confirm_unscoped must be a boolean");
     if (!Number.isInteger(this.confirmTtlSeconds) || this.confirmTtlSeconds < 1)
       errors.push("confirm_ttl_seconds must be an integer >= 1");
     if (

@@ -24,7 +24,8 @@ import {
 } from "node:crypto";
 
 import { lpFields, canonicalNumber } from "./canonical";
-import { boundsHash, credentialPayload, verifyCredential as verifyClassic } from "./credentials";
+import { entry, msCeil, msFloor, vInt, vString } from "./canon";
+import { CREDENTIAL_FORMAT, boundsHash, expiryMs, verifyCredential as verifyClassic } from "./credentials";
 import type { Credential } from "./credentials";
 import { privateKeyFromSeedHex, publicKeyHex as edPublicKeyHex, signHex, verifyHex } from "./ed25519";
 import type { EvidenceRecord, Mandate } from "./models";
@@ -124,25 +125,37 @@ export function verify(publicKeyHex_: string, payload: Buffer, signatureHex: str
 // ---------------------------------------------------------------- credentials
 
 /**
- * Signed message under the hybrid profile: the profile identifier is the
- * first length-prefixed field, so a signature from one profile can never be
- * replayed under the other (draft §3.2).
+ * Signed message under the hybrid profile (MMF v0.6 canonical form). The
+ * profile identifier is the first canonical entry, so a signature from one
+ * profile can never be replayed under the other (draft §3.2), and the
+ * credential format constant follows it, so the hybrid signature commits to
+ * the same authority representation version as the classic credential: the
+ * signature mechanism and the canonical contract are orthogonal axes, and
+ * both are inside the signed bytes.
  */
-export function hybridPayload(mandateId: string, agent: string, bh: string, expiresAt: number): Buffer {
-  return Buffer.from(lpFields(PROFILE_HYBRID, mandateId, agent, bh, canonicalNumber(expiresAt)), "utf8");
+export function hybridPayload(mandateId: string, agent: string, bh: string, expiresAtMs: number): Buffer {
+  return Buffer.concat([
+    entry("profile", ...vString(PROFILE_HYBRID)),
+    entry("credential_format", ...vString(CREDENTIAL_FORMAT)),
+    entry("mandate_id", ...vString(mandateId)),
+    entry("agent", ...vString(agent)),
+    entry("bounds_hash", ...vString(bh)),
+    entry("expires_at", ...vInt(expiresAtMs)),
+  ]);
 }
 
 export interface PQCredentialInit {
   mandateId: string;
   agent: string;
   boundsHash: string;
-  expiresAt: number;
+  expiresAtMs: number;
   signature: string;
   publicKey: string;
   pqAlgorithm: string;
   pqPublicKey: string;
   pqSignature: string;
   profile?: string;
+  credentialFormat?: string;
 }
 
 /**
@@ -156,29 +169,31 @@ export class PQCredential {
   mandateId: string;
   agent: string;
   boundsHash: string;
-  expiresAt: number;
+  expiresAtMs: number;
   signature: string; // hex — Ed25519 over the hybrid payload
   publicKey: string; // hex — principal's Ed25519 verify key
   pqAlgorithm: string;
   pqPublicKey: string; // hex — principal's ML-DSA-87 public key
   pqSignature: string; // hex — ML-DSA-87 over the hybrid payload
   profile: string;
+  credentialFormat: string;
 
   constructor(init: PQCredentialInit) {
     this.mandateId = init.mandateId;
     this.agent = init.agent;
     this.boundsHash = init.boundsHash;
-    this.expiresAt = init.expiresAt;
+    this.expiresAtMs = init.expiresAtMs;
     this.signature = init.signature;
     this.publicKey = init.publicKey;
     this.pqAlgorithm = init.pqAlgorithm;
     this.pqPublicKey = init.pqPublicKey;
     this.pqSignature = init.pqSignature;
     this.profile = init.profile ?? PROFILE_HYBRID;
+    this.credentialFormat = init.credentialFormat ?? CREDENTIAL_FORMAT;
   }
 
   payload(): Buffer {
-    return hybridPayload(this.mandateId, this.agent, this.boundsHash, this.expiresAt);
+    return hybridPayload(this.mandateId, this.agent, this.boundsHash, this.expiresAtMs);
   }
 }
 
@@ -191,13 +206,13 @@ export function issueCredential(mandate: Mandate, seedHex: string, pqKey: KeyObj
   requireMldsa();
   const key = privateKeyFromSeedHex(seedHex);
   const bh = boundsHash(mandate);
-  const expiresAt = mandate.expiresAt;
-  const payload = hybridPayload(mandate.mandateId, mandate.agent, bh, expiresAt);
+  const expiresAtMs = expiryMs(mandate);
+  const payload = hybridPayload(mandate.mandateId, mandate.agent, bh, expiresAtMs);
   return new PQCredential({
     mandateId: mandate.mandateId,
     agent: mandate.agent,
     boundsHash: bh,
-    expiresAt,
+    expiresAtMs,
     signature: signHex(key, payload),
     publicKey: edPublicKeyHex(key),
     pqAlgorithm: PQ_ALGORITHM,
@@ -220,13 +235,20 @@ export function verifyCredential(
   const now = at ?? Date.now() / 1000;
 
   if (credential.profile !== PROFILE_HYBRID) return [false, `unknown signing profile '${credential.profile}'`];
+  if (credential.credentialFormat !== CREDENTIAL_FORMAT) return [false, "unsupported credential format"];
   if (credential.publicKey !== expectedPublicKey) return [false, "credential signed by unexpected key"];
   if (credential.pqPublicKey !== expectedPqPublicKey) return [false, "credential signed by unexpected pq key"];
   if (credential.mandateId !== mandate.mandateId) return [false, "credential is for a different mandate"];
   if (credential.agent !== mandate.agent) return [false, "credential is for a different agent"];
   if (credential.boundsHash !== boundsHash(mandate)) return [false, "bounds altered since credential issued"];
-  if (now > credential.expiresAt) return [false, "credential expired"];
-  const payload = credential.payload();
+  if (typeof credential.expiresAtMs !== "number" || !Number.isInteger(credential.expiresAtMs)) {
+    return [false, "malformed credential expiry"];
+  }
+  // The verifier reconstructs the canonical payload from the fields rather
+  // than trusting the artifact's own construction.
+  const payload = hybridPayload(
+    credential.mandateId, credential.agent, credential.boundsHash, credential.expiresAtMs,
+  );
   try {
     if (!verifyHex(credential.publicKey, payload, credential.signature)) {
       return [false, "invalid ed25519 signature"];
@@ -237,6 +259,13 @@ export function verifyCredential(
   if (!verify(credential.pqPublicKey, payload, credential.pqSignature, CONTEXT_CREDENTIAL)) {
     return [false, "invalid ml-dsa signature"];
   }
+  // The identical validity window as the classic path: floored verification
+  // clock, exclusive expiry, signed issuance as lower bound. Authenticity
+  // precedes currency in both mechanisms so the two profiles can never
+  // disagree about a credential's standing (MMF v0.6 timestamp rules).
+  const nowMs = msFloor(now);
+  if (nowMs < msCeil(mandate.issuedAt)) return [false, "credential not yet valid"];
+  if (nowMs >= credential.expiresAtMs) return [false, "credential expired"];
   return [true, "credential valid"];
 }
 
