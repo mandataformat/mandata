@@ -5,6 +5,7 @@ anything other than exactly the signed set, or if any signed field can
 mutate without changing the canonical bytes."""
 
 import dataclasses
+from typing import ClassVar
 
 import pytest
 
@@ -177,7 +178,7 @@ class TestEvidenceCoverage:
 
     # The classification table: SIGNED fields enter canonical_payload;
     # ADVISORY is deliberately unsigned prose; SELF cannot sign itself.
-    EVIDENCE_REGISTRY = {
+    EVIDENCE_REGISTRY: ClassVar[dict] = {
         "event": "signed",
         "tx_id": "signed",
         "mandate_id": "signed",
