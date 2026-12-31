@@ -1,7 +1,8 @@
 """Operation-kind scope (draft): Bounds.action_kinds evaluation rules.
 
 Exercises every rule of the draft operation-kind dimension: mismatch
-denial, fail-closed missing context, confirm_unscoped parking, delegation
+denial, fail-closed missing context, the removal of unscoped-confirmation
+parking (an authorization bypass), delegation
 chain evaluation, validation, and the receipt surface. Mirrors the
 merchant-envelope pattern of tests/test_intent_confirm_refund.py.
 """
@@ -48,18 +49,25 @@ def test_missing_context_fails_closed():
     assert not d.allowed
 
 
-def test_missing_context_parks_under_confirm_unscoped():
-    m = make(action_kinds=["transfer"], confirm_unscoped=True)
-    d = enforce(m, "ibrahim", 500_000, "NGN", at=T0 + 60)
-    assert d.allowed and d.check == "CONFIRM"
-
-
-def test_supplied_out_of_scope_kind_denies_even_under_confirm_unscoped():
-    m = make(action_kinds=["transfer"], confirm_unscoped=True)
-    d = enforce(m, "mama_line", 500_000, "NGN", at=T0 + 60, action_kind="buy_airtime")
-    assert not d.allowed and d.check == "ACTION_KIND", (
-        "confirm_unscoped parks absent context; it never rescues a present mismatch"
+def test_missing_context_never_parks():
+    """Regression for the unscoped-confirmation bypass: parking a transaction
+    whose scope was never established let confirmation grant dispatch authority
+    over an unproven restriction. There is no opt-in: missing context denies,
+    and completing it means a fresh evaluation, not a confirmation."""
+    m = make(action_kinds=["transfer"])
+    d = enforce(m, "ibrahim", 500_000, "NGN", at=T0 + 60, tx_id="t-miss")
+    assert not d.allowed and d.check == "SCOPE_UNVERIFIED" and d.status == "DENIED"
+    fresh = enforce(m, "ibrahim", 500_000, "NGN", at=T0 + 120,
+                    action_kind="transfer", tx_id="t-fresh")
+    assert fresh.allowed and fresh.check == "WITHIN", (
+        "the resolution path is a fresh evaluation carrying complete context"
     )
+
+
+def test_supplied_out_of_scope_kind_denies():
+    m = make(action_kinds=["transfer"])
+    d = enforce(m, "mama_line", 500_000, "NGN", at=T0 + 60, action_kind="buy_airtime")
+    assert not d.allowed and d.check == "ACTION_KIND"
 
 
 def test_ancestor_envelope_constrains_child():

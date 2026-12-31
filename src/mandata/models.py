@@ -174,8 +174,13 @@ class Bounds:
     # ``geo_scope`` carries ISO 3166-1 alpha-2 countries or alpha-2 plus
     # subdivision ("US", "US-OR"). A request whose rail context does not
     # supply the declared dimension is out of scope — the gate fails
-    # closed (SCOPE_UNVERIFIED), or parks the transaction for principal
-    # confirmation when ``confirm_unscoped`` is set.
+    # closed (SCOPE_UNVERIFIED). Scope restrictions are hard authority
+    # boundaries: an unbound confirmation cannot establish the missing
+    # context, so there is no confirmation substitute. (An earlier draft
+    # parked unscoped requests for confirmation; that path let a
+    # restriction progress to dispatch without ever being established
+    # and was removed. Context-collecting clarification is #81/#89
+    # design work.)
     merchant_categories: tuple[str, ...] | list[str] = ()
     geo_scope: tuple[str, ...] | list[str] = ()
     # MMF operation-kind scope (draft): restrict which kinds of operation
@@ -184,19 +189,45 @@ class Bounds:
     # measurement: in the Yola intent-failure benchmark replay, wrong
     # airtime purchases proposed against transfer instructions satisfied
     # every payee/amount dimension the gate can see. Non-empty ⇒ the
-    # request must carry a matching ``action_kind`` context; absent context
-    # fails closed (SCOPE_UNVERIFIED) or parks under ``confirm_unscoped``.
+    # request must carry a matching ``action_kind`` context; absent
+    # context fails closed (SCOPE_UNVERIFIED).
     action_kinds: tuple[str, ...] | list[str] = ()
+    # MMF destination-account scope (draft): restrict which destination
+    # accounts the mandate authorizes, bound to the payee they belong to.
+    # Each entry is a structured triple ``(payee, namespace, account)``:
+    # payee is the mandate-namespace payee identity, namespace is an opaque
+    # rail-defined string uniquely qualifying the account space (network
+    # and institution, e.g. a rail-assigned network/institution code), and
+    # account is the stable account identifier within that namespace —
+    # never a display alias. The triple structure is deliberate: no
+    # concatenated canonical string exists anywhere in the mechanism, so
+    # there is no delimiter for payee or account text to collide with.
+    # Binding is payee-aware: an entry authorizing account A for payee X
+    # authorizes nothing for payee Y, and a different account belonging to
+    # the same payee is a substitution, denied like any other. Empty =>
+    # destinations unrestricted (existing behaviour preserved); non-empty
+    # => the request must carry matching destination context or fail
+    # closed. What this cannot establish: when two accounts are both
+    # legitimately authorized, which one the customer intended. That
+    # remains an intent-binding problem.
+    allowed_destinations: tuple[tuple[str, str, str], ...] | list = ()
     # MMF confirm scope (draft): a transaction that passes every hard bound
     # parks as PENDING_CONFIRM instead of AUTHORIZED when it crosses a soft
     # threshold. ``confirm_above`` triggers on the effective amount;
-    # ``confirm_new_payee`` on a payee the mandate has never authorized to;
-    # ``confirm_unscoped`` on a request that omits declared scope context.
+    # ``confirm_new_payee`` on a payee the mandate has never authorized to.
     # Reservations ARE held while pending and released by reject() or the
-    # TTL auto-void. Leaf governs, like clamp.
+    # TTL auto-void. Leaf governs, like clamp. Confirmation is coherent
+    # here because the parked transaction is fully scoped: the envelope
+    # was proven at decision time, which is what the confirmation-step
+    # assumption ("no re-evaluation") relies on. There is deliberately no
+    # unscoped-parking flag: parking a transaction whose scope context is
+    # missing cannot be resolved by confirmation, because confirm() does
+    # not collect or bind the missing context — the restriction would
+    # progress to dispatch without ever being established. Missing scope
+    # context denies; completing it means a fresh evaluation carrying the
+    # context under proper request identity.
     confirm_above: int | None = None
     confirm_new_payee: bool = False
-    confirm_unscoped: bool = False
     # Seconds a PENDING_CONFIRM transaction waits for the principal before
     # auto-voiding; the slot consumes an authorization either way.
     confirm_ttl_seconds: int = 86400
@@ -217,7 +248,11 @@ class Bounds:
             errors.append("max_amount must be an integer > 0 in minor units")
         if not isinstance(self.currency, str) or not self.currency:
             errors.append("currency must be a non-empty string")
-        if isinstance(self.allowed_payees, str) or not all(
+        # Collection-typed authority fields must be genuine sequences:
+        # iteration-based validation alone passes empty strings, empty
+        # mappings and other malformed containers vacuously, silently
+        # reading a malformed restriction as no restriction at all.
+        if not isinstance(self.allowed_payees, (tuple, list)) or not all(
             isinstance(p, str) and p for p in self.allowed_payees
         ):
             errors.append("allowed_payees must be a list of non-empty strings")
@@ -233,14 +268,30 @@ class Bounds:
             errors.append("clamp must be a boolean")
         for name in ("merchant_categories", "geo_scope", "action_kinds"):
             seq = getattr(self, name)
-            if isinstance(seq, str) or not all(isinstance(v, str) and v for v in seq):
+            if not isinstance(seq, (tuple, list)) or not all(
+                isinstance(v, str) and v for v in seq
+            ):
                 errors.append(f"{name} must be a list of non-empty strings")
+        if not isinstance(self.allowed_destinations, (tuple, list)):
+            errors.append(
+                "allowed_destinations must be a list of (payee, namespace, account) triples"
+            )
+        else:
+            for entry in self.allowed_destinations:
+                if (
+                    not isinstance(entry, (tuple, list))
+                    or len(entry) != 3
+                    or not all(isinstance(v, str) and v for v in entry)
+                ):
+                    errors.append(
+                        "allowed_destinations entries must be (payee, namespace, account) "
+                        "triples of non-empty strings"
+                    )
+                    break
         if self.confirm_above is not None and not is_minor_amount(self.confirm_above):
             errors.append("confirm_above must be null or an integer > 0 in minor units")
         if not isinstance(self.confirm_new_payee, bool):
             errors.append("confirm_new_payee must be a boolean")
-        if not isinstance(self.confirm_unscoped, bool):
-            errors.append("confirm_unscoped must be a boolean")
         if (
             not isinstance(self.confirm_ttl_seconds, int)
             or self.confirm_ttl_seconds < 1
@@ -431,6 +482,43 @@ class EvidenceRecord:
     # the record, so the chain commits byte-for-byte to the artifact as
     # presented; "" on every other record, which serialise identically.
     artifact_digest: str = ""
+    # Destination-account draft: set on DECISION/REPLAY/CLAIM records for
+    # requests carrying complete destination context when the log holds a
+    # commitment key — the keyed HMAC commitment to the canonical
+    # destination identity, bound to this record's mandate and transaction
+    # identity. Hashed into the record like artifact_digest, so the chain
+    # itself commits to the destination: removal or substitution of the
+    # commitment invalidates the record hash, which is the whole point.
+    # "" on every other record, which serialise identically.
+    destination_commitment: str = ""
+
+    def __post_init__(self) -> None:
+        # Digest-valued canonical fields must be well-formed lowercase hex
+        # SHA-256 digests when present. Beyond catching corruption early, the
+        # format constraint is part of the canonical-ambiguity defense: the
+        # optional-field positions are only unambiguous because tagged and
+        # untagged appends cannot be length-crafted into one another.
+        for value, name in (
+            (self.artifact_digest, "artifact_digest"),
+            (self.destination_commitment, "destination_commitment"),
+        ):
+            if value and (
+                len(value) != 64
+                or not all(c in "0123456789abcdef" for c in value)
+            ):
+                raise ValueError(f"{name} must be a lowercase hex SHA-256 digest")
+        # Permitted combinations: each digest binds a specific record purpose.
+        # A REVALIDATED record is not a payment decision and carries no
+        # destination; a decision-shaped record carries no revalidation
+        # artifact. The exclusivity is a schema invariant, not a coincidence.
+        if self.artifact_digest and self.event != "REVALIDATED":
+            raise ValueError("artifact_digest is only valid on REVALIDATED records")
+        if self.destination_commitment and self.event not in ("DECISION", "REPLAY", "CLAIM"):
+            raise ValueError(
+                "destination_commitment is only valid on DECISION, REPLAY or CLAIM records"
+            )
+        if self.artifact_digest and self.destination_commitment:
+            raise ValueError("a record cannot carry both artifact and destination digests")
 
     @property
     def reason(self) -> str:
@@ -475,8 +563,20 @@ class EvidenceRecord:
         # so every existing record hash stays byte-identical.
         if self.clamped:
             fields += ["true", str(self.requested_amount), str(self.effective_cap)]
+        # Optional digest fields carry their field identity into the canonical
+        # form. Length-prefixing prevents delimiter collisions but not
+        # ambiguity between optional fields: two same-position digests would
+        # otherwise serialize identically whichever field supplied them, so a
+        # record could lose one commitment while keeping its hash. The domain
+        # tag makes the two positions structurally distinct — a tagged append
+        # is two fields, an untagged value can never collide with it because
+        # length-prefixes make the field count self-evident in the bytes.
+        # Both tags append only when their field is present, so records
+        # without either digest serialize exactly as before.
         if self.artifact_digest:
-            fields.append(self.artifact_digest)
+            fields += ["MMF-ARTIFACT-DIGEST-v1", self.artifact_digest]
+        if self.destination_commitment:
+            fields += ["MMF-DEST-COMMIT-v1", self.destination_commitment]
         fields.append(self.prev_hash)
         return lp_fields(*fields)
 

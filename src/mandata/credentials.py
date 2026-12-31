@@ -42,6 +42,15 @@ def bounds_hash(mandate: Mandate) -> str:
         # Omitted when false/absent, so existing bounds_hash values and golden
         # credential vectors stay byte-identical.
         *(["true"] if b.clamp else []),
+        # MMF destination-account draft: destination restrictions are
+        # authority-bearing, so the signature must cover them. Encoding is
+        # nested length-prefixing over the sorted triples: no delimiter
+        # anywhere, so payee, namespace or account text cannot collide.
+        # Omitted when empty so existing hashes stay byte-identical.
+        *([lp_fields(*sorted(
+            lp_fields(*triple) for triple in
+            (tuple(e) for e in b.allowed_destinations)
+        ))] if b.allowed_destinations else []),
     )
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 

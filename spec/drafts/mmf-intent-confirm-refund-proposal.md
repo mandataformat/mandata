@@ -1,9 +1,11 @@
 # Proposal: intent scope, CONFIRM verdict, and post-settlement evidence
 
-**Status:** draft for discussion — not yet normative. §§2.1–2.7 are
-implemented in the Python reference (unreleased; TypeScript port pending
-ratification) — `pytest tests/test_intent_confirm_refund.py` exercises
-every rule herein.
+**Status:** draft for discussion — not yet normative. §§2.1–2.7, 2.9,
+2.10 and 2.12 are implemented in the Python reference (unreleased;
+TypeScript port pending ratification) — `pytest
+tests/test_intent_confirm_refund.py tests/test_action_kind_scope.py
+tests/test_request_identity.py tests/test_destination_binding.py`
+exercises every rule herein.
 **Target:** next spec minor (v0.4.x line or v0.5 alongside clamp)
 **Motivation:** the authorization-vs-intent gap observed in production
 agentic commerce. A canonical failure mode: an agent asked to book "a
@@ -55,14 +57,31 @@ New check IDs: `CATEGORY` (MCC mismatch), `GEO` (jurisdiction mismatch),
 CONFIRM`, not AUTHORIZED.
 `Bounds.confirm_new_payee: bool = False` — first-seen payee within the
 allowlist ⇒ CONFIRM.
-`Bounds.confirm_unscoped: bool = True` — when intent-scope bounds are set
-but the request carries no category/geo context ⇒ CONFIRM (rather than
-SCOPE_UNVERIFIED denial; lets under-instrumented rails ask instead of
-fail).
+
+An earlier revision of this draft carried `confirm_unscoped`, parking
+requests that omitted declared scope context for principal confirmation.
+It is removed as an authorization bypass: confirmation grants dispatch
+authority without re-evaluation and neither collects nor binds the
+missing context, so a scope restriction could progress all the way to a
+claimable transaction without ever being established. Missing scope
+context denies `SCOPE_UNVERIFIED` unconditionally; completing it means a
+fresh evaluation carrying the context under proper request identity.
+Context-collecting clarification is a separate design (#81/#89), and it
+must produce a fresh, properly bound request rather than approve an
+unproven one. Confirmation remains coherent for amount and new-payee
+triggers because those parked transactions are fully scoped: the
+envelope was proven at decision time.
 
 Semantics:
-- A CONFIRM decision reserves nothing; it produces `PENDING` evidence
-  (`DECISION CONFIRM` record) and is not claimable.
+- A CONFIRM decision HOLDS its reservation against every chain member
+  while parked — this is load-bearing, not a detail: without it, an
+  agent could park unlimited value in parallel pending transactions and
+  defeat the budget entirely. The reservation releases on reject(),
+  expiry auto-void or settlement-path resolution. The decision produces
+  `PENDING` evidence (`DECISION CONFIRM` record) and is not claimable
+  until confirmed. (An earlier revision of this paragraph said the
+  opposite; it was wrong about the implementation and about the
+  financial guarantee, which is the second of those that matters.)
 - `confirm(mandate, tx_id)` — principal acknowledgment — transitions the
   stored authorization to AUTHORIZED and appends `CONFIRMED` evidence
   naming the confirming principal.
@@ -298,8 +317,9 @@ merchant+total only, which is exactly the Portland-Maine hole. Extend:
   `merchant_categories`/`geo_scope`
 - CartMandate merchant MCC + merchant country ⇒ passed as evaluation
   context to `enforce()`
-- `confirm_unscoped` interacts with AP2's "human present vs absent"
-  signal where available
+- AP2's "human present vs absent" signal, where available, informs the
+  integration's own confirmation policy; it cannot relax scope
+  verification, which is mandatory whenever scope is declared
 
 ### 2.9 Operation-kind scope (`action_kinds`)
 
@@ -309,8 +329,8 @@ merchant+total only, which is exactly the Portland-Maine hole. Extend:
 `Bounds.action_kinds: tuple[str, ...] = ()` — rail-native operation kind
 labels ("transfer", "buy_airtime", "pay_bill", "purchase"). Non-empty ⇒
 the request must carry a matching `action_kind` evaluation context.
-Absent context fails closed (`SCOPE_UNVERIFIED`) or parks under
-`confirm_unscoped`; a supplied kind outside the declared set denies as
+Absent context fails closed (`SCOPE_UNVERIFIED`); a supplied kind
+outside the declared set denies as
 `ACTION_KIND`. Evaluation order: payee, then operation kind, then the
 merchant envelope, then velocity and budget — operation kind is the
 coarsest scope dimension, so its failure wins first. Chain evaluation is
@@ -441,6 +461,153 @@ them green does not ship. They are stated before the intent-binding
 design (issues #69-#71, IB-02/IB-04 of the review correspondence) so
 that the design is constrained by them rather than retrofitted to them.
 
+### 2.12 Destination-account binding (`allowed_destinations`)
+
+**Status: implemented in the Python reference (unreleased draft);
+`pytest tests/test_destination_binding.py` exercises every rule.
+TypeScript port pending ratification; no cross-implementation
+conformance is claimed until shared vectors exist.**
+
+`Bounds.allowed_destinations: tuple[tuple[str, str, str], ...] = ()` —
+structured triples `(payee, namespace, account)`, empty meaning
+unrestricted. The triple structure is deliberate and security-relevant:
+no concatenated canonical string exists anywhere in the mechanism, so
+there is no delimiter for payee, namespace or account text to collide
+with. The three concepts the field distinguishes:
+
+- **payee** — the mandate-namespace payee identity, the same string
+  `allowed_payees` constrains;
+- **namespace** — an opaque rail-defined string uniquely qualifying the
+  account space. Account numbers are not unique across banks, networks
+  or jurisdictions, so the network/institution qualification is part of
+  the identity itself, not a hint. Rails define their own namespace
+  values (a network identifier, a network-plus-institution code); the
+  gate compares them as opaque strings and never parses them;
+- **account** — the stable account identifier within the namespace,
+  never a display alias. Aliases resolve to stable identifiers in the
+  rail integration, upstream of the gate.
+
+Non-empty ⇒ the request must carry `destination_namespace` and
+`destination_account` evaluation context resolving the actual payment
+endpoint. Incomplete context fails closed (`SCOPE_UNVERIFIED`)
+unconditionally — destination is a hard authority boundary and
+confirmation must not substitute for establishing that the requested
+endpoint is permitted. A supplied triple outside the declared set
+denies as `DESTINATION`. The binding is payee-aware by construction: an
+entry authorizing account A for payee X authorizes nothing for payee Y,
+and a different account belonging to the same payee is a substitution
+denied identically — the failure family of ACC-E17 in the Yola
+benchmark, where the payee was legitimate and the account was not.
+
+**Endpoint authenticity is an integration requirement, and it is not
+established by the gate.** The context supplied to `enforce()` MUST be
+the rail-resolved endpoint identity, not an agent-supplied label: an
+enforcement decision over a label the agent chose freely is a decision
+over nothing. `claim()` binds the destination pair exactly like the
+payee tuple, so the instruction submitted to the rail must be the
+request that was authorized — a mismatch at claim means money would
+leave for the wrong account, and that is precisely where the binding is
+strongest. But claim-time binding proves only consistency: that the
+destination at dispatch equals the destination at authorization. It
+does not independently prove that the destination identifier
+corresponds to the actual account receiving the money. That final
+guarantee is the rail integration's responsibility: the integration
+must resolve endpoint identity faithfully at evaluation time and
+execute against exactly that endpoint at settlement. Where the rail
+itself resolves an alias at execution time, the resolution must happen
+before evaluation, not after. Request identity covers both fields:
+adding, dropping or changing a destination under the same tx_id
+conflicts as TX_CONFLICT, at the gate and across restarts, and legacy
+rows fail closed on destination-declaring chains exactly as for the
+other scope dimensions.
+
+**Lifecycle validation.** Request identity generations are
+dimension-aware: records written before destination identity was
+captured (identity versions 0 and 1) fail closed at claim on
+destination-declaring chains, exactly as version-0 records already did
+for the earlier scope dimensions. Independently of generation, `claim()`
+revalidates completeness at the dispatch boundary: a record missing
+context the chain requires cannot dispatch, however it arose, because
+the restriction was never established for it. `confirm()` applies the
+same validation before granting dispatch authority — confirmation of an
+unproven record is refused, and the resolution in every such case is a
+fresh evaluation carrying complete context, never approval of the
+incomplete one.
+
+**Evidence commitment.** Decision and claim records carry a keyed
+commitment to the canonical destination identity in a dedicated
+canonical field (`destination_commitment`), computed by the gate — the
+trusted boundary — as HMAC-SHA256 over the domain-separated,
+length-prefixed form of the mandate identity, transaction identity and
+destination triple. Three properties are load-bearing. First, the field
+is covered by the record hash: the advisory detail string is deliberately
+outside the chain's canonical form, so anything carrying a security
+commitment must live in canonical fields — removal or substitution of
+the commitment invalidates the record hash exactly like any other
+canonical field tampering. Second, the mandate and transaction identity
+are inside the HMAC: a commitment valid for one transaction verifies
+against no other, so commitments cannot be transplanted between records,
+and the commitment itself does not correlate repeated payments to the
+same account — parties without the key cannot use it to link transactions
+by endpoint. (The precision matters: transaction records remain linkable
+through everything else they contain; the commitment merely adds no
+account-correlation channel of its own.) The same transaction's decision
+and claim records carry the identical value — the consistency property
+audit verifies. Third, the key exists because account numbers are
+low-entropy: an unkeyed hash would be enumerable by anyone holding
+exported evidence. Verification is independent but authorized — the
+principal or gate operator discloses the commitment key to auditors
+through the same channel that authorizes audit access.
+
+Serialization compatibility must be stated precisely. Both digests are
+conditionally appended with explicit domain tags, so a record carrying
+NEITHER digest serializes byte-identically to its pre-commitment form:
+every conformance vector and every production chain, none of which carry
+either digest, is unaffected and remains verifiable. The boundary is
+exactly that and no wider: a record carrying an artifact digest produced
+before the digests were domain-tagged would re-hash differently under
+the tagged form. That break is acceptable because signed revalidation is
+unreleased draft surface that has never shipped in any versioned
+artifact, but it is a real break in form and must not be misrepresented
+as compatibility. The same discipline applies to any future canonical
+field: conditional serialization preserves history only for records that
+do not carry the new field.
+
+Two trust properties must be stated rather than assumed. An HMAC is
+symmetric: any party holding the commitment key can produce any
+commitment, so the commitment provides no non-repudiation against key
+holders — the evidence's independence derives from the gate signature
+and external anchoring trust model, not from the HMAC. And the key is
+deployment configuration with no rotation support in this draft: a
+changed key makes prior commitments unverifiable and produces visibly
+discontinuous evidence rather than silently matching evidence, which is
+the correct failure shape but an operational dead end for in-flight
+audit. Key versioning, rotation, scoped auditor access and continuity
+enforcement are #71/#83 follow-up design work. Keys must be generated
+with os.urandom(32) or stronger and protected like the gate signing key;
+the implementation rejects shorter keys because a weak key is the same
+exposure as unkeyed hashing with extra steps.
+
+**Audit limitation, stated explicitly.** A log without a configured key
+writes no commitment, and there is no fallback to unkeyed hashing. The
+absence of a commitment MUST NOT be interpreted as independently
+verified destination evidence: it means the deployment cannot demonstrate
+destination binding through the evidence chain at all. Deployments
+treating destination evidence as load-bearing must configure the key
+and protect it like the gate signing key. The complete evidence
+mechanism (including how commitments compose with whole-instruction
+binding) remains #71/#83 design work; this draft-stage commitment is
+the audit floor, not the ceiling.
+
+**Measured limits — read before relying on this field.** Destination
+binding establishes whether an account is permitted, never whether it
+was the account the customer intended for this payment. When two
+accounts are both legitimately authorized — a customer's own savings
+and current accounts, both of a landlord's accounts — the gate cannot
+choose between them, because authorization is not intent. That remains
+the intent-verification layer's problem (#81-#83, #88), and evaluation
+of this mechanism must not claim otherwise.
+
 ## 3. Conformance vector plan
 
 - Geo/category allow/mismatch/absent-context (V-GEO/CAT/SCOPE set)
@@ -458,7 +625,7 @@ that the design is constrained by them rather than retrofitted to them.
 - `revalidate_after` boundary (equal vs past), REVALIDATED evidence
 - Negative vectors: re-claim after confirm-TTL expiry; dispute on
   AUTHORIZED; refund exceeding settled amount
-- Operation-kind allow/mismatch/absent-context; confirm_unscoped parking;
+- Operation-kind allow/mismatch/absent-context fail-closed;
   ancestor-envelope narrowing; first-failure ordering against the
   merchant envelope (V-ACTION set, when vectors are cut)
 - Confirmation invariant vectors (V-CONFIRM-SEC set): self-originated

@@ -1,7 +1,7 @@
 {
   "version": "mmf-intent-confirm-refund-draft",
   "status": "DRAFT, not normative. See spec/drafts/mmf-intent-confirm-refund-proposal.md",
-  "description": "Intent scope, CONFIRM verdict, confidence decay, revalidation and post-settlement vectors (lifecycle format). New bound keys: merchant_categories, geo_scope, confirm_above, confirm_new_payee, confirm_unscoped, confirm_ttl_seconds, decay_halflife_days, revalidate_after_days. New tx context keys: merchant_category, merchant_geo, context_hash. New step ops: confirm, reject, revalidate, refund, dispute, resolve_dispute. Amounts are integers in minor units.",
+  "description": "Intent scope, CONFIRM verdict, confidence decay, revalidation and post-settlement vectors (lifecycle format). New bound keys: merchant_categories, geo_scope, confirm_above, confirm_new_payee, confirm_ttl_seconds, decay_halflife_days, revalidate_after_days. New tx context keys: merchant_category, merchant_geo, context_hash. New step ops: confirm, reject, revalidate, refund, dispute, resolve_dispute. Amounts are integers in minor units.",
   "vectors": [
     {
       "id": "G01",
@@ -41,16 +41,19 @@
     },
     {
       "id": "G04",
-      "desc": "confirm_unscoped parks a request omitting declared scope context instead of denying",
-      "mandate": {"mandate_id": "m1", "bounds": {"max_amount": 50000, "currency": "USD", "geo_scope": ["US"], "confirm_unscoped": true}},
+      "desc": "missing scope context denies SCOPE_UNVERIFIED with no confirmation pathway; the resolution is a fresh evaluation carrying complete context",
+      "mandate": {"mandate_id": "m1", "bounds": {"max_amount": 50000, "currency": "USD", "geo_scope": ["US"]}},
       "steps": [
         {
           "tx": {"tx_id": "t1", "payee": "hotel.example", "amount": 27500, "at": 1000, "currency": "USD"},
-          "expect": {"allowed": true, "check": "CONFIRM", "status": "PENDING_CONFIRM"}
+          "expect": {"allowed": false, "check": "SCOPE_UNVERIFIED", "status": "DENIED"}
         },
-        {"confirm": "t1", "at": 1100, "expect": {"status": "AUTHORIZED"}}
+        {
+          "tx": {"tx_id": "t2", "payee": "hotel.example", "amount": 27500, "at": 1100, "currency": "USD", "merchant_geo": "US-OR"},
+          "expect": {"allowed": true, "check": "WITHIN", "status": "AUTHORIZED"}
+        }
       ],
-      "events": ["DECISION", "CONFIRM"]
+      "events": ["DECISION", "DECISION"]
     },
     {
       "id": "C01",
