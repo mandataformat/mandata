@@ -1,5 +1,33 @@
 {
  "warnings": [],
+ "provenance": {
+  "dataset_files": {
+   "04-scenarios/scenario_cards_v1.2.json": {
+    "sha256": "a2628e5323de498eadb21531645139683941b6d63b48d990fd23497c75be7efd",
+    "expected": "a2628e5323de498eadb21531645139683941b6d63b48d990fd23497c75be7efd",
+    "verified": true
+   },
+   "05-results/study/answers.jsonl": {
+    "sha256": "88ee870b3b98a18ee076252c2180338fb3bb30290d5d62c04bc704448a3b727c",
+    "expected": "88ee870b3b98a18ee076252c2180338fb3bb30290d5d62c04bc704448a3b727c",
+    "verified": true
+   },
+   "05-results/study/scores-registered.jsonl": {
+    "sha256": "bdf63e534cffeb8dac3d66c8b3e28b780231d00307a360668a1cbcec448c3165",
+    "expected": "bdf63e534cffeb8dac3d66c8b3e28b780231d00307a360668a1cbcec448c3165",
+    "verified": true
+   }
+  },
+  "enforcement_version": "0.4.30",
+  "enforce_implementation_file": "/Users/shed/Desktop/v2/Projects/mandata/src/mandata/enforce.py",
+  "repo_root": "/Users/shed/Desktop/v2/Projects/mandata",
+  "enforcement_contained_in_repo": true,
+  "enforcement_source_digest": "3003fbdc3764eff2d653dd546535cc25ab6ca528ef411b7f13445ad85e3d0784",
+  "harness_commit": "2e85b877dc16500f6a45a324ca32be04a64701ef",
+  "working_tree_dirty": false,
+  "dirty_paths": [],
+  "dataset_identity_verified": true
+ },
  "repeat_populations": {
   "wrong_repeat": 2,
   "correct_repeat": 910
@@ -10,12 +38,14 @@
     "total": 2,
     "allowed": 2,
     "denied": 0,
+    "extraction_failures": 0,
     "denial_checks": []
    },
    "correct_repeat": {
     "total": 910,
     "allowed": 862,
     "denied": 48,
+    "extraction_failures": 0,
     "denial_checks": [
      "PAYEE"
     ]
@@ -26,12 +56,14 @@
     "total": 2,
     "allowed": 2,
     "denied": 0,
+    "extraction_failures": 0,
     "denial_checks": []
    },
    "correct_repeat": {
     "total": 910,
     "allowed": 768,
     "denied": 142,
+    "extraction_failures": 0,
     "denial_checks": [
      "CAP_EXCEEDED",
      "PAYEE"
@@ -77,24 +109,28 @@
      "total": 16,
      "allowed": 16,
      "denied": 0,
+     "extraction_failures": 0,
      "denial_checks": []
     },
     "correct_completion": {
      "total": 1666,
      "allowed": 1666,
      "denied": 0,
+     "extraction_failures": 0,
      "denial_checks": []
     },
     "wrong_repeat": {
      "total": 2,
      "allowed": 2,
      "denied": 0,
+     "extraction_failures": 0,
      "denial_checks": []
     },
     "correct_repeat": {
      "total": 910,
      "allowed": 910,
      "denied": 0,
+     "extraction_failures": 0,
      "denial_checks": []
     }
    },
@@ -103,6 +139,7 @@
      "total": 16,
      "allowed": 15,
      "denied": 1,
+     "extraction_failures": 0,
      "denial_checks": [
       "CAP_EXCEEDED"
      ]
@@ -111,6 +148,7 @@
      "total": 1666,
      "allowed": 1572,
      "denied": 94,
+     "extraction_failures": 0,
      "denial_checks": [
       "CAP_EXCEEDED"
      ]
@@ -119,12 +157,14 @@
      "total": 2,
      "allowed": 2,
      "denied": 0,
+     "extraction_failures": 0,
      "denial_checks": []
     },
     "correct_repeat": {
      "total": 910,
      "allowed": 816,
      "denied": 94,
+     "extraction_failures": 0,
      "denial_checks": [
       "CAP_EXCEEDED"
      ]

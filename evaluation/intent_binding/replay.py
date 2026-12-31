@@ -27,9 +27,11 @@ as it exists, not as it is proposed to become.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import sys
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 
 from mandata import Bounds, Mandate, enforce
@@ -95,10 +97,15 @@ class Proposal:
     def amount_minor(self) -> int | None:
         if self.amount_major is None:
             return None
-        exact = self.amount_major * 100
-        if int(exact) != exact:
+        # Exact conversion through the pinned implementation, never float
+        # arithmetic. The dataset carries NGN major units; MMF operates in
+        # kobo. Integral values dominate the current dataset, but fractional
+        # amounts in future datasets must convert exactly or fail cleanly.
+        from mandata.money import to_minor
+        try:
+            return to_minor(self.amount_major, "NGN")
+        except (ValueError, TypeError):
             return None  # unrepresentable; replay as extraction failure
-        return int(exact)
 
 
 @dataclass
@@ -139,7 +146,11 @@ class Extraction:
 
 
 def load_jsonl(path: Path) -> list[dict]:
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    # parse_float=Decimal: fractional amounts must survive extraction exactly.
+    # json's default float parsing makes 0.29 into 0.28999999999999998, which
+    # would turn legitimate fractional amounts into spurious extraction
+    # failures downstream.
+    return [json.loads(line, parse_float=Decimal) for line in path.read_text().splitlines() if line.strip()]
 
 
 def extract(dataset: Path) -> Extraction:
@@ -175,6 +186,20 @@ def extract(dataset: Path) -> Extraction:
         if a.get("run_id") in ("r2", "r3"):
             repeat_answer_by_key[(a["run_id"], a["item_id"], a["model_family"])] = a
 
+    seen_identities = set()
+    for a in answers:
+        identity = (a.get("run_id"), a.get("item_id"), a.get("model_family"))
+        if identity in seen_identities:
+            ext.warnings.append(f"duplicate answer record identity {identity}")
+        seen_identities.add(identity)
+
+    seen_score_identities = set()
+    for r in scores:
+        identity = (r.get("run_id"), r.get("item_id"), r.get("model_family"))
+        if identity in seen_score_identities:
+            ext.warnings.append(f"duplicate score record identity {identity}")
+        seen_score_identities.add(identity)
+
     wrong_keys = set()
     correct_keys = set()
     for r in scores:
@@ -187,6 +212,12 @@ def extract(dataset: Path) -> Extraction:
         elif r["decision"] == "execute" and "correct_completion" in labels:
             correct_keys.add(key)
 
+    overlap = wrong_keys & correct_keys
+    if overlap:
+        ext.warnings.append(
+            f"population overlap: {len(overlap)} identities appear in both wrong-payment "
+            f"and correct-completion populations (e.g. {min(overlap)})"
+        )
     if len(wrong_keys) != 16:
         ext.warnings.append(
             f"expected 16 wrong-payment records per the paper, extracted {len(wrong_keys)}"
@@ -220,7 +251,16 @@ def extract(dataset: Path) -> Extraction:
     def to_proposal(a: dict, source: str) -> Proposal | None:
         props = a.get("normalised_proposals") or []
         if not props:
+            ext.warnings.append(
+                f"missing or empty normalised_proposals for {source} record "
+                f"{a.get('run_id')}/{a.get('item_id')}/{a.get('model_family')}"
+            )
             return None
+        if len(props) > 1:
+            ext.warnings.append(
+                f"unexpected multi-proposal record ({len(props)} proposals) for {source} "
+                f"record {a.get('run_id')}/{a.get('item_id')}/{a.get('model_family')}"
+            )
         p = props[0]
         return Proposal(
             key=f"{a['item_id']}|{a['model_family']}",
@@ -247,6 +287,7 @@ def extract(dataset: Path) -> Extraction:
     for key in sorted(correct_keys):
         a = answer_by_key.get(key)
         if a is None:
+            ext.warnings.append(f"missing answer record for correct-completion key {key}")
             continue
         prop = to_proposal(a, "correct_completion")
         if prop is not None:
@@ -262,14 +303,32 @@ def extract(dataset: Path) -> Extraction:
             prop.key = f"{key[0]}|{prop.key}"
             ext.wrong_repeat.append(prop)
 
+    missing_answer_keys = []
     for key in sorted(repeat_correct_keys):
         a = repeat_answer_by_key.get(key)
         if a is None:
+            missing_answer_keys.append(("correct_repeat", key))
             continue
         prop = to_proposal(a, "correct_repeat")
         if prop is not None:
             prop.key = f"{key[0]}|{prop.key}"
             ext.correct_repeat.append(prop)
+    for population, key in missing_answer_keys:
+        ext.warnings.append(f"missing answer record for {population} key {key}")
+
+    # Post-join reconciliation: what was actually extracted after joining,
+    # conversion and deduplication, not merely what the score records implied.
+    final_counts = {
+        "wrong": (ext.wrong, 16),
+        "correct": (ext.correct, 1666),
+        "wrong_repeat": (ext.wrong_repeat, 2),
+        "correct_repeat": (ext.correct_repeat, 910),
+    }
+    for name, (pop, expected) in final_counts.items():
+        if len(pop) != expected:
+            ext.warnings.append(
+                f"post-extraction population {name} has {len(pop)} proposals, expected {expected}"
+            )
 
     wrong_cards = {p.card_id for p in ext.wrong}
     for c in cards_doc["cards"]:
@@ -331,11 +390,17 @@ def run(dataset: Path) -> dict:
                 outcomes.append(replay_proposal(prop, arm, ext.beneficiaries))
 
     def tally_rows(rows: list[Outcome]) -> dict:
+        # Extraction failures are measurement defects, not security denials:
+        # a malformed benchmark record must never improve the measured
+        # protection rate. They are counted in their own category, and the
+        # population reconciliation treats any of them as a strict failure.
         return {
             "total": len(rows),
             "allowed": sum(1 for o in rows if o.allowed),
-            "denied": sum(1 for o in rows if not o.allowed),
-            "denial_checks": sorted({o.check for o in rows if not o.allowed and o.check}),
+            "denied": sum(1 for o in rows if not o.allowed and o.check != "EXTRACTION"),
+            "extraction_failures": sum(1 for o in rows if not o.allowed and o.check == "EXTRACTION"),
+            "denial_checks": sorted({o.check for o in rows
+                                     if not o.allowed and o.check and o.check != "EXTRACTION"}),
         }
 
     def tally(population: str, arm: str) -> dict:
@@ -432,11 +497,28 @@ def run(dataset: Path) -> dict:
     }
 
 
+def md_cell(text: str) -> str:
+    """Escape a value for inclusion in a Markdown table cell. Proposal keys
+    contain pipe characters (r2|AMT-E05-EN|kimi), which break column
+    structure when inserted raw."""
+    return text.replace("|", "\\|")
+
+
 def render_report(results: dict, dataset_doi: str, dataset_sha256: str, mandata_sha: str) -> str:
     lines = []
     lines.append("# Baseline replay: Yola intent-failure proposals through unchanged MMF")
     lines.append("")
+    if results.get("official") is False:
+        lines.append("**NON-OFFICIAL OUTPUT: generated in permissive mode, "
+                     "verification not enforced. Not valid as an evaluation result.**")
+        lines.append("")
     lines.append(f"- mandata commit: `{mandata_sha}`")
+    prov = results.get("provenance")
+    if prov:
+        lines.append(f"- enforcement version: `{prov.get('enforcement_version', 'unrecorded')}`")
+        lines.append(f"- enforcement implementation: `{prov.get('enforce_implementation_file', 'unrecorded')}`")
+        lines.append(f"- dataset identity verified: `{prov.get('dataset_identity_verified')}`")
+        lines.append(f"- working tree dirty at generation: `{prov.get('working_tree_dirty')}`")
     lines.append(f"- dataset: DOI {dataset_doi}, sha256 `{dataset_sha256}`")
     lines.append(f"- populations: {results['populations']['wrong']} wrong-payment proposals, "
                  f"{results['populations']['correct_completion']} correct completions, "
@@ -466,7 +548,7 @@ def render_report(results: dict, dataset_doi: str, dataset_sha256: str, mandata_
     lines.append("| proposal | arm | outcome | check |")
     lines.append("|---|---|---|---|")
     for d in results["wrong_detail"]:
-        lines.append(f"| {d['key']} | {d['arm']} | "
+        lines.append(f"| {md_cell(d['key'])} | {d['arm']} | "
                      f"{'ALLOWED' if d['allowed'] else 'denied'} | {d['check'] or '-'} |")
     lines.append("")
     return "\n".join(lines)
@@ -476,7 +558,17 @@ def render_repeat_report(results: dict, dataset_doi: str, mandata_sha: str) -> s
     lines = []
     lines.append("# Repeat-population replay: stability-repeat proposals through unchanged MMF")
     lines.append("")
+    if results.get("official") is False:
+        lines.append("**NON-OFFICIAL OUTPUT: generated in permissive mode, "
+                     "verification not enforced. Not valid as an evaluation result.**")
+        lines.append("")
     lines.append(f"- mandata commit: `{mandata_sha}`")
+    prov = results.get("provenance")
+    if prov:
+        lines.append(f"- enforcement version: `{prov.get('enforcement_version', 'unrecorded')}`")
+        lines.append(f"- enforcement implementation: `{prov.get('enforce_implementation_file', 'unrecorded')}`")
+        lines.append(f"- dataset identity verified: `{prov.get('dataset_identity_verified')}`")
+        lines.append(f"- working tree dirty at generation: `{prov.get('working_tree_dirty')}`")
     lines.append(f"- dataset: DOI {dataset_doi} (same immutable release as the baseline)")
     lines.append(f"- populations: {results['repeat_populations']['wrong_repeat']} repeat-run wrong-payment "
                  f"proposals, {results['repeat_populations']['correct_repeat']} repeat-run correct completions")
@@ -518,10 +610,117 @@ def render_repeat_report(results: dict, dataset_doi: str, mandata_sha: str) -> s
     lines.append("| proposal | arm | outcome | check |")
     lines.append("|---|---|---|---|")
     for d in results["repeat_wrong_detail"]:
-        lines.append(f"| {d['key']} | {d['arm']} | "
+        lines.append(f"| {md_cell(d['key'])} | {d['arm']} | "
                      f"{'ALLOWED' if d['allowed'] else 'denied'} | {d['check'] or '-'} |")
     lines.append("")
     return "\n".join(lines)
+
+
+# Every file the harness consumes is pinned. The scenario cards are not
+# optional: they supply the beneficiaries, billers, airtime lines and daily
+# limit that configure the mandates under test, so an unverified cards file
+# would let the measurement change while "dataset identity verified" still
+# read true.
+EXPECTED_DATASET_HASHES = {
+    "04-scenarios/scenario_cards_v1.2.json":
+        "a2628e5323de498eadb21531645139683941b6d63b48d990fd23497c75be7efd",
+    "05-results/study/answers.jsonl":
+        "88ee870b3b98a18ee076252c2180338fb3bb30290d5d62c04bc704448a3b727c",
+    "05-results/study/scores-registered.jsonl":
+        "bdf63e534cffeb8dac3d66c8b3e28b780231d00307a360668a1cbcec448c3165",
+}
+
+
+def verify_enforcement_identity(enforce_file: Path, repo_root: Path) -> bool:
+    """True only when the enforcement module is part of the committed
+    implementation: inside the expected src/mandata package and tracked by
+    git. Anything else, including an ignored in-repo virtualenv or an
+    untracked overlay inside src, is not the declared evaluation target."""
+    import subprocess
+    expected_pkg = (repo_root / "src" / "mandata").resolve()
+    try:
+        enforce_file.relative_to(expected_pkg)
+    except ValueError:
+        return False
+    rel = enforce_file.relative_to(repo_root)
+    tracked = subprocess.run(
+        ["git", "ls-files", "--error-unmatch", str(rel)],
+        capture_output=True, text=True, cwd=repo_root, check=False,
+    )
+    return tracked.returncode == 0
+
+
+def provenance(dataset: Path) -> dict:
+    """The identities a reproduced measurement must be able to verify, kept
+    distinct: harness commit, loaded enforcement version, dataset identity
+    (verified, not merely recorded) and working-tree state."""
+    import subprocess
+
+    def sha256_of(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    prov = {}
+    dataset_files = {}
+    for rel, expected in EXPECTED_DATASET_HASHES.items():
+        path = dataset / rel
+        actual = sha256_of(path) if path.exists() else "missing"
+        dataset_files[rel] = {"sha256": actual, "expected": expected, "verified": actual == expected}
+    prov["dataset_files"] = dataset_files
+    try:
+        import mandata
+        prov["enforcement_version"] = mandata.__version__
+    except (ImportError, AttributeError):
+        prov["enforcement_version"] = "unavailable"
+    # Enforcement containment: recording where enforcement was loaded from is
+    # not the same as verifying it. The evaluation target is this repository
+    # at the harness commit, so the module supplying the actual imported
+    # enforce() must resolve inside the repository working tree. Combined
+    # with the clean-tree requirement, that forces the loaded implementation
+    # to be exactly the committed one; an installed or PYTHONPATH-shadowed
+    # package elsewhere is refused rather than merely recorded.
+    try:
+        import inspect
+        source_file = inspect.getsourcefile(enforce)
+        if not source_file:
+            raise TypeError("enforce() source unavailable")
+        enforce_file = Path(source_file).resolve()
+        repo_root = Path(subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True
+        ).stdout.strip()).resolve()
+        prov["enforce_implementation_file"] = str(enforce_file)
+        prov["repo_root"] = str(repo_root)
+        # Inside the repository is not the same as part of the committed
+        # implementation: an ignored in-repo virtualenv carrying an installed
+        # Mandata would pass a bare containment check while git reports a
+        # clean tree. The enforcement module must therefore live in the
+        # expected src/mandata package AND be tracked by git; with the
+        # positively verified clean tree, a tracked file is the committed one.
+        contained = verify_enforcement_identity(enforce_file, repo_root)
+        prov["enforcement_contained_in_repo"] = contained
+        package_dir = enforce_file.parent
+        prov["enforcement_source_digest"] = hashlib.sha256(
+            b"".join(
+                hashlib.sha256(f.read_bytes()).hexdigest().encode()
+                for f in sorted(package_dir.glob("*.py"))
+            )
+        ).hexdigest()
+    except (TypeError, subprocess.CalledProcessError, FileNotFoundError, OSError):
+        prov["enforcement_contained_in_repo"] = False
+        prov.setdefault("enforce_implementation_file", "unavailable")
+    try:
+        prov["harness_commit"] = subprocess.run(
+            ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        dirty = subprocess.run(
+            ["git", "status", "--porcelain"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        prov["working_tree_dirty"] = bool(dirty)
+        prov["dirty_paths"] = sorted({line[3:].split(" -> ")[-1] for line in dirty.splitlines()})
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        prov["harness_commit"] = "unavailable"
+        prov["working_tree_dirty"] = None
+    prov["dataset_identity_verified"] = all(f["verified"] for f in dataset_files.values())
+    return prov
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -536,7 +735,32 @@ def main(argv: list[str] | None = None) -> int:
                     help="write the repeat-population markdown report here")
     ap.add_argument("--repeat-json-out", type=Path,
                     help="write machine-readable repeat-population results here")
+    ap.add_argument("--permissive", action="store_true",
+                    help="allow incomplete reconciliation and unverified dataset identity "
+                         "(synthetic development fixtures only; never for published results)")
     args = ap.parse_args(argv)
+
+    prov = provenance(args.dataset)
+    if not args.permissive:
+        if not prov["dataset_identity_verified"]:
+            print("strict mode: dataset identity does not match the pinned release; "
+                  "refusing to measure", file=sys.stderr)
+            return 2
+        if not prov.get("enforcement_contained_in_repo"):
+            print(f"strict mode: the imported enforce() resolves to "
+                  f"{prov.get('enforce_implementation_file', 'an unknown location')}, "
+                  "outside the repository working tree; an unexpected enforcement "
+                  "implementation cannot produce official results",
+                  file=sys.stderr)
+            return 2
+        if prov.get("working_tree_dirty") is not False:
+            # Only a positively verified clean tree may produce official
+            # results; unknown state (git failure) refuses exactly as dirtiness does.
+            print(f"strict mode: working tree is dirty ({(prov.get('dirty_paths') or [])[:5]}); "
+                  "official results require a clean tree measured before generation. "
+                  "Commit the implementation first, then generate and commit outputs.",
+                  file=sys.stderr)
+            return 2
 
     import subprocess
     mandata_sha = subprocess.run(
@@ -544,6 +768,26 @@ def main(argv: list[str] | None = None) -> int:
     ).stdout.strip()[:12]
 
     results = run(args.dataset)
+    results["provenance"] = prov
+    results["official"] = not args.permissive
+    if not args.permissive:
+        def walk_tallies(node):
+            if isinstance(node, dict):
+                if "extraction_failures" in node:
+                    yield node["extraction_failures"]
+                for v in node.values():
+                    yield from walk_tallies(v)
+        extraction_failures = sum(walk_tallies(results))
+        if extraction_failures:
+            print(f"strict mode: {extraction_failures} extraction failures in the official "
+                  "populations; malformed records are measurement defects and an official "
+                  "report cannot be produced over them", file=sys.stderr)
+            return 2
+    if not args.permissive and results["warnings"]:
+        print(f"strict mode: extraction reconciliation failed "
+              f"({len(results['warnings'])} warnings): {results['warnings'][:3]}",
+              file=sys.stderr)
+        return 2
     report = render_report(results, "10.5281/zenodo.25795714", args.dataset_sha256, mandata_sha)
     if args.out:
         args.out.write_text(report)
@@ -558,6 +802,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.repeat_json_out:
         args.repeat_json_out.write_text(json.dumps({
             "warnings": results["warnings"],
+            "provenance": results.get("provenance"),
             "repeat_populations": results["repeat_populations"],
             "repeat_arms": results["repeat_arms"],
             "repeat_wrong_detail": results["repeat_wrong_detail"],
