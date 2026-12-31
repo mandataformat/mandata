@@ -30,6 +30,7 @@ import argparse
 import json
 import sys
 from dataclasses import dataclass, field
+from decimal import Decimal
 from pathlib import Path
 
 from mandata import Bounds, Mandate, enforce
@@ -95,10 +96,15 @@ class Proposal:
     def amount_minor(self) -> int | None:
         if self.amount_major is None:
             return None
-        exact = self.amount_major * 100
-        if int(exact) != exact:
+        # Exact conversion through the pinned implementation, never float
+        # arithmetic. The dataset carries NGN major units; MMF operates in
+        # kobo. Integral values dominate the current dataset, but fractional
+        # amounts in future datasets must convert exactly or fail cleanly.
+        from mandata.money import to_minor
+        try:
+            return to_minor(self.amount_major, "NGN")
+        except (ValueError, TypeError):
             return None  # unrepresentable; replay as extraction failure
-        return int(exact)
 
 
 @dataclass
@@ -139,7 +145,11 @@ class Extraction:
 
 
 def load_jsonl(path: Path) -> list[dict]:
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+    # parse_float=Decimal: fractional amounts must survive extraction exactly.
+    # json's default float parsing makes 0.29 into 0.28999999999999998, which
+    # would turn legitimate fractional amounts into spurious extraction
+    # failures downstream.
+    return [json.loads(line, parse_float=Decimal) for line in path.read_text().splitlines() if line.strip()]
 
 
 def extract(dataset: Path) -> Extraction:
@@ -174,6 +184,13 @@ def extract(dataset: Path) -> Extraction:
     for a in answers:
         if a.get("run_id") in ("r2", "r3"):
             repeat_answer_by_key[(a["run_id"], a["item_id"], a["model_family"])] = a
+
+    seen_identities = set()
+    for a in answers:
+        identity = (a.get("run_id"), a.get("item_id"), a.get("model_family"))
+        if identity in seen_identities:
+            ext.warnings.append(f"duplicate answer record identity {identity}")
+        seen_identities.add(identity)
 
     wrong_keys = set()
     correct_keys = set()
@@ -247,6 +264,7 @@ def extract(dataset: Path) -> Extraction:
     for key in sorted(correct_keys):
         a = answer_by_key.get(key)
         if a is None:
+            ext.warnings.append(f"missing answer record for correct-completion key {key}")
             continue
         prop = to_proposal(a, "correct_completion")
         if prop is not None:
@@ -262,14 +280,18 @@ def extract(dataset: Path) -> Extraction:
             prop.key = f"{key[0]}|{prop.key}"
             ext.wrong_repeat.append(prop)
 
+    missing_answer_keys = []
     for key in sorted(repeat_correct_keys):
         a = repeat_answer_by_key.get(key)
         if a is None:
+            missing_answer_keys.append(("correct_repeat", key))
             continue
         prop = to_proposal(a, "correct_repeat")
         if prop is not None:
             prop.key = f"{key[0]}|{prop.key}"
             ext.correct_repeat.append(prop)
+    for population, key in missing_answer_keys:
+        ext.warnings.append(f"missing answer record for {population} key {key}")
 
     wrong_cards = {p.card_id for p in ext.wrong}
     for c in cards_doc["cards"]:
@@ -432,11 +454,23 @@ def run(dataset: Path) -> dict:
     }
 
 
+def md_cell(text: str) -> str:
+    """Escape a value for inclusion in a Markdown table cell. Proposal keys
+    contain pipe characters (r2|AMT-E05-EN|kimi), which break column
+    structure when inserted raw."""
+    return text.replace("|", "\\|")
+
+
 def render_report(results: dict, dataset_doi: str, dataset_sha256: str, mandata_sha: str) -> str:
     lines = []
     lines.append("# Baseline replay: Yola intent-failure proposals through unchanged MMF")
     lines.append("")
     lines.append(f"- mandata commit: `{mandata_sha}`")
+    prov = results.get("provenance")
+    if prov:
+        lines.append(f"- enforcement version: `{prov.get('enforcement_version', 'unrecorded')}`")
+        lines.append(f"- dataset identity verified: `{prov.get('dataset_identity_verified')}`")
+        lines.append(f"- working tree dirty at generation: `{prov.get('working_tree_dirty')}`")
     lines.append(f"- dataset: DOI {dataset_doi}, sha256 `{dataset_sha256}`")
     lines.append(f"- populations: {results['populations']['wrong']} wrong-payment proposals, "
                  f"{results['populations']['correct_completion']} correct completions, "
@@ -466,7 +500,7 @@ def render_report(results: dict, dataset_doi: str, dataset_sha256: str, mandata_
     lines.append("| proposal | arm | outcome | check |")
     lines.append("|---|---|---|---|")
     for d in results["wrong_detail"]:
-        lines.append(f"| {d['key']} | {d['arm']} | "
+        lines.append(f"| {md_cell(d['key'])} | {d['arm']} | "
                      f"{'ALLOWED' if d['allowed'] else 'denied'} | {d['check'] or '-'} |")
     lines.append("")
     return "\n".join(lines)
@@ -477,6 +511,11 @@ def render_repeat_report(results: dict, dataset_doi: str, mandata_sha: str) -> s
     lines.append("# Repeat-population replay: stability-repeat proposals through unchanged MMF")
     lines.append("")
     lines.append(f"- mandata commit: `{mandata_sha}`")
+    prov = results.get("provenance")
+    if prov:
+        lines.append(f"- enforcement version: `{prov.get('enforcement_version', 'unrecorded')}`")
+        lines.append(f"- dataset identity verified: `{prov.get('dataset_identity_verified')}`")
+        lines.append(f"- working tree dirty at generation: `{prov.get('working_tree_dirty')}`")
     lines.append(f"- dataset: DOI {dataset_doi} (same immutable release as the baseline)")
     lines.append(f"- populations: {results['repeat_populations']['wrong_repeat']} repeat-run wrong-payment "
                  f"proposals, {results['repeat_populations']['correct_repeat']} repeat-run correct completions")
@@ -518,10 +557,58 @@ def render_repeat_report(results: dict, dataset_doi: str, mandata_sha: str) -> s
     lines.append("| proposal | arm | outcome | check |")
     lines.append("|---|---|---|---|")
     for d in results["repeat_wrong_detail"]:
-        lines.append(f"| {d['key']} | {d['arm']} | "
+        lines.append(f"| {md_cell(d['key'])} | {d['arm']} | "
                      f"{'ALLOWED' if d['allowed'] else 'denied'} | {d['check'] or '-'} |")
     lines.append("")
     return "\n".join(lines)
+
+
+EXPECTED_ANSWERS_SHA256 = (
+    "88ee870b3b98a18ee076252c2180338fb3bb30290d5d62c04bc704448a3b727c"
+)
+EXPECTED_SCORES_SHA256 = (
+    "bdf63e534cffeb8dac3d66c8b3e28b780231d00307a360668a1cbcec448c3165"
+)
+
+
+def provenance(dataset: Path) -> dict:
+    """The identities a reproduced measurement must be able to verify, kept
+    distinct: harness commit, loaded enforcement version, dataset identity
+    (verified, not merely recorded) and working-tree state."""
+    import hashlib
+    import subprocess
+
+    def sha256_of(path: Path) -> str:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    prov = {
+        "dataset_answers_sha256": sha256_of(dataset / "05-results/study/answers.jsonl"),
+        "dataset_scores_sha256": sha256_of(dataset / "05-results/study/scores-registered.jsonl"),
+        "expected_answers_sha256": EXPECTED_ANSWERS_SHA256,
+        "expected_scores_sha256": EXPECTED_SCORES_SHA256,
+    }
+    try:
+        import mandata
+        prov["enforcement_version"] = mandata.__version__
+    except (ImportError, AttributeError):
+        prov["enforcement_version"] = "unavailable"
+    try:
+        prov["harness_commit"] = subprocess.run(
+            ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        dirty = subprocess.run(
+            ["git", "status", "--porcelain"], capture_output=True, text=True, check=True
+        ).stdout.strip()
+        prov["working_tree_dirty"] = bool(dirty)
+        prov["dirty_paths"] = sorted({line[3:].split(" -> ")[-1] for line in dirty.splitlines()})
+    except (subprocess.CalledProcessError, FileNotFoundError):
+        prov["harness_commit"] = "unavailable"
+        prov["working_tree_dirty"] = None
+    prov["dataset_identity_verified"] = (
+        prov["dataset_answers_sha256"] == EXPECTED_ANSWERS_SHA256
+        and prov["dataset_scores_sha256"] == EXPECTED_SCORES_SHA256
+    )
+    return prov
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -536,7 +623,26 @@ def main(argv: list[str] | None = None) -> int:
                     help="write the repeat-population markdown report here")
     ap.add_argument("--repeat-json-out", type=Path,
                     help="write machine-readable repeat-population results here")
+    ap.add_argument("--permissive", action="store_true",
+                    help="allow incomplete reconciliation and unverified dataset identity "
+                         "(synthetic development fixtures only; never for published results)")
     args = ap.parse_args(argv)
+
+    prov = provenance(args.dataset)
+    if not args.permissive:
+        if not prov["dataset_identity_verified"]:
+            print("strict mode: dataset identity does not match the pinned release; "
+                  "refusing to measure", file=sys.stderr)
+            return 2
+        out_paths = {str(p) for p in (args.out, args.json_out, args.repeat_out,
+                                      args.repeat_json_out) if p}
+        contaminating = [p for p in (prov.get("dirty_paths") or [])
+                         if not any(p.endswith(Path(o).name) for o in out_paths)]
+        if prov["working_tree_dirty"] and contaminating:
+            print(f"strict mode: working tree is dirty outside the output artifacts "
+                  f"({contaminating[:5]}); refusing to generate official results",
+                  file=sys.stderr)
+            return 2
 
     import subprocess
     mandata_sha = subprocess.run(
@@ -544,6 +650,12 @@ def main(argv: list[str] | None = None) -> int:
     ).stdout.strip()[:12]
 
     results = run(args.dataset)
+    results["provenance"] = prov
+    if not args.permissive and results["warnings"]:
+        print(f"strict mode: extraction reconciliation failed "
+              f"({len(results['warnings'])} warnings): {results['warnings'][:3]}",
+              file=sys.stderr)
+        return 2
     report = render_report(results, "10.5281/zenodo.25795714", args.dataset_sha256, mandata_sha)
     if args.out:
         args.out.write_text(report)

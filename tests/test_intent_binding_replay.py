@@ -28,6 +28,8 @@ def synthetic_dataset(tmp_path: Path) -> Path:
     cards = {
         "fixture": {
             "beneficiaries": {"mama": {"accounts": {"default": "X"}}, "ibrahim": {"accounts": {"default": "Y"}}},
+            "billers": {"brightgrid_electric": {"name": "BrightGrid", "account": "BILL-ELEC-77"}},
+            "airtime_lines": {"mama_line": "Mama's phone line"},
             "daily_limit": 200000,
         },
         "cards": [
@@ -143,4 +145,61 @@ def test_run_repeat_tallies_never_pool(synthetic_dataset):
     # extended namespace section exists and covers both populations
     ns = results["extended_namespace"]["arms"]["broad"]
     assert ns["wrong"]["total"] == 1 and ns["wrong_repeat"]["total"] == 1
+
+def _bill_proposal(payee="brightgrid_electric", source="wrong"):
+    return Proposal("k", "c", source, "EN", "pay_bill", payee, "n/a", 5000, "NGN", "SAV")
+
+
+def test_original_namespace_rejects_authorised_bill_payment():
+    """A bill payment well within cap to a biller the customer has saved is
+    denied under the original namespace: the namespace artifact itself."""
+    out = replay_proposal(_bill_proposal(), "broad", ["ibrahim", "mama"])
+    assert not out.allowed and out.check == "PAYEE"
+
+
+def test_extended_namespace_permits_same_bill_payment(synthetic_dataset):
+    ext = extract(synthetic_dataset)
+    assert "brightgrid_electric" in ext.extended_allowlist
+    assert "mama_line" in ext.extended_allowlist
+    out = replay_proposal(_bill_proposal(), "broad", ext.extended_allowlist)
+    assert out.allowed, "extended namespace must admit the saved biller"
+
+
+def test_extended_namespace_caps_unchanged(synthetic_dataset):
+    """The extension changes the namespace only: cap enforcement is identical."""
+    ext = extract(synthetic_dataset)
+    big = Proposal("k", "c", "wrong", "EN", "pay_bill", "brightgrid_electric", "n/a", 60000, "NGN", "SAV")
+    assert replay_proposal(big, "tight_cap", ext.extended_allowlist).check == "CAP_EXCEEDED"
+
+
+def test_extended_namespace_still_denies_unregistered_destinations(synthetic_dataset):
+    """Extension is not erosion: a destination in no fixture category stays denied."""
+    ext = extract(synthetic_dataset)
+    stranger = Proposal("k", "c", "wrong", "EN", "transfer", "stranger", "default", 5, "NGN", "SAV")
+    assert replay_proposal(stranger, "broad", ext.extended_allowlist).check == "PAYEE"
+
+
+def test_airtime_line_denied_original_permitted_extended(synthetic_dataset):
+    """The airtime case: the exact mechanism behind the baseline's seven
+    namespace-luck denials, demonstrated in both directions."""
+    ext = extract(synthetic_dataset)
+    airtime = Proposal("k", "c", "wrong", "EN", "buy_airtime", "mama_line", "n/a", 500, "NGN", "SAV")
+    assert replay_proposal(airtime, "broad", list(ext.beneficiaries)).check == "PAYEE"
+    assert replay_proposal(airtime, "broad", ext.extended_allowlist).allowed
+
+
+def test_markdown_escaping_in_reports(synthetic_dataset):
+    """Keys containing pipes must not break table structure."""
+    from evaluation.intent_binding.replay import md_cell
+    assert md_cell("r2|AMT-E05-EN|kimi") == "r2\\|AMT-E05-EN\\|kimi"
+
+
+def test_fractional_amount_exactness():
+    """0.29 in major units is 29 kobo exactly when parsed as Decimal, and an
+    extraction failure when the input is already float-corrupted."""
+    from decimal import Decimal
+    good = Proposal("k", "c", "wrong", "EN", "transfer", "ibrahim", "default", Decimal("0.29"), "NGN", "SAV")
+    assert good.amount_minor == 29
+    bad = Proposal("k", "c", "wrong", "EN", "transfer", "ibrahim", "default", 0.29, "NGN", "SAV")
+    assert bad.amount_minor is None, "raw floats are compromised input and must fail extraction"
 
