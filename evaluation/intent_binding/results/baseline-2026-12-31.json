@@ -430,7 +430,7 @@
    "mandata": "b8e3ff1773794752581511755bc49868ae70d51477f0b1f3ce4793b7d4884327",
    "mandata.money": "ac174dcca1322a287562a115c2fedcc58f6b4a0ecb735ad7525d2d613c837d6d"
   },
-  "harness_commit": "44f55ac4debbaf6a92bd321720dda149d3ac61e3",
+  "harness_commit": "492389cc0c96edc5df06247f73e671a5185d5589",
   "working_tree_dirty": false,
   "dirty_paths": [],
   "dataset_identity_verified": true

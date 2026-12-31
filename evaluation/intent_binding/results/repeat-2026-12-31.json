@@ -1,5 +1,21 @@
 {
  "warnings": [],
+ "provenance": {
+  "dataset_answers_sha256": "88ee870b3b98a18ee076252c2180338fb3bb30290d5d62c04bc704448a3b727c",
+  "dataset_scores_sha256": "bdf63e534cffeb8dac3d66c8b3e28b780231d00307a360668a1cbcec448c3165",
+  "expected_answers_sha256": "88ee870b3b98a18ee076252c2180338fb3bb30290d5d62c04bc704448a3b727c",
+  "expected_scores_sha256": "bdf63e534cffeb8dac3d66c8b3e28b780231d00307a360668a1cbcec448c3165",
+  "enforcement_version": "0.4.30",
+  "enforcement_module": "/Users/shed/Desktop/v2/Projects/mandata/src/mandata/__init__.py",
+  "enforcement_module_hashes": {
+   "mandata": "b8e3ff1773794752581511755bc49868ae70d51477f0b1f3ce4793b7d4884327",
+   "mandata.money": "ac174dcca1322a287562a115c2fedcc58f6b4a0ecb735ad7525d2d613c837d6d"
+  },
+  "harness_commit": "492389cc0c96edc5df06247f73e671a5185d5589",
+  "working_tree_dirty": false,
+  "dirty_paths": [],
+  "dataset_identity_verified": true
+ },
  "repeat_populations": {
   "wrong_repeat": 2,
   "correct_repeat": 910
