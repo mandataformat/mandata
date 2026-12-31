@@ -503,7 +503,11 @@ class TestSignedRevalidation:
         import json
         rec = log.records[-1]
         artifact = json.loads(rec.detail)
-        artifact["signature"] = "00" + artifact["signature"][2:]
+        # Corruption must differ from the original byte: a leading "00" would
+        # otherwise leave the signature unchanged (~1/256 of runs, since the
+        # mandate id and hence the signed message vary per run).
+        lead = artifact["signature"][:2]
+        artifact["signature"] = ("00" if lead != "00" else "01") + artifact["signature"][2:]
         rec = dataclasses.replace(rec, detail=json.dumps(artifact))
         from mandata.revalidation import RevalidationInstruction, verify_revalidation_signature
         reconstructed = RevalidationInstruction(
