@@ -57,7 +57,6 @@ def from_intent_mandate(intent: dict, principal: str, agent: str) -> Mandate:
         geo_scope=list(details.get("geo_scope") or details.get("countries") or []),
         confirm_above=_minor(details.get("confirm_above"), currency),
         confirm_new_payee=bool(details.get("confirm_new_payee") or False),
-        confirm_unscoped=bool(details.get("confirm_unscoped") or False),
         decay_halflife_days=(
             int(details["decay_halflife_days"])
             if details.get("decay_halflife_days") is not None

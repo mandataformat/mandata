@@ -55,7 +55,6 @@ def build_bounds(b: dict) -> Bounds:
         geo_scope=b.get("geo_scope", []),
         confirm_above=b.get("confirm_above"),
         confirm_new_payee=b.get("confirm_new_payee", False),
-        confirm_unscoped=b.get("confirm_unscoped", False),
         confirm_ttl_seconds=b.get("confirm_ttl_seconds", 86400),
         decay_halflife_days=b.get("decay_halflife_days"),
         revalidate_after_days=b.get("revalidate_after_days"),

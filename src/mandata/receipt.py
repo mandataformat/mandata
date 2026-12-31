@@ -49,8 +49,6 @@ def render_receipt(mandate, evidence_log: EvidenceLog | None = None, ledger=None
         confirms.append(f"over {money(b.confirm_above)}")
     if b.confirm_new_payee:
         confirms.append("first payment to a new payee")
-    if b.confirm_unscoped:
-        confirms.append("missing scope context")
     if confirms:
         lines.append(f"  confirm:   ask before {'; '.join(confirms)}")
     if b.revalidate_after_days is not None:

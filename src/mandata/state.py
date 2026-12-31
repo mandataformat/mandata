@@ -90,9 +90,12 @@ class TxRecord:
     # 0 = written before request identity covered scope context (a legacy
     # migration row: NULL context is ambiguous between "the request carried
     # none" and "context was never recorded"). 1 = written by identity-aware
-    # code, NULL meaningfully means no context. The distinction is load-bearing
+    # code covering merchant/geo/action-kind context, but predating the
+    # destination columns — NULL destination is exactly as ambiguous as any
+    # version-0 NULL. 2 = written by destination-aware code, NULL meaningfully
+    # means no context in every dimension. The distinctions are load-bearing
     # at claim time only for scope-declaring chains; see enforce.claim().
-    identity_version: int = 1
+    identity_version: int = 2
 
     @property
     def authorized_amount(self) -> int | None:

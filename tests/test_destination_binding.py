@@ -26,6 +26,8 @@ NS2 = "ng-nip:zenith"
 ACCT = "0040123456"
 ACCT2 = "0040654321"
 TRIPLE = ("ibrahim", NS, ACCT)
+TRIPLE2 = ("ibrahim", NS, ACCT2)
+PAYEE = "ibrahim"
 
 
 def make(store=None, **bounds_kw):
@@ -96,18 +98,26 @@ def test_partial_context_fails_closed():
     assert not d2.allowed and d2.check == "SCOPE_UNVERIFIED"
 
 
-def test_missing_context_parks_under_confirm_unscoped():
-    m = restricted(confirm_unscoped=True)
+def test_missing_context_never_parks():
+    """Regression for the unscoped-confirmation bypass (#107 review): a parked
+    transaction whose destination was never established could be confirmed into
+    a claimable authorization, because confirm() does not collect or bind the
+    missing context. Destination restrictions are hard authority boundaries:
+    missing context denies, unconditionally, and completing it means a fresh
+    evaluation under proper request identity."""
+    m = restricted()
     d = enforce(m, "ibrahim", 500_000, "NGN", at=T0 + 60, tx_id="t7")
-    assert d.allowed and d.check == "CONFIRM"
-
-
-def test_present_mismatch_denies_even_under_confirm_unscoped():
-    m = restricted(confirm_unscoped=True)
-    d = pay(m, "t8", destination_account=ACCT2)
-    assert not d.allowed and d.check == "DESTINATION", (
-        "confirm_unscoped parks absent context; it never rescues a present substitution"
+    assert not d.allowed and d.check == "SCOPE_UNVERIFIED" and d.status == "DENIED"
+    fresh = pay(m, "t7b")
+    assert fresh.allowed and fresh.check == "WITHIN", (
+        "the resolution path is a fresh evaluation carrying complete context"
     )
+
+
+def test_present_mismatch_denies():
+    m = restricted()
+    d = pay(m, "t8", destination_account=ACCT2)
+    assert not d.allowed and d.check == "DESTINATION"
 
 
 def test_unrestricted_mandate_unchanged():
@@ -272,25 +282,140 @@ def test_sqlite_destination_survives_restart(tmp_path):
     assert tx.status == "CLAIMED", "the correct destination must still claim after restart"
 
 
-def test_legacy_row_on_destination_declaring_chain_cannot_claim(tmp_path):
-    """Pre-identity rows carry no destination context; on a restricted chain
-    that absence cannot be distinguished from substitution, so dispatch fails
-    closed exactly as it does for the other scope dimensions."""
+def _insert_legacy_row(db, mandate_id, tx_id="TX-LEG", identity_version=None,
+                       status="AUTHORIZED", amount=500000, decided_at=None):
+    """Insert a row the way pre-destination code would have left it: no
+    destination values, and the identity generation of its era."""
     import sqlite3
-    db = tmp_path / "legacy.db"
-    store = SQLiteStore(db)
-    m = restricted(store)
     conn = sqlite3.connect(db)
+    cols = ("tx_id, mandate_id, payee, amount, currency, allowed, check_id, status")
+    vals = (tx_id, mandate_id, "ibrahim", amount, "NGN", 1, "WITHIN", status)
+    if identity_version is not None:
+        cols += ", identity_version"
+        vals += (identity_version,)
+    if decided_at is not None:
+        cols += ", decided_at"
+        vals += (decided_at,)
     conn.execute(
-        "INSERT OR REPLACE INTO txs (tx_id, mandate_id, payee, amount, currency, "
-        "allowed, check_id, status) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        ("TX-LEG", m.mandate_id, "ibrahim", 500000, "NGN", 1, "WITHIN", "AUTHORIZED"),
+        f"INSERT OR REPLACE INTO txs ({cols}) VALUES ({', '.join('?' * len(vals))})",
+        vals,
     )
     conn.commit()
     conn.close()
-    with pytest.raises(LifecycleError):
-        claim(m, "TX-LEG", "ibrahim", 500000, "NGN",
-              destination_namespace=NS, destination_account=ACCT, at=T0 + 200)
+
+
+def test_legacy_v0_row_fails_at_legacy_guard_not_binding(tmp_path):
+    """The guard itself must be what fires: claiming with no destination means
+    the ordinary binding comparison passes (NULL equals NULL), so only the
+    legacy-identity guard stands between this row and dispatch. A version-0
+    row predates scope identity entirely."""
+    db = tmp_path / "legacy.db"
+    store = SQLiteStore(db)
+    m = restricted(store)
+    _insert_legacy_row(db, m.mandate_id)  # identity_version defaults to 0
+    store2 = SQLiteStore(db)  # cross-restart: reload through the store
+    tx = store2.get_tx("TX-LEG")
+    assert tx is not None and tx.identity_version == 0
+    with pytest.raises(LifecycleError, match="before request identity covered scope context"):
+        claim(m, "TX-LEG", "ibrahim", 500000, "NGN", at=T0 + 200)
+
+
+def test_legacy_v1_row_fails_at_legacy_guard_with_destination_generation(tmp_path):
+    """Version-1 rows recorded merchant/geo/action-kind context but predate the
+    destination columns: their NULL destination is exactly as ambiguous as any
+    version-0 NULL. The dimension-aware guard names destination provenance."""
+    db = tmp_path / "legacy1.db"
+    store = SQLiteStore(db)
+    m = restricted(store)
+    _insert_legacy_row(db, m.mandate_id, identity_version=1)
+    with pytest.raises(LifecycleError, match="before request identity covered destination context"):
+        claim(m, "TX-LEG", "ibrahim", 500000, "NGN", at=T0 + 200)
+
+
+def test_v1_row_with_missing_context_on_other_dimensions_fails_scope_incomplete(tmp_path):
+    """A version-1 row with NULL merchant context on a merchant-declaring chain
+    is not legacy — its NULL verifiably means no context. But under corrected
+    enforcement such a row cannot exist: it is output of the removed
+    unscoped-confirmation bypass, and the restriction was never established.
+    The trust-boundary guard refuses it independently of generation logic."""
+    db = tmp_path / "hole.db"
+    store = SQLiteStore(db)
+    m = make(store, merchant_categories=["groceries"])
+    _insert_legacy_row(db, m.mandate_id, identity_version=1)
+    with pytest.raises(LifecycleError, match="lacks scope context the chain requires"):
+        claim(m, "TX-LEG", "ibrahim", 500000, "NGN", at=T0 + 200)
+
+
+def test_current_generation_incomplete_destination_row_refused_independently(tmp_path):
+    """Even a version-2 row is revalidated at the boundary: if its destination
+    is somehow incomplete on a destination-declaring chain, claim refuses with
+    SCOPE_INCOMPLETE. Current-generation rows cannot reach this state through
+    the gate; the guard exists because the boundary must not assume it."""
+    import dataclasses
+    db = tmp_path / "anomaly.db"
+    store = SQLiteStore(db)
+    m = restricted(store)
+    d = pay(m, "TX-A")  # proper authorization with complete destination
+    assert d.allowed
+    tx = store.get_tx("TX-A")
+    anomalous = dataclasses.replace(tx, destination_namespace=None, destination_account=None)
+    store.put_tx(anomalous)
+    with pytest.raises(LifecycleError, match="lacks scope context the chain requires"):
+        claim(m, "TX-A", "ibrahim", 500000, "NGN", at=T0 + 200)
+
+
+def test_migration_from_genuinely_pre_destination_schema(tmp_path):
+    """The migration path is exercised against a database whose txs table truly
+    lacks the destination columns, as a pre-#68 store would have it."""
+    import sqlite3
+    db = tmp_path / "old-schema.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        "CREATE TABLE txs (tx_id TEXT PRIMARY KEY, mandate_id TEXT, payee TEXT, "
+        "amount INTEGER, currency TEXT, allowed INTEGER, check_id TEXT, status TEXT)"
+    )
+    conn.execute(
+        "INSERT INTO txs VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        ("TX-OLD", "m-old", "ibrahim", 500000, "NGN", 1, "WITHIN", "AUTHORIZED"),
+    )
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS spend (mandate_id TEXT, ts REAL, amount INTEGER, "
+        "tx_id TEXT, released INTEGER NOT NULL DEFAULT 0)"
+    )
+    conn.commit()
+    conn.close()
+    store = SQLiteStore(db)  # migration runs here
+    cols = {r[1] for r in sqlite3.connect(db).execute("PRAGMA table_info(txs)")}
+    assert {"destination_namespace", "destination_account", "identity_version"} <= cols
+    tx = store.get_tx("TX-OLD")
+    assert tx is not None and tx.destination_namespace is None and tx.identity_version == 0
+
+
+def test_confirm_refuses_scope_incomplete_pending_record(tmp_path):
+    """End-to-end bypass closure: a PENDING_CONFIRM row missing destination
+    context on a restricted chain is precisely what the unscoped-parking hole
+    produced. confirm() grants dispatch authority without re-evaluation, so it
+    must refuse rather than turn an unproven restriction into a claimable one."""
+    db = tmp_path / "pending-hole.db"
+    store = SQLiteStore(db)
+    m = restricted(store)
+    _insert_legacy_row(db, m.mandate_id, tx_id="TX-PEND", identity_version=1,
+                       status="PENDING_CONFIRM", decided_at=T0 + 100)
+    from mandata import confirm
+    with pytest.raises(LifecycleError, match="lacks scope context the chain requires"):
+        confirm(m, "TX-PEND", store=store, at=T0 + 300)
+
+
+def test_confirm_still_works_for_fully_scoped_pending():
+    """The guard must not consume legitimate confirmations: confirm_above and
+    confirm_new_payee park fully-proven envelopes, and those still confirm."""
+    from mandata import confirm
+    m = make(allowed_payees=["ibrahim"], allowed_destinations=[TRIPLE],
+             confirm_above=100_000)
+    d = pay(m, "TX-SCOPED")
+    assert d.allowed and d.check == "CONFIRM" and d.status == "PENDING_CONFIRM"
+    tx = confirm(m, "TX-SCOPED", at=T0 + 300)
+    assert tx.status == "AUTHORIZED"
 
 
 def test_legacy_row_on_unrestricted_chain_still_claims(tmp_path):
@@ -309,3 +434,254 @@ def test_legacy_row_on_unrestricted_chain_still_claims(tmp_path):
     conn.close()
     tx = claim(m, "TX-LEG2", "ibrahim", 500000, "NGN", at=T0 + 200)
     assert tx.status == "CLAIMED"
+
+
+# --- Finding 3: evidence commitment -------------------------------------
+
+
+def _detail_for(log, tx_id, event=None):
+    for rec in log.records:
+        if rec.tx_id == tx_id and (event is None or rec.event == event):
+            return rec.detail
+    raise AssertionError(f"no record for {tx_id}")
+
+
+def test_decision_record_commits_destination_when_keyed():
+    from mandata import EvidenceLog
+    key = b"test-commitment-key-32bytes!!!!!"
+    log = EvidenceLog(commitment_key=key)
+    m = restricted()
+    pay(m, "TX-EV", evidence_log=log)
+    detail = _detail_for(log, "TX-EV", "DECISION")
+    assert "dest_commitment=" in detail
+    assert ACCT not in detail, "the commitment must not disclose the raw account"
+
+
+def test_claim_record_commitment_matches_decision_commitment():
+    """The audit invariant: authorization and claim commit to the same
+    canonical destination identity, so consistency is independently
+    verifiable without either record disclosing the endpoint."""
+    from mandata import EvidenceLog
+    key = b"test-commitment-key-32bytes!!!!!"
+    log = EvidenceLog(commitment_key=key)
+    m = restricted()
+    pay(m, "TX-EV2", evidence_log=log)
+    claim(m, "TX-EV2", "ibrahim", 500000, "NGN",
+          destination_namespace=NS, destination_account=ACCT,
+          evidence_log=log, at=T0 + 200)
+    d_detail = _detail_for(log, "TX-EV2", "DECISION")
+    c_detail = _detail_for(log, "TX-EV2", "CLAIM")
+    assert "dest_commitment=" in c_detail
+    assert d_detail.split("dest_commitment=")[1] == c_detail.split("dest_commitment=")[1]
+
+
+def test_commitment_distinguishes_destinations():
+    from mandata import destination_commitment
+    key = b"test-commitment-key-32bytes!!!!!"
+    c1 = destination_commitment(key, "ibrahim", NS, ACCT)
+    c2 = destination_commitment(key, "ibrahim", NS, ACCT2)
+    c3 = destination_commitment(key, "ibrahim", NS2, ACCT)
+    c4 = destination_commitment(key, "mama", NS, ACCT)
+    assert len({c1, c2, c3, c4}) == 4, (
+        "account, namespace and payee must each distinguish the commitment"
+    )
+
+
+def test_commitment_is_keyed_not_unkeyed_hash():
+    """The enumeration defense is structural: the commitment is an HMAC, so it
+    differs from any unkeyed hash of the canonical fields, and verification
+    without the key is impossible."""
+    import hashlib
+
+    from mandata import destination_commitment
+    key = b"test-commitment-key-32bytes!!!!!"
+    c = destination_commitment(key, "ibrahim", NS, ACCT)
+    for candidate in (
+        hashlib.sha256(f"ibrahim{NS}{ACCT}".encode()).hexdigest(),
+        hashlib.sha256(f"ibrahim|{NS}|{ACCT}".encode()).hexdigest(),
+        hashlib.sha256(ACCT.encode()).hexdigest(),
+    ):
+        assert c != candidate
+    wrong_key = destination_commitment(b"wrong-key-32bytes!!!!!!!!!!!!!", "ibrahim", NS, ACCT)
+    assert wrong_key != c, "verification requires the deployment's key"
+
+
+def test_commitment_canonicalization_resists_delimiter_shift():
+    """Delimiter-carrying components cannot shift structure: the commitment is
+    length-prefixed, so moving text across field boundaries always changes it."""
+    from mandata import destination_commitment
+    key = b"test-commitment-key-32bytes!!!!!"
+    c1 = destination_commitment(key, "a|b", NS, ACCT)
+    c2 = destination_commitment(key, "a", "b|" + NS, ACCT)
+    assert c1 != c2
+
+
+def test_unkeyed_log_writes_no_commitment():
+    """No silent fallback: without a configured key the evidence carries no
+    commitment, a documented deployment deficiency rather than a weak one."""
+    from mandata import EvidenceLog
+    log = EvidenceLog()
+    m = restricted()
+    pay(m, "TX-NOKEY", evidence_log=log)
+    assert "dest_commitment=" not in _detail_for(log, "TX-NOKEY", "DECISION")
+
+
+def test_commitment_verification_independent():
+    """The auditor flow: given the key and the candidate endpoint, a third
+    party verifies what the record commits to without trusting the gate's
+    say-so."""
+    import re
+
+    from mandata import EvidenceLog, destination_commitment
+    key = b"audit-key-32bytes!!!!!!!!!!!!!!!!"
+    log = EvidenceLog(commitment_key=key)
+    m = restricted()
+    pay(m, "TX-AUDIT", evidence_log=log)
+    detail = _detail_for(log, "TX-AUDIT", "DECISION")
+    committed = re.search(r"dest_commitment=([0-9a-f]{64})", detail).group(1)
+    assert committed == destination_commitment(key, "ibrahim", NS, ACCT)
+    assert committed != destination_commitment(key, "ibrahim", NS, ACCT2)
+
+
+# --- Finding 5: credential verification through the real path ------------
+
+
+def _issue(mandate):
+    from nacl.signing import SigningKey
+
+    from mandata.credentials import issue_credential
+    key = SigningKey(bytes(range(32)))
+    return issue_credential(mandate, key), key.verify_key.encode().hex()
+
+
+def _verify(cred, mandate, vk, at):
+    from mandata.credentials import verify_credential
+    return verify_credential(cred, mandate, vk, at=at)
+
+
+def _mutable(bounds, **changes):
+    import dataclasses
+    return dataclasses.replace(bounds, **changes)
+
+
+def test_credential_verifies_signed_destinations():
+    m = Mandate("alice", "agent",
+                Bounds(10_000_000, "NGN", allowed_payees=["ibrahim"],
+                       allowed_destinations=[TRIPLE]),
+                issued_at=T0)
+    m.mandate_id = "m-cred"
+    cred, vk = _issue(m)
+    ok, reason = _verify(cred, m, vk, T0 + 10)
+    assert ok, reason
+
+
+def test_credential_fails_when_account_altered():
+    m = Mandate("alice", "agent",
+                Bounds(10_000_000, "NGN", allowed_payees=["ibrahim"],
+                       allowed_destinations=[TRIPLE]),
+                issued_at=T0)
+    m.mandate_id = "m-cred"
+    cred, vk = _issue(m)
+    object.__setattr__(m.bounds, "allowed_destinations", [(PAYEE, NS, ACCT2)])
+    ok, reason = _verify(cred, m, vk, T0 + 10)
+    assert not ok and "bounds altered" in reason
+
+
+def test_credential_fails_when_namespace_altered():
+    m = Mandate("alice", "agent",
+                Bounds(10_000_000, "NGN", allowed_payees=["ibrahim"],
+                       allowed_destinations=[TRIPLE]),
+                issued_at=T0)
+    m.mandate_id = "m-cred"
+    cred, vk = _issue(m)
+    object.__setattr__(m.bounds, "allowed_destinations", [(PAYEE, NS2, ACCT)])
+    ok, _ = _verify(cred, m, vk, T0 + 10)
+    assert not ok
+
+
+def test_credential_fails_when_payee_association_altered():
+    m = Mandate("alice", "agent",
+                Bounds(10_000_000, "NGN", allowed_payees=["ibrahim"],
+                       allowed_destinations=[TRIPLE]),
+                issued_at=T0)
+    m.mandate_id = "m-cred"
+    cred, vk = _issue(m)
+    object.__setattr__(m.bounds, "allowed_destinations", [("mama", NS, ACCT)])
+    ok, _ = _verify(cred, m, vk, T0 + 10)
+    assert not ok
+
+
+def test_credential_fails_when_restriction_removed():
+    m = Mandate("alice", "agent",
+                Bounds(10_000_000, "NGN", allowed_payees=["ibrahim"],
+                       allowed_destinations=[TRIPLE]),
+                issued_at=T0)
+    m.mandate_id = "m-cred"
+    cred, vk = _issue(m)
+    object.__setattr__(m.bounds, "allowed_destinations", ())
+    ok, _ = _verify(cred, m, vk, T0 + 10)
+    assert not ok, "stripping the restriction entirely must invalidate the credential"
+
+
+def test_credential_survives_reordering():
+    m = Mandate("alice", "agent",
+                Bounds(10_000_000, "NGN", allowed_payees=["ibrahim"],
+                       allowed_destinations=[TRIPLE, TRIPLE2]),
+                issued_at=T0)
+    m.mandate_id = "m-cred"
+    cred, vk = _issue(m)
+    object.__setattr__(m.bounds, "allowed_destinations", [TRIPLE2, TRIPLE])
+    ok, reason = _verify(cred, m, vk, T0 + 10)
+    assert ok, f"ordering is not authority: {reason}"
+
+
+def test_credential_delimiter_entries_commit_differently():
+    def cred_for(entries):
+        m = Mandate("alice", "agent",
+                    Bounds(10_000_000, "NGN", allowed_destinations=entries),
+                    issued_at=T0)
+        m.mandate_id = "m-cred"
+        cred, _ = _issue(m)
+        return cred.bounds_hash
+    h1 = cred_for([("a|b", NS, ACCT)])
+    h2 = cred_for([("a", "b|" + NS, ACCT)])
+    assert h1 != h2, "structurally distinct delimiter-carrying entries must commit differently"
+
+
+def test_unrestricted_credential_behavior_preserved():
+    m = Mandate("alice", "agent", Bounds(10_000_000, "NGN", allowed_payees=["ibrahim"]),
+                issued_at=T0)
+    m.mandate_id = "m-cred"
+    cred, vk = _issue(m)
+    ok, reason = _verify(cred, m, vk, T0 + 10)
+    assert ok, reason
+    object.__setattr__(m.bounds, "allowed_destinations", [TRIPLE])
+    ok, _ = _verify(cred, m, vk, T0 + 10)
+    assert not ok, "adding a restriction post-signature must invalidate the credential"
+
+
+# --- Finding 4: collection validation ------------------------------------
+
+
+def test_malformed_empty_containers_rejected():
+    """Malformed input must never read as absence of a restriction."""
+    for bad in ("", {}, {TRIPLE: 1}, 0, None, b""):
+        with pytest.raises(Exception, match="allowed_destinations"):
+            Bounds(10_000_000, "NGN", allowed_destinations=bad)
+
+
+def test_non_string_iterable_rejected():
+    with pytest.raises(Exception, match="allowed_destinations"):
+        Bounds(10_000_000, "NGN", allowed_destinations="payee,ns,acct")
+
+
+def test_unicode_entries_must_be_strings_not_bytes():
+    with pytest.raises(Exception, match="allowed_destinations"):
+        Bounds(10_000_000, "NGN", allowed_destinations=[(PAYEE.encode(), NS, ACCT)])
+
+
+def test_genuine_empty_collection_is_unrestricted():
+    b = Bounds(10_000_000, "NGN", allowed_destinations=())
+    assert not b.allowed_destinations
+    b2 = Bounds(10_000_000, "NGN", allowed_destinations=[])
+    assert not b2.allowed_destinations

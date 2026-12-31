@@ -8,13 +8,42 @@ truncation and wholesale rewriting from external anchoring (``anchoring.py``).
 from __future__ import annotations
 
 import dataclasses
+import hashlib
+import hmac
 import threading
 import time
 
 from nacl.exceptions import BadSignatureError
 from nacl.signing import SigningKey, VerifyKey
 
-from .models import EVENTS, EvidenceRecord
+from .models import EVENTS, EvidenceRecord, lp_fields
+
+# Domain separation for destination evidence commitments: the commitment
+# purpose and version are part of the committed bytes, so a commitment can
+# never be confused with a hash over the same fields for another purpose.
+DEST_COMMITMENT_DOMAIN = "MMF-DEST-COMMIT-v1"
+
+
+def destination_commitment(key: bytes, payee: str, namespace: str, account: str) -> str:
+    """Keyed commitment to a canonical destination identity, for evidence records.
+
+    HMAC-SHA256 over the domain-separated, length-prefixed canonical triple.
+    The key matters as much as the hash: account numbers are low-entropy and
+    predictable, so an unkeyed hash is enumerable — anyone holding exported
+    evidence could grind through candidate account numbers and recover the
+    endpoint. With a keyed commitment the exported evidence binds the
+    destination (two records committing to different destinations are
+    distinguishable, and a record can be verified against a known endpoint)
+    without disclosing it. Verification is independent but authorized: the
+    principal or gate operator discloses the commitment key to an auditor
+    through the same channel that authorizes audit access, and the auditor
+    verifies commitments without the evidence itself revealing anything.
+
+    The canonical encoding is the nested length-prefixed form — no delimiter
+    exists for payee, namespace or account text to collide with.
+    """
+    msg = lp_fields(DEST_COMMITMENT_DOMAIN, payee, namespace, account)
+    return hmac.new(key, msg.encode("utf-8"), hashlib.sha256).hexdigest()
 
 
 class EvidenceLog:
@@ -34,11 +63,23 @@ class EvidenceLog:
 
     GENESIS = "0" * 64
 
-    def __init__(self, signing_key: SigningKey | None = None, store=None) -> None:
+    def __init__(
+        self,
+        signing_key: SigningKey | None = None,
+        store=None,
+        commitment_key: bytes | None = None,
+    ) -> None:
         self.records: list[EvidenceRecord] = []
         self._lock = threading.Lock()
         self._signing_key = signing_key
         self._store = store
+        # Symmetric key for destination evidence commitments (draft). Gate
+        # configuration, like the signing key: the same key must back every
+        # log instance across restarts for commitments to stay verifiable.
+        # Without it no commitments are written and exported evidence does
+        # not bind destinations — a documented deployment deficiency, never
+        # a silent fallback to unkeyed hashing.
+        self.commitment_key = commitment_key
         if store is not None and hasattr(store, "evidence_records"):
             self.records = store.evidence_records()
 

@@ -174,8 +174,13 @@ class Bounds:
     # ``geo_scope`` carries ISO 3166-1 alpha-2 countries or alpha-2 plus
     # subdivision ("US", "US-OR"). A request whose rail context does not
     # supply the declared dimension is out of scope — the gate fails
-    # closed (SCOPE_UNVERIFIED), or parks the transaction for principal
-    # confirmation when ``confirm_unscoped`` is set.
+    # closed (SCOPE_UNVERIFIED). Scope restrictions are hard authority
+    # boundaries: an unbound confirmation cannot establish the missing
+    # context, so there is no confirmation substitute. (An earlier draft
+    # parked unscoped requests for confirmation; that path let a
+    # restriction progress to dispatch without ever being established
+    # and was removed. Context-collecting clarification is #81/#89
+    # design work.)
     merchant_categories: tuple[str, ...] | list[str] = ()
     geo_scope: tuple[str, ...] | list[str] = ()
     # MMF operation-kind scope (draft): restrict which kinds of operation
@@ -184,8 +189,8 @@ class Bounds:
     # measurement: in the Yola intent-failure benchmark replay, wrong
     # airtime purchases proposed against transfer instructions satisfied
     # every payee/amount dimension the gate can see. Non-empty ⇒ the
-    # request must carry a matching ``action_kind`` context; absent context
-    # fails closed (SCOPE_UNVERIFIED) or parks under ``confirm_unscoped``.
+    # request must carry a matching ``action_kind`` context; absent
+    # context fails closed (SCOPE_UNVERIFIED).
     action_kinds: tuple[str, ...] | list[str] = ()
     # MMF destination-account scope (draft): restrict which destination
     # accounts the mandate authorizes, bound to the payee they belong to.
@@ -209,13 +214,20 @@ class Bounds:
     # MMF confirm scope (draft): a transaction that passes every hard bound
     # parks as PENDING_CONFIRM instead of AUTHORIZED when it crosses a soft
     # threshold. ``confirm_above`` triggers on the effective amount;
-    # ``confirm_new_payee`` on a payee the mandate has never authorized to;
-    # ``confirm_unscoped`` on a request that omits declared scope context.
+    # ``confirm_new_payee`` on a payee the mandate has never authorized to.
     # Reservations ARE held while pending and released by reject() or the
-    # TTL auto-void. Leaf governs, like clamp.
+    # TTL auto-void. Leaf governs, like clamp. Confirmation is coherent
+    # here because the parked transaction is fully scoped: the envelope
+    # was proven at decision time, which is what the confirmation-step
+    # assumption ("no re-evaluation") relies on. There is deliberately no
+    # unscoped-parking flag: parking a transaction whose scope context is
+    # missing cannot be resolved by confirmation, because confirm() does
+    # not collect or bind the missing context — the restriction would
+    # progress to dispatch without ever being established. Missing scope
+    # context denies; completing it means a fresh evaluation carrying the
+    # context under proper request identity.
     confirm_above: int | None = None
     confirm_new_payee: bool = False
-    confirm_unscoped: bool = False
     # Seconds a PENDING_CONFIRM transaction waits for the principal before
     # auto-voiding; the slot consumes an authorization either way.
     confirm_ttl_seconds: int = 86400
@@ -236,7 +248,11 @@ class Bounds:
             errors.append("max_amount must be an integer > 0 in minor units")
         if not isinstance(self.currency, str) or not self.currency:
             errors.append("currency must be a non-empty string")
-        if isinstance(self.allowed_payees, str) or not all(
+        # Collection-typed authority fields must be genuine sequences:
+        # iteration-based validation alone passes empty strings, empty
+        # mappings and other malformed containers vacuously, silently
+        # reading a malformed restriction as no restriction at all.
+        if not isinstance(self.allowed_payees, (tuple, list)) or not all(
             isinstance(p, str) and p for p in self.allowed_payees
         ):
             errors.append("allowed_payees must be a list of non-empty strings")
@@ -252,25 +268,30 @@ class Bounds:
             errors.append("clamp must be a boolean")
         for name in ("merchant_categories", "geo_scope", "action_kinds"):
             seq = getattr(self, name)
-            if isinstance(seq, str) or not all(isinstance(v, str) and v for v in seq):
-                errors.append(f"{name} must be a list of non-empty strings")
-        for entry in self.allowed_destinations:
-            if (
-                not isinstance(entry, (tuple, list))
-                or len(entry) != 3
-                or not all(isinstance(v, str) and v for v in entry)
+            if not isinstance(seq, (tuple, list)) or not all(
+                isinstance(v, str) and v for v in seq
             ):
-                errors.append(
-                    "allowed_destinations entries must be (payee, namespace, account) "
-                    "triples of non-empty strings"
-                )
-                break
+                errors.append(f"{name} must be a list of non-empty strings")
+        if not isinstance(self.allowed_destinations, (tuple, list)):
+            errors.append(
+                "allowed_destinations must be a list of (payee, namespace, account) triples"
+            )
+        else:
+            for entry in self.allowed_destinations:
+                if (
+                    not isinstance(entry, (tuple, list))
+                    or len(entry) != 3
+                    or not all(isinstance(v, str) and v for v in entry)
+                ):
+                    errors.append(
+                        "allowed_destinations entries must be (payee, namespace, account) "
+                        "triples of non-empty strings"
+                    )
+                    break
         if self.confirm_above is not None and not is_minor_amount(self.confirm_above):
             errors.append("confirm_above must be null or an integer > 0 in minor units")
         if not isinstance(self.confirm_new_payee, bool):
             errors.append("confirm_new_payee must be a boolean")
-        if not isinstance(self.confirm_unscoped, bool):
-            errors.append("confirm_unscoped must be a boolean")
         if (
             not isinstance(self.confirm_ttl_seconds, int)
             or self.confirm_ttl_seconds < 1

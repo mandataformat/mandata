@@ -16,7 +16,7 @@ import uuid
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 
-from .evidence import EvidenceLog
+from .evidence import EvidenceLog, destination_commitment
 from .models import Decision, Mandate, _is_finite_number
 from .money import MAX_AMOUNT, is_minor_amount
 from .state import (
@@ -248,6 +248,26 @@ def enforce(
                     destination_account=destination_account,
                 )
             )
+        # Destination evidence commitment (draft): the gate — the trusted
+        # boundary — commits the canonical destination identity into the
+        # signed, hash-chained record itself. Persistence already carries
+        # the values; this is the stronger guarantee that the evidence
+        # independently proves which destination was authorized, verifiable
+        # by key-holding auditors without the record disclosing the account
+        # (keyed HMAC, because predictable account numbers make unkeyed
+        # hashes enumerable). Computed uniformly for every decision-shaped
+        # record carrying complete destination context — authorizations,
+        # denials, replays and conflicts alike — so audit never depends on
+        # which branch produced the record.
+        if (
+            destination_namespace is not None
+            and destination_account is not None
+            and log.commitment_key is not None
+        ):
+            detail = (
+                f"{detail} | dest_commitment="
+                f"{destination_commitment(log.commitment_key, payee, destination_namespace, destination_account)}"
+            )
         record = log.append(
             mandate_id=mandate.mandate_id,
             agent=mandate.agent,
@@ -392,28 +412,64 @@ def claim(
                 f"{tx.action_kind!r}, {tx.destination_namespace!r}, {tx.destination_account!r})"
             )
             cause = "BINDING"
-        elif tx.identity_version == 0 and any(
-            node.bounds.merchant_categories or node.bounds.geo_scope or node.bounds.action_kinds
-            or node.bounds.allowed_destinations
-            for node in chain
+        elif (
+            tx.identity_version < 1
+            and any(
+                node.bounds.merchant_categories or node.bounds.geo_scope
+                or node.bounds.action_kinds or node.bounds.allowed_destinations
+                for node in chain
+            )
+        ) or (
+            tx.identity_version < 2
+            and any(node.bounds.allowed_destinations for node in chain)
         ):
-            # Legacy-migration fail-closed (issue #74): a pre-identity row's
-            # NULL context cannot be distinguished between "the request
+            # Legacy-migration fail-closed (issues #74, #68): a pre-identity
+            # row's NULL context cannot be distinguished between "the request
             # carried none" and "context influenced the decision but was
-            # never recorded". On a scope-declaring chain the second case is
+            # never recorded". The generations are dimension-aware: version 0
+            # rows predate scope identity entirely; version 1 rows recorded
+            # merchant/geo/action-kind context but predate the destination
+            # columns, so their NULL destination is exactly as ambiguous.
+            # On a scope-declaring chain the second case is
             # security-relevant, so the authorization cannot dispatch: the
             # caller must re-present the request under a fresh tx_id and
             # obtain an identity-aware decision. Scope-free chains are
             # unaffected because context could not have influenced their
             # decisions. Rows in terminal or post-claim states never reach
             # this branch.
+            if tx.identity_version < 1:
+                dimension = "scope context"
+            else:
+                dimension = "destination context"
             err = (
                 f"transaction {tx_id} was authorized before request identity covered "
-                "scope context and the chain declares scope bounds; its context "
+                f"{dimension} and the chain declares scope bounds; its context "
                 "provenance is unknowable. Re-present the request under a new tx_id "
                 "for a fresh identity-aware authorization"
             )
             cause = "LEGACY_IDENTITY"
+        elif any(
+            (node.bounds.merchant_categories and tx.merchant_category is None)
+            or (node.bounds.geo_scope and tx.merchant_geo is None)
+            or (node.bounds.action_kinds and tx.action_kind is None)
+            or (node.bounds.allowed_destinations
+                and (tx.destination_namespace is None or tx.destination_account is None))
+            for node in chain
+        ):
+            # Trust-boundary validation: on a chain declaring a scope
+            # dimension, a current-generation row missing that dimension's
+            # context cannot legitimately exist — missing context denies at
+            # evaluation, so the row was either written by code with the
+            # unscoped-confirmation bypass or corrupted after the fact.
+            # Either way the restriction was never established, and dispatch
+            # must not proceed on it. This guard is independent of how the
+            # record arose; it validates at the last honest checkpoint.
+            err = (
+                f"transaction {tx_id} lacks scope context the chain requires "
+                "— the restriction was never established for this authorization. "
+                "Re-present the request under a new tx_id with complete context"
+            )
+            cause = "SCOPE_INCOMPLETE"
         else:
             for node in chain:
                 if node.revoked:
@@ -475,6 +531,21 @@ def claim(
         else:
             tx = dataclasses.replace(tx, status=CLAIMED)
             ledger.put_tx(tx)
+            claim_detail = f"{tx_id} claimed for dispatch"
+            # The claim record commits to the same canonical destination
+            # identity as the decision record, computed from the stored
+            # authorization (which the binding comparison just proved equal
+            # to the dispatch instruction). An auditor verifies consistency
+            # across the two records without either disclosing the account.
+            if (
+                tx.destination_namespace is not None
+                and tx.destination_account is not None
+                and log.commitment_key is not None
+            ):
+                claim_detail = (
+                    f"{claim_detail} | dest_commitment="
+                    f"{destination_commitment(log.commitment_key, tx.payee, tx.destination_namespace, tx.destination_account)}"
+                )
             log.append(
                 mandate_id=mandate.mandate_id,
                 agent=mandate.agent,
@@ -483,7 +554,7 @@ def claim(
                 allowed=True,
                 check=tx.check,
                 timestamp=at,
-                detail=f"{tx_id} claimed for dispatch",
+                detail=claim_detail,
                 tx_id=tx_id,
                 event="CLAIM",
                 currency=tx.currency or "",
@@ -712,6 +783,30 @@ def _confirm_transition(mandate, tx_id, target, evidence_log, store, at, clock) 
         elif tx.status != PENDING_CONFIRM:
             err = f"cannot {op.lower()} {tx_id}: status is {tx.status}, not PENDING_CONFIRM"
             cause = "STATUS"
+        elif target == AUTHORIZED and any(
+            (node.bounds.merchant_categories and tx.merchant_category is None)
+            or (node.bounds.geo_scope and tx.merchant_geo is None)
+            or (node.bounds.action_kinds and tx.action_kind is None)
+            or (node.bounds.allowed_destinations
+                and (tx.destination_namespace is None or tx.destination_account is None))
+            for node in chain
+        ):
+            # Confirmation grants dispatch authority without re-evaluation,
+            # which is coherent only because the parked envelope was fully
+            # proven at decision time. A record missing context the chain
+            # requires was never proven: it predates the fail-closed scope
+            # corrections or was written through the unscoped-confirmation
+            # bypass. Confirming it would grant dispatch authority over a
+            # restriction that was never established, so it cannot be
+            # confirmed — the resolution is a fresh evaluation carrying the
+            # context under proper request identity, not approval of the
+            # unproven record.
+            err = (
+                f"cannot confirm {tx_id}: the record lacks scope context the chain "
+                "requires — the restriction was never established. Re-present the "
+                "request with complete context for a fresh evaluation"
+            )
+            cause = "SCOPE_INCOMPLETE"
         if err is not None:
             log.append(
                 mandate_id=mandate.mandate_id,
@@ -1254,24 +1349,26 @@ def _evaluate(
 
     # Operation-kind scope (MMF operation-kind draft): when a mandate
     # declares the permitted operation kinds, the rail must supply the
-    # request's kind. Missing context fails closed as SCOPE_UNVERIFIED
-    # unless the leaf opts to park it for confirmation; a supplied kind
+    # request's kind. Missing context fails closed as SCOPE_UNVERIFIED,
+    # unconditionally: scope restrictions are hard authority boundaries
+    # and an unbound confirmation cannot establish the missing context
+    # (the unscoped-parking path was removed as an authorization bypass;
+    # completing the context means a fresh evaluation). A supplied kind
     # outside the declared set denies as ACTION_KIND. Evaluated before the
     # merchant envelope: operation kind is the coarsest scope dimension.
     for node in chain:
         if node.bounds.action_kinds:
             if action_kind is None:
-                if not mandate.bounds.confirm_unscoped:
-                    return (
-                        False,
-                        "SCOPE_UNVERIFIED",
-                        (
-                            f"{_label(node, mandate)} declares action_kinds "
-                            "but the request carries no action_kind context"
-                        ),
-                        None,
-                        None,
-                    )
+                return (
+                    False,
+                    "SCOPE_UNVERIFIED",
+                    (
+                        f"{_label(node, mandate)} declares action_kinds "
+                        "but the request carries no action_kind context"
+                    ),
+                    None,
+                    None,
+                )
             elif action_kind not in node.bounds.action_kinds:
                 return (
                     False,
@@ -1284,8 +1381,10 @@ def _evaluate(
     # Destination-account scope (MMF destination-account draft): when a
     # mandate declares permitted destinations, the rail must supply the
     # request's resolved endpoint identity. Missing or incomplete context
-    # fails closed as SCOPE_UNVERIFIED unless the leaf opts to park it for
-    # confirmation; a supplied triple outside the declared set denies as
+    # fails closed as SCOPE_UNVERIFIED, unconditionally — destination is
+    # a hard authority boundary and confirmation must not substitute for
+    # establishing that the requested endpoint is permitted. A supplied
+    # triple outside the declared set denies as
     # DESTINATION. The binding is the structured triple (payee, namespace,
     # account): a different account for the same payee and the same account
     # under a different payee are both substitutions, denied identically.
@@ -1294,17 +1393,16 @@ def _evaluate(
     for node in chain:
         if node.bounds.allowed_destinations:
             if destination_namespace is None or destination_account is None:
-                if not mandate.bounds.confirm_unscoped:
-                    return (
-                        False,
-                        "SCOPE_UNVERIFIED",
-                        (
-                            f"{_label(node, mandate)} declares allowed_destinations "
-                            "but the request carries no complete destination context"
-                        ),
-                        None,
-                        None,
-                    )
+                return (
+                    False,
+                    "SCOPE_UNVERIFIED",
+                    (
+                        f"{_label(node, mandate)} declares allowed_destinations "
+                        "but the request carries no complete destination context"
+                    ),
+                    None,
+                    None,
+                )
             elif (payee, destination_namespace, destination_account) not in {
                 tuple(e) for e in node.bounds.allowed_destinations
             }:
@@ -1321,21 +1419,20 @@ def _evaluate(
 
     # Intent scope (MMF confirm draft): when a mandate declares the merchant
     # envelope, the rail must supply it. Missing context fails closed as
-    # SCOPE_UNVERIFIED unless the leaf opts to park it for confirmation.
+    # SCOPE_UNVERIFIED, unconditionally (see operation-kind scope above).
     for node in chain:
         if node.bounds.merchant_categories:
             if merchant_category is None:
-                if not mandate.bounds.confirm_unscoped:
-                    return (
-                        False,
-                        "SCOPE_UNVERIFIED",
-                        (
-                            f"{_label(node, mandate)} declares merchant_categories "
-                            "but the request carries no merchant_category context"
-                        ),
-                        None,
-                        None,
-                    )
+                return (
+                    False,
+                    "SCOPE_UNVERIFIED",
+                    (
+                        f"{_label(node, mandate)} declares merchant_categories "
+                        "but the request carries no merchant_category context"
+                    ),
+                    None,
+                    None,
+                )
             elif merchant_category not in node.bounds.merchant_categories:
                 return (
                     False,
@@ -1347,17 +1444,16 @@ def _evaluate(
     for node in chain:
         if node.bounds.geo_scope:
             if merchant_geo is None:
-                if not mandate.bounds.confirm_unscoped:
-                    return (
-                        False,
-                        "SCOPE_UNVERIFIED",
-                        (
-                            f"{_label(node, mandate)} declares geo_scope "
-                            "but the request carries no merchant_geo context"
-                        ),
-                        None,
-                        None,
-                    )
+                return (
+                    False,
+                    "SCOPE_UNVERIFIED",
+                    (
+                        f"{_label(node, mandate)} declares geo_scope "
+                        "but the request carries no merchant_geo context"
+                    ),
+                    None,
+                    None,
+                )
             elif not _geo_in_scope(merchant_geo, node.bounds.geo_scope):
                 return (
                     False,
@@ -1382,26 +1478,11 @@ def _evaluate(
                 return False, "BUDGET", f"{_label(node, mandate)} budget {budget} would be exceeded", None, None
 
     # Confirm scope (leaf governs, like clamp): every hard bound passed, so
-    # park for the principal when a soft threshold fires. Unscoped context
-    # reaches here only under confirm_unscoped — a hard denial already
-    # returned otherwise.
+    # park for the principal when a soft threshold fires. Confirmation is
+    # coherent for these triggers because the parked transaction is fully
+    # scoped: the envelope was proven at decision time. There is no
+    # unscoped-parking trigger — see the scope checks above.
     b = mandate.bounds
-    unscoped = (
-        b.confirm_unscoped
-        and ((b.merchant_categories and merchant_category is None)
-             or (b.geo_scope and merchant_geo is None)
-             or (b.action_kinds and action_kind is None)
-             or (b.allowed_destinations
-                 and (destination_namespace is None or destination_account is None)))
-    )
-    if unscoped:
-        return (
-            True,
-            "CONFIRM",
-            "request omits declared scope context — parked for principal confirmation",
-            eff_amount,
-            eff_cap,
-        )
     # Confidence decay (MMF decay draft): the effective confirm threshold
     # halves once per halflife period since the last principal signal —
     # integer shifts keep the rule deterministic. At zero every positive

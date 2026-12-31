@@ -94,10 +94,13 @@ class TestScopeBounds:
         d = enforce(m, "hotel", 27_500, "USD", at=T0)  # no geo context at all
         assert not d.allowed and d.check == "SCOPE_UNVERIFIED"
 
-    def test_scope_unverified_parks_when_confirm_unscoped(self):
-        m = make(geo_scope=["US-OR"], confirm_unscoped=True)
+    def test_scope_unverified_never_parks(self):
+        """Missing scope context denies unconditionally: an unbound confirmation
+        cannot establish the missing scope, so the unscoped-parking path was an
+        authorization bypass and is removed."""
+        m = make(geo_scope=["US-OR"])
         d = enforce(m, "hotel", 27_500, "USD", at=T0)
-        assert d.allowed and d.check == "CONFIRM" and d.status == PENDING_CONFIRM
+        assert not d.allowed and d.check == "SCOPE_UNVERIFIED"
 
 
 class TestConfirm:
