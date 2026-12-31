@@ -144,10 +144,16 @@ no-self-approval invariant's attribution requirement).
 **Threat:** the agent routes around verification entirely, or the
 integration treats absent verification as assent.
 
-**Requirement R3.** The experimental profile must define what absence,
-negativeness and staleness of verification mean, and the default for
-protected operations must be fail-closed: unverified interpretations do
-not execute in configurations that require verification.
+**Requirement R3.** Verification state must be explicit, and the
+interface distinguishes five states: positive verification, negative
+verification, inconclusive verification (the verifier reached no
+stable assessment), unavailable verification (the verifier could not
+be reached or did not respond), and expired or invalid evidence. Where
+verification is mandatory under the principal's policy, none of the
+last four states may silently become approval, and none may be
+treated as interchangeable with the others in evidence: an unavailable
+verifier is a different operational fact than a negative assessment,
+and collapsing them destroys both auditability and incident response.
 
 **Requirement R4.** Verification evidence is bound to the specific
 instruction and interpretation it assessed. Evidence cannot be
@@ -197,10 +203,21 @@ away in configurations claiming verification-backed protection.
 principal's access to their own money: denial-of-service against
 legitimate intent.
 
-**Requirement R8.** Negative verification is evidence, not veto. The
-principal may always override with explicit authenticated approval,
-and the override itself is evidence. What a negative assessment must do
-is guarantee the principal is asked, not guarantee the answer.
+**Requirement R8.** Negative verification is evidence, not veto, and
+the distinction must be drawn precisely. The verifier must not
+independently acquire authority over the principal's money: a negative
+assessment cannot itself freeze, redirect or reverse anything. But a
+principal-configured policy may absolutely require successful
+verification before execution, and in that configuration a negative
+outcome is not advisory at all. The verifier supplies evidence; the
+principal's policy determines its consequences. Concretely: a verifier
+identifies conflicting payment information, the policy requires
+clarification, execution remains suspended, the principal resolves the
+conflict through an independently authenticated mechanism, and the
+existing spending mandate continues to apply unchanged. What the
+verifier can never do is be the entity that resolves the conflict in
+the principal's place, and what policy can never do is convert the
+verifier's assent into the approval itself (R7).
 
 ## 7. Interface contract summary
 
@@ -217,7 +234,14 @@ supply as truth. Every agent-supplied input is evidence, not premise.
 **Outputs the verifier produces:** an attributable assessment, bound to
 the canonical instruction identity, structurally distinct from any
 approval type, consumable by the evidence chain and the principal's
-approval surface.
+approval surface. The evidence binding must cover the complete action,
+not a summary of it: instruction identity and version, principal and
+mandate identity, action type, amount and currency, payee and
+destination account, source account where relevant, the verification
+policy and verifier identity, and the evidence's own freshness and
+expiration. An assessment bound to less than the complete action can
+be transplanted onto whatever part was left unbound (T4). This binding
+surface is where #88 meets #82, #83 and the lifecycle work in #89.
 
 **Outputs the verifier must not be able to produce:** anything the
 dispatch path accepts; anything type-compatible with approval;
