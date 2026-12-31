@@ -11,7 +11,7 @@ to earlier releases.
 
 | Version | Security fixes |
 |---------|---------------|
-| Latest published release (currently 0.4.28) | ✅ |
+| Latest published release (currently 0.5.0) | ✅ |
 | Any older release, including earlier 0.4.x | ❌ — upgrade to latest |
 
 If you cannot upgrade and believe you are affected, say so in your report.
