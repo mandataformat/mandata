@@ -67,17 +67,35 @@ export function toMinor(value: string | number | bigint, currency: string): numb
   // are exclusive. m[5] is the scientific exponent.
   const intPart = m[2] ?? "0";
   const fracPart = m[3] ?? m[4] ?? "";
+  const digits = intPart + fracPart;
   const shift = exponent(currency) + (m[5] ? Number(m[5]) : 0) - fracPart.length;
-  let scaled = BigInt((m[1] === "-" ? "-" : "") + intPart + fracPart);
-  if (shift >= 0) {
-    scaled *= 10n ** BigInt(shift);
-  } else {
-    const div = 10n ** BigInt(-shift);
-    if (scaled % div !== 0n) {
+  // Exact digit arithmetic, mirroring src/mandata/money.py. Magnitude is
+  // checked before any power of ten is constructed, so hostile scientific
+  // exponents cannot force enormous intermediate integers.
+  const significant = digits.replace(/^0+/, "") || "0";
+  const isZero = /^0*$/.test(digits);
+  if (isZero) {
+    // Zero times any magnitude is zero, and building the power of ten first
+    // would turn a trivial input into unbounded work.
+    return 0;
+  }
+  let resultDigits: string;
+  if (shift < 0) {
+    // Exactness requires enough trailing zeros to divide by 10^-shift.
+    const trailingZeros = digits.length - digits.replace(/0+$/, "").length;
+    if (-shift > digits.length || trailingZeros < -shift) {
       throw new ValueError(`${value} has more precision than ${currency} allows`);
     }
-    scaled /= div;
+    resultDigits = significant.slice(0, Math.max(significant.length + shift, 0)) || "0";
+  } else {
+    // digit count of the result is len(significant) + shift; beyond 17 the
+    // value certainly overflows, so refuse before constructing it
+    if (shift + significant.length > 17) {
+      throw new ValueError(`${value} exceeds the maximum representable amount`);
+    }
+    resultDigits = significant + "0".repeat(shift);
   }
+  const scaled = BigInt((m[1] === "-" ? "-" : "") + resultDigits);
   if (scaled > BigInt(MAX_AMOUNT) || scaled < BigInt(-MAX_AMOUNT)) {
     // Beyond the shared safe-integer ceiling a JavaScript number cannot
     // represent the value exactly, so conversion must refuse rather than

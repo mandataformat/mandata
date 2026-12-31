@@ -151,3 +151,60 @@ def test_xof_budget_accumulates_in_integer_francs():
         "one franc beyond the accumulated budget must deny"
     )
 
+# --- decimal-context independence (the P1 regression) --------------------------
+
+def test_conversion_is_exact_under_hostile_decimal_contexts():
+    """The reviewer's reproductions, pinned: conversion and rendering must not
+    depend on the process decimal arithmetic context."""
+    from decimal import localcontext
+
+    for prec in (3, 10, 28, 50):
+        with localcontext() as ctx:
+            ctx.prec = prec
+            assert to_minor("1.234", "KWD") == 1234, (
+                f"conversion corrupted under context precision {prec}"
+            )
+            assert from_minor(9007199254740991, "USD") == "90071992547409.91", (
+                f"rendering corrupted under context precision {prec}"
+            )
+            assert to_minor("49.99", "USD") == 4999
+            assert to_minor("100", "XOF") == 100
+
+
+def test_high_significance_input_never_rounds_to_acceptance():
+    """Inputs with more significant digits than any context precision must
+    reject for precision, never round into acceptance."""
+    from decimal import localcontext
+
+    for prec in (3, 28):
+        with localcontext() as ctx:
+            ctx.prec = prec
+            with pytest.raises(ValueError):
+                to_minor("1.00000000000000000000000000001", "XOF")
+
+
+def test_decimal_instances_convert_exactly_regardless_of_context():
+    """Decimal inputs bypass string parsing but not exactness: as_tuple
+    extraction is context-free by construction."""
+    from decimal import localcontext
+
+    with localcontext() as ctx:
+        ctx.prec = 3
+        assert to_minor(Decimal("1.234"), "KWD") == 1234
+        with pytest.raises(ValueError):
+            to_minor(Decimal("1.2345"), "KWD")
+
+
+def test_resource_bound_on_hostile_exponents():
+    """Astronomical scientific exponents refuse in milliseconds, in both
+    directions, and zero inputs never construct the power at all."""
+    import time
+
+    for inp in ("1e999999999", "1e-999999999", "0e999999999"):
+        start = time.monotonic()
+        try:
+            to_minor(inp, "USD")
+        except ValueError:
+            pass
+        assert time.monotonic() - start < 0.5, f"{inp} was not bounded"
+

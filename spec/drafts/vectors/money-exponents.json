@@ -493,5 +493,170 @@
    "valid": false
   },
   "note": "beyond boundary"
+ },
+ {
+  "id": "ME70",
+  "op": "to_minor",
+  "input": "1_000",
+  "currency": "USD",
+  "expect": {
+   "error": "not_decimal"
+  },
+  "note": "underscore separators are upstream normalisation, not conversion grammar"
+ },
+ {
+  "id": "ME71",
+  "op": "to_minor",
+  "input": "\u0661\u0662\u0663",
+  "currency": "USD",
+  "expect": {
+   "error": "not_decimal"
+  },
+  "note": "Arabic-Indic digits are upstream normalisation; ASCII only at the boundary"
+ },
+ {
+  "id": "ME72",
+  "op": "to_minor",
+  "input": "\uff11\uff12\uff13",
+  "currency": "USD",
+  "expect": {
+   "error": "not_decimal"
+  },
+  "note": "fullwidth digits likewise outside the boundary grammar"
+ },
+ {
+  "id": "ME73",
+  "op": "to_minor",
+  "input": "1.00000000000000000000000000001",
+  "currency": "XOF",
+  "expect": {
+   "error": "precision"
+  },
+  "note": "high-significance-digit input must reject, never round (the decimal-context reproducer)"
+ },
+ {
+  "id": "ME74",
+  "op": "to_minor",
+  "input": "1.23000000000000000000000000001",
+  "currency": "USD",
+  "expect": {
+   "error": "precision"
+  },
+  "note": "context rounding must not launder precision into acceptance"
+ },
+ {
+  "id": "ME75",
+  "op": "to_minor",
+  "input": "1e18",
+  "currency": "USD",
+  "expect": {
+   "error": "overflow"
+  },
+  "note": "large scientific exponent refuses fast, no resource exhaustion"
+ },
+ {
+  "id": "ME76",
+  "op": "to_minor",
+  "input": "1e-30",
+  "currency": "USD",
+  "expect": {
+   "error": "precision"
+  },
+  "note": "deep negative exponent refuses fast"
+ },
+ {
+  "id": "ME77",
+  "op": "to_minor",
+  "input": "1e999999999",
+  "currency": "USD",
+  "expect": {
+   "error": "overflow"
+  },
+  "note": "astronomical exponent: bounded rejection"
+ },
+ {
+  "id": "ME78",
+  "op": "to_minor",
+  "input": "0e999999999",
+  "currency": "XOF",
+  "expect": {
+   "minor": 0
+  },
+  "note": "zero times any magnitude is zero; exponent must not blow up even here"
+ },
+ {
+  "id": "ME80",
+  "op": "is_minor_amount",
+  "input": true,
+  "expect": {
+   "valid": false
+  },
+  "note": "boolean true is not a payment amount"
+ },
+ {
+  "id": "ME81",
+  "op": "is_minor_amount",
+  "input": false,
+  "expect": {
+   "valid": false
+  },
+  "note": "boolean false is not a payment amount"
+ },
+ {
+  "id": "ME82",
+  "op": "is_minor_amount",
+  "input": "100",
+  "expect": {
+   "valid": false
+  },
+  "note": "string is not a wire amount even when numeric"
+ },
+ {
+  "id": "ME83",
+  "op": "is_minor_amount",
+  "input": null,
+  "expect": {
+   "valid": false
+  },
+  "note": "null is not a wire amount"
+ },
+ {
+  "id": "ME84",
+  "op": "is_minor_amount",
+  "input": 100.5,
+  "expect": {
+   "valid": false
+  },
+  "note": "non-integer number is not a wire amount"
+ },
+ {
+  "id": "ME85",
+  "op": "to_minor",
+  "input": "-49.99",
+  "currency": "USD",
+  "expect": {
+   "minor": -4999
+  },
+  "note": "negative conversion preserves sign exactly"
+ },
+ {
+  "id": "ME86",
+  "op": "to_minor",
+  "input": "-100",
+  "currency": "XOF",
+  "expect": {
+   "minor": -100
+  },
+  "note": "negative conversion in exponent-0"
+ },
+ {
+  "id": "ME87",
+  "op": "from_minor",
+  "input": -4999,
+  "currency": "USD",
+  "expect": {
+   "render": "-49.99"
+  },
+  "note": "negative rendering preserves sign"
  }
 ]

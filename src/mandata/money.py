@@ -8,7 +8,8 @@ values with more precision than the currency's minor unit.
 
 from __future__ import annotations
 
-from decimal import Decimal, InvalidOperation
+import re
+from decimal import Decimal
 
 # ISO 4217 minor-unit exponents that differ from the default of 2.
 _EXPONENTS: dict[str, int] = {
@@ -63,25 +64,79 @@ def is_minor_amount(x) -> bool:
     return isinstance(x, int) and not isinstance(x, bool) and 0 < x <= MAX_AMOUNT
 
 
+# The canonical conversion grammar. One grammar at the security boundary in
+# both implementations: ASCII digits, optional sign, optional single decimal
+# point (either side may be empty but not both), optional scientific exponent.
+# Everything else — numeral systems of other scripts, locale separators,
+# underscores — is upstream normalisation, deliberately outside the boundary:
+# Python's Decimal parser accepts all of those, which is exactly why parsing
+# cannot be delegated to it.
+# [0-9] rather than \d: Python's \d matches Unicode digits, so Arabic-Indic
+# and other numeral systems would pass the grammar while the TypeScript gate
+# (where \d is ASCII-only) refuses them. ASCII digits only, everywhere.
+_DEC_RE = re.compile(r"^([+-]?)(?:([0-9]+)(?:\.([0-9]*))?|\.([0-9]+))(?:[eE]([+-]?[0-9]+))?$")
+
+
+def _digits_and_exponent(value: str | int | Decimal) -> tuple[bool, str, int]:
+    """Reduce input to (negative, significant digit string, base-10 exponent)
+    such that value = ±int(digits) × 10^exponent, exactly.
+
+    No Decimal arithmetic is ever performed: every Decimal operation honours
+    the process-wide arithmetic context, so a conversion built on them can be
+    corrupted by unrelated application code changing context precision.
+    """
+    if isinstance(value, Decimal):
+        if not value.is_finite():
+            raise ValueError(f"non-finite amount: {value!r}")
+        sign, digits, exp = value.as_tuple()
+        return sign == 1, "".join(map(str, digits)) or "0", int(exp)
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value < 0, str(abs(value)), 0
+    text = str(value).strip()
+    m = _DEC_RE.match(text)
+    if m is None:
+        raise ValueError(f"not a decimal amount: {value!r}")
+    int_part = m.group(2) or "0"
+    frac_part = m.group(3) if m.group(3) is not None else (m.group(4) or "")
+    sci = int(m.group(5)) if m.group(5) else 0
+    return m.group(1) == "-", int_part + frac_part, sci - len(frac_part)
+
+
 def to_minor(value: str | int | Decimal, currency: str) -> int:
     """Convert a major-unit decimal (``"49.99"``) to minor units (``4999``).
 
     Floats are refused: pass the original decimal string from the rail.
     Values with more decimals than the currency allows raise ValueError
     rather than being rounded, so a conversion can never change an amount.
+    Conversion is exact digit arithmetic, independent of the process decimal
+    context, and bounded: magnitude is checked before any large power of ten
+    is constructed.
     """
     if isinstance(value, (float, bool)):
         raise TypeError("pass amounts as decimal strings, ints or Decimal — never float")
-    try:
-        d = Decimal(str(value).strip())
-    except InvalidOperation as exc:
-        raise ValueError(f"not a decimal amount: {value!r}") from exc
-    if not d.is_finite():
-        raise ValueError(f"non-finite amount: {value!r}")
-    scaled = d.scaleb(exponent(currency))
-    if scaled != scaled.to_integral_value():
-        raise ValueError(f"{value!r} has more precision than {currency} allows")
-    result = int(scaled)
+    neg, digits, exp = _digits_and_exponent(value)
+    shift = exponent(currency) + exp
+    magnitude = int(digits) if digits.strip("0") else 0
+    if magnitude == 0:
+        # Zero times any magnitude is zero, and computing the power of ten
+        # first would turn a trivial input into unbounded work.
+        return 0
+    if shift < 0:
+        # Exactness requires enough trailing zeros to divide by 10^-shift.
+        # When -shift exceeds the digit count the division cannot be exact
+        # for a nonzero value, so refuse without constructing anything.
+        trailing = len(digits) - len(digits.rstrip("0"))
+        if -shift > len(digits) or trailing < -shift:
+            raise ValueError(f"{value!r} has more precision than {currency} allows")
+        result = magnitude // 10 ** (-shift)
+    else:
+        # A nonzero result gains shift orders of magnitude; anything large
+        # enough to overflow refuses before the power of ten is built.
+        if shift + len(str(magnitude)) > 17:
+            raise ValueError(f"{value!r} exceeds the maximum representable amount")
+        result = magnitude * 10 ** shift
+    if neg:
+        result = -result
     if abs(result) > MAX_AMOUNT:
         # Beyond the shared safe-integer ceiling a JavaScript gate cannot
         # represent the value exactly, so conversion must refuse rather than
@@ -91,6 +146,15 @@ def to_minor(value: str | int | Decimal, currency: str) -> int:
 
 
 def from_minor(amount: int, currency: str) -> str:
-    """Render minor units as a major-unit decimal string (``4999`` -> ``"49.99"``)."""
+    """Render minor units as a major-unit decimal string (``4999`` -> ``"49.99"``).
+
+    Pure string arithmetic, for the same reason as conversion: rendering must
+    be exact regardless of the process decimal context, since evidence output
+    is part of what assessors verify.
+    """
     e = exponent(currency)
-    return format(Decimal(amount).scaleb(-e), f".{e}f")
+    neg = amount < 0
+    digits = str(abs(amount)).rjust(e + 1, "0")
+    head = digits[: len(digits) - e] or "0"
+    tail = ("." + digits[len(digits) - e:]) if e else ""
+    return ("-" if neg else "") + head + tail
