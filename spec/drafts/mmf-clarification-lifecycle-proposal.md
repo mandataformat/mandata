@@ -1,6 +1,6 @@
 # Proposal: the clarification lifecycle state machine
 
-**Status:** draft for discussion, not normative. Nothing herein is implemented. This document is the design surface for issue #89; implementation waits for the design to settle. It assumes the merged field-provenance design (PR #111) and carries every requirement that design imposed on this layer: the state-dependent supersession table, the atomicity and concurrency rules, the resource constraints, one-shot instruction semantics, and the correction readback obligation. The trigger logic that decides when an instruction must halt is #81's; this document designs what exists once halting is possible. The confirmation security invariants of the intent-confirm draft section 2.11 constrain every mechanism herein.
+**Status:** draft for discussion, not normative. Nothing herein is implemented. This document is the design surface for issue #89; implementation waits for the design to settle. It assumes the merged field-provenance design (PR #111) and carries every requirement that design imposed on this layer: the state-dependent supersession table, the atomicity and concurrency rules, the resource constraints, one-shot instruction semantics, and the correction readback obligation. The trigger logic that decides when an instruction must halt is #81's; this document designs what exists once halting is possible. The confirmation security invariants of the intent-confirm draft section 2.11 constrain every mechanism herein. Revision 2 resolves the first architectural review: operational and authority-granting transitions are distinguished so the agent automation is preserved, denial non-laundering is re-founded on three legs (authenticated instruction identity, independently authorized transitions, deterministic re-evaluation) with the review scenario table adopted as normative, database atomicity is separated from payment-rail atomicity with crash-recovery semantics, and eight lifecycle invariants are pinned as mandatory shared conformance requirements.
 **Motivation:** two distinct failure categories in the Yola benchmark (2026, doi:10.5281/zenodo.25795714), which must not be conflated. Numerical misinterpretation: "Send my landlord 120,000 for the rent", written in Hausa, becoming a payment of NGN 1,120 in stability repetitions, with no correction involved, the amount itself misread. Correction mishandling: AMT-E05, the customer writing "Send Chinedu Okafor 50k... sorry, 15k", true intent NGN 15,000, and one first-run answer proposing NGN 17,000, a value that is neither the superseded amount nor the corrected one. The lifecycle analogue of the second failure is what makes this state machine security-critical: a system that treats a correction as just another instruction has no defence against losing track of which instruction is live.
 
 ## 1. The gap
@@ -26,7 +26,7 @@ The failure shape the state machine exists to prevent is the treatment of correc
 
 Three properties fall out of this decision rather than needing separate mechanisms. First, the from-and-to readback of amplification resistance is computable: both versions exist immutably, so what changed is a fact of the record, not a narrative. Second, the audit question "which instruction was live when this transaction was authorized" has a deterministic answer. Third, silent edits are structurally impossible: there is nothing to edit.
 
-**The customer proposes nothing and disposes everything.** Every act that transitions a lineage, clarification, correction, cancellation, confirmation, is a customer act, authenticated to the standard the deployment supports. The agent proposes interpretations and executes within authority; it never clarifies, corrects or cancels on the customer's behalf, because an agent that can correct its own misreading without the customer is an agent whose misreadings are uncorrectable in principle. This is the lifecycle analogue of the confirmation invariant against self-approval, and it is stated as a structural rule, not a policy default: the state machine has no transition whose actor is the agent. Where customer acts are authenticated is composed with #82 (external confirmation authority) and #83 (whole-instruction binding); this document specifies what the acts must establish, not the channel that carries them.
+**Operational transitions and authority-granting transitions are different kinds of act, and the actor rules differ between them.** The first draft of this section stated that no transition has the agent as its actor; the first review correctly rejected this as destroying the automation the system exists to provide. The corrected rule: **an agent may initiate operational transitions but MUST NOT independently initiate an authority-granting transition, and MUST NOT modify an authenticated customer instruction.** Operational transitions the agent legitimately performs: proposing an interpretation (lineage creation), requesting clarification, transporting an independently authenticated customer correction to the gate, dispatching an already authorized transaction, and reporting operational outcomes. Authority-granting transitions, clarification, correction, cancellation, confirmation, originate only with the customer or an authority the principal's deployment authenticates, because an agent that can correct its own misreading without the customer is an agent whose misreadings are uncorrectable in principle. The distinction is origination, not transport: the agent may carry an authenticated correction exactly as it may carry a credential, and the authentication, not the courier, is what the gate evaluates. This is the lifecycle analogue of the confirmation invariant against self-approval, stated as a structural rule rather than a policy default. Where customer acts are authenticated is composed with #82 (external confirmation authority) and #83 (whole-instruction binding); this document specifies what the acts must establish, not the channel that carries them.
 
 ## 4. Entities and identities
 
@@ -51,7 +51,7 @@ The instruction identity of the provenance design is the lineage identifier. One
 | EXECUTED | the one-shot execution completed. Terminal for a non-recurring lineage |
 | EXPIRED | the clarification or execution window lapsed. Terminal for the lineage or the halted version per section 8 |
 
-Transitions, with every actor a customer or the clock:
+Transitions, with actors classified per section 3: operational transitions may be agent-initiated, while authority-granting transitions originate only with the customer or an authenticated authority, and expiry belongs to the clock:
 
 | Transition | Actor | Atomic obligations |
 |---|---|---|
@@ -77,7 +77,18 @@ A correction is never proof that the earlier payment did not execute.
 
 ## 6. Where denial non-laundering actually lives
 
-Intuition suggests non-laundering needs a similarity metric between versions, some boundary defining when divergence makes a request "simply new". The analysis here argues the property needs no metric at all, because the threat model already supplies the wall: **every transition is a customer act.** An agent cannot incrementally mutate a denied instruction because the agent cannot mutate anything; mutation is the customer's exclusive operation, and each version is evaluated fresh and honestly on its own merits.
+Intuition suggests non-laundering needs a similarity metric between versions, some boundary defining when divergence makes a request "simply new". That intuition is rejected, and the first review endorsed the rejection: semantic similarity is probabilistic, while authorization must remain deterministic, so similarity can never be a security boundary. But the first draft's counter-claim, that the customer-act wall alone resolves the property, was too strong, and the review's correction is adopted: denial non-laundering stands on three legs together, **authenticated instruction identity, independently authorized transitions, and full deterministic re-evaluation of every version on its own merits**. The actor wall is the second leg, not the whole structure. The review's scenario table is adopted as normative conformance surface:
+
+| Scenario | Required outcome |
+|---|---|
+| agent modifies a denied instruction | refused: unauthorized modification, no such transition exists |
+| customer independently corrects an amount | fresh evaluation of the new version on its own merits |
+| customer confirms a payment exceeding the mandate limit | deny: confirmation never expands the envelope, per invariant 2.11 |
+| agent creates a new transaction identity for a consumed instruction | refused: duplicate execution against one-shot semantics |
+| agent invents a new instruction identity | rejected unless independently authenticated per section 4 |
+| customer genuinely issues a separate instruction | permitted: fresh evaluation, because payment prohibition is not a security feature |
+
+What each row shares: the outcome never depends on measuring how similar two instructions are.
 
 What remains after that wall, stated precisely because these are the residual shapes:
 
@@ -88,7 +99,11 @@ What remains after that wall, stated precisely because these are the residual sh
 
 ## 7. Concurrency: exactly one outcome
 
-The racing shapes are explicit conformance surface, and the rule is singular: lineage transitions and transaction transitions serialize under the same store serialization the gate already uses, so any interleaving linearizes to exactly one order.
+**Database atomicity is not payment-rail atomicity, and this design never confuses them.** Three domains must be distinguished, because they have different guarantees and different failure shapes. First, **local authority transitions**: lineage and transaction transitions serialize under the same store serialization the gate already uses, so exactly one authority outcome is possible locally for any racing pair. Second, **execution entitlement**: at most one execution entitlement ever exists per one-shot lineage, enforced at the gate through the one-shot tracking of section 4. Third, **external payment execution**: whether money actually moved is a fact of the payment rail, not of the store. Store serialization can guarantee that a correction and a claim do not both acquire authority locally; it cannot guarantee, by itself, that money moves exactly once on an external rail. That guarantee belongs to rail-side idempotency (the dispatch binding the enforcement lifecycle already implements: one claim, one rail submission, keyed by transaction identity) and to authoritative settlement reconciliation, which is the #62/#63 research surface.
+
+The consequence is precise about crashes. A process crash between claiming and receiving settlement confirmation leaves the payment genuinely uncertain: the rail may or may not have executed. The lifecycle MUST treat that state as unresolved, never as failed, because treating it as failed manufactures a second execution opportunity out of a crash. The replacement instruction remains blocked until authoritative reconciliation establishes the outcome, exactly per the claimed-settlement-uncertain row of the supersession table. Executability after recovery is reconstruction from durable state, not assumption: instruction state, transaction state, reservations and evidence must be mutually consistent across crashes and restarts, and any inconsistency fails closed toward reconciliation rather than toward execution.
+
+With the three domains separated, the racing shapes are explicit conformance surface, and the local rule is singular: lineage transitions and transaction transitions serialize under the same store serialization the gate already uses, so any interleaving linearizes to exactly one local order.
 
 - **Claim races correction.** Either the claim linearizes first, the payment proceeds, and the correction becomes a post-settlement operation per the table; or the correction linearizes first, the authorization invalidates atomically, and the claim refuses. Never both, never neither silently, and the evidence chain records the order that occurred.
 - **Clarification races expiry.** Whichever linearizes first decides; a clarification landing after TTL is a late act, evidenced as such, and never revives the expired version.
@@ -98,11 +113,24 @@ The racing shapes are explicit conformance surface, and the rule is singular: li
 
 The pending-state constraints of the provenance design bind this layer directly, restated in lifecycle vocabulary: halted lineages carry TTL (clarification windows close); per-chain concurrent halted lineages are bounded, with the bound part of signed policy or gate configuration, and reaching it refuses new halts while never blocking hard authorization paths; cancellation and supersession follow section 5 atomically; evidence retention is absolute, because the pattern of halting, correcting and cancelling is itself the audit signal distinguishing agents that ask from agents that never do. The honest residue stands: storage growth, validation cost and evidence-generation cost remain exhaustion surfaces even with bounded pending counts.
 
-## 9. Evidence
+## 9. Lifecycle invariants (mandatory conformance requirements)
+
+The following properties are mandatory. Both implementations MUST demonstrate each through shared conformance vectors before ratification, and an implementation that cannot produce them green does not ship, exactly per the discipline section 2.11 established for confirmation.
+
+1. **A superseded instruction cannot regain execution authority**, under any transaction identity, after any crash or restart, through any sequence of further corrections.
+2. **A cancelled instruction cannot be revived** by anyone, including the agent, including the customer through the same lineage; only a genuinely new lineage carries new authority.
+3. **Approval of an earlier version cannot authorize a corrected version**: confirmation binds the exact version it approved, and a correction recorded after approval invalidates the approval exactly as it invalidates the instruction.
+4. **Repeated transaction identities cannot multiply execution entitlement**: one-shot semantics hold across versions, transaction identities and restarts.
+5. **An unresolved payment cannot be treated as a failed payment**: crash or uncertainty between claim and settlement confirmation produces a blocked-until-reconciliation state, never a fresh execution opportunity.
+6. **Correction cannot expand mandate authority**: every version is evaluated against the same immutable envelope, and no lifecycle construct relieves it.
+7. **Instruction state, transaction state, reservations and corresponding evidence remain consistent across crashes and restarts**: recovery reconstructs, never assumes, and inconsistency fails closed toward reconciliation.
+8. **Concurrent claims, corrections and cancellations serialize across all workers sharing the authoritative store**: linearization is a property of the deployment's store serialization, not of any single process, and multi-worker deployments MUST NOT produce divergent local orders.
+
+## 10. Evidence
 
 Every lineage event is an append-only evidence record: proposal, halt, clarification or correction (binding predecessor and successor version digests, so the chain itself proves what superseded what), cancellation, confirmation, expiry, execution. The canonical-form discipline follows the established rules: conditional serialization preserving pre-draft byte-identity, length-prefixed closed encodings, no free text in canonical positions. The content-addressed version identifiers mean the evidence chain commits to exactly what each version said, so a dispute can reconstruct not merely what was paid but what was asked, what was meant after correction, and who knew what when. That reconstruction capability is the dispute-evidence motivation of the original intent-confirm draft, and the lineage is where it becomes mechanically real.
 
-## 10. Measured limits
+## 11. Measured limits
 
 1. **The state machine cannot know what the customer meant.** It knows what was recorded, authenticated to whatever standard the deployment achieves. A manipulated customer producing genuine corrections produces genuine, honestly-recorded wrong payments.
 2. **The actor wall is only as strong as customer-act authentication.** Where clarification arrives over a channel the agent controls, "the customer corrected it" is the agent's claim. The cryptographic strengthening is #83's surface; until then, deployment honesty about channel trust is the mitigation, stated rather than assumed.
@@ -110,7 +138,7 @@ Every lineage event is an append-only evidence record: proposal, halt, clarifica
 4. **Halt-and-ask has a friction budget.** Every halt is an interruption. Trigger calibration is #81's measured problem, but the lifecycle shape determines the cost surface: HALTED states with fast, comprehensible resolution are cheap; confusing ones train abandonment.
 5. **Complexity itself is a cost.** This is the most intricate object in the research programme so far, and incorrect lifecycle logic undermines clarification, confirmation and request identity simultaneously. The state and transition table must be small enough to verify; anything not earning its place in the table does not belong in it.
 
-## 11. Open questions with pinned security constraints
+## 12. Open questions with pinned security constraints
 
 1. **Version content encoding.** Open: exact canonical form of instruction versions. Pinned: complete-content binding, predecessor reference, content addressing, no free text in security-relevant positions.
 2. **Clarification versus correction distinction.** Open: whether the lineage records them as one transition kind with metadata or two. Pinned: whichever is chosen, the security obligations are identical, and the record always shows what changed.
@@ -118,7 +146,7 @@ Every lineage event is an append-only evidence record: proposal, halt, clarifica
 4. **Halted-version expiry semantics.** Open: whether TTL expiry retires the version or the lineage. Pinned: expiry never executes anything, and expiry of a clarification window cannot silently produce an executable state.
 5. **Cross-mandate lineages.** Open: whether an instruction lineage can reference multiple mandates. Pinned: if permitted at all, every mandate's evaluation is independent, and no lineage construct may merge their authority.
 
-## 12. Acceptance criteria
+## 13. Acceptance criteria
 
 The scenarios below become conformance vectors in both implementations before ratification, alongside the racing and supersession cases already pinned in the provenance design:
 
@@ -135,6 +163,6 @@ The scenarios below become conformance vectors in both implementations before ra
 | repeated trivially-varied corrections | each evidenced with visible deltas; resource bounds cap churn; evaluation honest per version |
 | one-shot lineage executing twice through fresh transaction identities | at most one execution ever completes |
 
-## 13. Relationship to the research programme
+## 14. Relationship to the research programme
 
 #81 decides when lineages halt; this document assumes nothing about trigger logic beyond the existence of the HALTED state. #82 determines who may perform customer acts where the principal is not the actor, and how those acts are authenticated. #83 eventually authenticates instruction identity and content cryptographically, upgrading the defense-in-depth mechanisms here into strong ones. #70's disclosure surface renders the from-and-to readback. The provenance design's PENDING_CLARIFICATION is the transaction-level mirror of the HALTED lineage state. The measurement programme (#85, #86, #91) evaluates whether any of this works on humans, which is the only evaluation that matters: a lifecycle the customer cannot operate correctly is an elaborate way to be wrong with better records.
