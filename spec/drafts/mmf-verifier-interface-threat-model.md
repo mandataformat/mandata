@@ -52,7 +52,7 @@ may be read as creating a path around `enforce()`.
 
 | Actor | Trust assumption |
 |---|---|
-| Principal (customer) | The source of intent and the only source of spending authority. Authenticated approval from the principal is the gold input everything else approximates. |
+| Principal (customer) | The source of intent and the only source of spending authority. Authenticated principal approval establishes evidence of authorisation; it does not independently establish comprehension or correctness of the interpreted instruction, which is the gap the AgentHCE programme measures and this layer must never assume away. |
 | Proposing agent | **Not trusted.** Produces interpretations and provenance claims that may be wrong, and may be compromised. Its self-reports are evidence of what it claimed, never of what is true. |
 | Independent verifier | Partially trusted: trusted to assess honestly within its competence, not trusted with authority. Must be assumed compromisable: the design question is what a compromised verifier can achieve. |
 | Mandata enforcement layer | Trusted within its deterministic specification. Already shipped; not open for renegotiation in this document. |
@@ -104,8 +104,12 @@ actually happened. Every stage produces audit evidence.
 **4.2 No dispatch channel.** The verifier receives no channel to the
 dispatch path. It does not sign execution requests, does not hold
 credentials usable at dispatch, and does not emit artifacts the
-dispatch path is designed to consume. What it emits goes to the
-evidence chain and to the principal's approval surface, nowhere else.
+dispatch path is designed to consume. Verification evidence may be
+consumed by the evidence chain, the trusted confirmation surface and
+the principal-defined policy evaluator, since policy evaluation under
+pre-authorised automation is precisely where verification conditions
+are checked. It must never be accepted as an independent authorisation
+or execution credential in any of those places.
 
 **4.3 Worst-case analysis, stated precisely.** A compromised verifier
 must not be able to independently authorise or initiate execution,
@@ -152,9 +156,14 @@ agent's misreading of it and not a hash of text it cannot read.
 Independence of inputs is a necessary condition for independent
 verification, not a sufficient one: two genuinely independent systems
 can share an interpretation error, most obviously when the instruction
-is genuinely ambiguous or when both draw on the same model families.
-This document requires independence; it does not claim independence
-guarantees correctness.
+is genuinely ambiguous. Whether drawing on the same model family
+increases correlated interpretation failure is a research hypothesis
+to be measured, not an established result this document assumes; the
+independent evaluation is the right instrument for measuring it, for
+example by comparing same-family and different-family verification
+arms. This document requires independence; it claims neither that
+independence guarantees correctness nor that any particular diversity
+strategy reduces error.
 
 **5.2 Provenance skepticism.** Per #69, agent-reported field provenance
 (customer-stated versus agent-inferred) is input to the verifier's
@@ -208,15 +217,23 @@ is deferred to #82 and #83; the requirements are not.
 integration treats absent verification as assent.
 
 **Requirement R3.** Verification state must be explicit, and the
-interface distinguishes five states: positive verification, negative
+interface distinguishes six states: positive verification, negative
 verification, inconclusive verification (the verifier reached no
 stable assessment), unavailable verification (the verifier could not
-be reached or did not respond), and expired or invalid evidence. Where
-verification is mandatory under the principal's policy, none of the
-last four states may silently become approval, and none may be
-treated as interchangeable with the others in evidence: an unavailable
-verifier is a different operational fact than a negative assessment,
-and collapsing them destroys both auditability and incident response.
+be reached or did not respond), expired or invalid evidence, and
+absent verification, meaning verification was never requested at all.
+The absent and unavailable states must never be conflated: absence can
+indicate an attempted bypass by the proposing agent, while
+unavailability is an operational fact about the verifier, and the
+incident response for the two is entirely different. None of the
+non-positive states may be treated as interchangeable with each other
+in evidence either: an unavailable verifier is a different operational
+fact than a negative assessment. The fail-closed rule is explicit:
+where verification is mandatory under the principal's policy,
+execution must not proceed without valid positive verification or a
+separately authenticated, policy-permitted resolution under R8. This
+covers missing, negative, inconclusive, unavailable, expired and
+invalid evidence alike.
 
 **Requirement R4.** Verification evidence is bound to the complete
 execution context, directly or through a canonical commitment, across
@@ -232,8 +249,10 @@ unbound dimension as a transplantation surface.
 | Action kind | transfer versus another payment operation |
 | Amount and currency | monetary substitution |
 | Payee and destination account | same-payee account substitution |
+| Source account, where relevant | funding-source substitution |
+| Verifier identity | verifier substitution |
+| Governing verification policy and version | verification-policy downgrade |
 | Relevant execution context | context substitution |
-| Governing verification policy | verification-policy downgrade |
 | Validity and freshness information | stale verification reuse |
 
 Evidence cannot be transplanted onto a modified interpretation:
@@ -356,26 +375,31 @@ supply as truth. Every agent-supplied input is evidence, not premise.
 
 **Outputs the verifier produces:** an attributable assessment, bound to
 the canonical instruction identity, structurally distinct from any
-approval type, consumable by the evidence chain and the principal's
-approval surface. The evidence binding must cover the complete action,
-not a summary of it: instruction identity and version, principal and
-mandate identity, action type, amount and currency, payee and
-destination account, source account where relevant, the verification
-policy and verifier identity, and the evidence's own freshness and
-expiration. An assessment bound to less than the complete action can
-be transplanted onto whatever part was left unbound (T4). This binding
-surface is where #88 meets #82, #83 and the lifecycle work in #89.
+approval type, consumable by the evidence chain, the trusted
+confirmation surface and the principal-defined policy evaluator. The
+evidence binding is exactly the canonical list of R4, which this
+section deliberately does not re-enumerate: maintaining two lists is
+how binding dimensions drift apart. An assessment bound to less than
+the complete list can be transplanted onto whatever was left unbound
+(T4). This binding surface is where #88 meets #82, #83 and the
+lifecycle work in #89.
 
 **Outputs the verifier must not be able to produce:** anything the
 dispatch path accepts; anything type-compatible with approval;
-anything outliving the instruction identity it assessed.
+anything whose validity for execution outlives the instruction
+identity it assessed. Note the precision: it is validity for future
+execution that expires, not existence. Historical verification evidence
+is retained for audit, dispute resolution and forensic analysis after
+instruction expiry, supersession or cancellation, exactly like every
+other evidence-chain record; it must simply never again be accepted as
+valid evidence for execution.
 
 ## 8. Relationship to the experimental profile
 
 Verification machinery lands behind the experimental profile (#90),
 never in the default enforcement path, until independently evaluated.
 This document does not relax that. The profile's conformance suite must
-demonstrate R1 through R8 on development scenarios before the frozen
+demonstrate R1 through R9 on development scenarios before the frozen
 candidate exists.
 
 ## 9. Required conformance scenarios
