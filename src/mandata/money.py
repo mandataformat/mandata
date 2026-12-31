@@ -81,7 +81,13 @@ def to_minor(value: str | int | Decimal, currency: str) -> int:
     scaled = d.scaleb(exponent(currency))
     if scaled != scaled.to_integral_value():
         raise ValueError(f"{value!r} has more precision than {currency} allows")
-    return int(scaled)
+    result = int(scaled)
+    if abs(result) > MAX_AMOUNT:
+        # Beyond the shared safe-integer ceiling a JavaScript gate cannot
+        # represent the value exactly, so conversion must refuse rather than
+        # let two implementations disagree about the amount.
+        raise ValueError(f"{value!r} exceeds the maximum representable amount")
+    return result
 
 
 def from_minor(amount: int, currency: str) -> str:
