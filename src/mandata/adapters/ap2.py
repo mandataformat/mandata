@@ -30,15 +30,51 @@ def _minor(value, currency: str):
         return value
 
 
-def _resolve_key(details: dict, *keys: str):
-    """First present non-None key wins. Presence, not truthiness: an explicitly
-    empty collection is an explicit statement, not an invitation to consult a
-    fallback key, and distinguishing presence is what lets validation see the
-    raw value before any normalization touches it."""
-    for key in keys:
+def _resolve_authority(details: dict, name: str, *keys: str) -> list:
+    """Resolve aliased authority declarations, refusing contradictory ones.
+
+    Every present non-None alias is validated in its raw form, whether or not
+    it is the one ultimately used — validating only the winner would let a
+    malformed value hide behind a well-formed alias. A single declaration is
+    accepted; multiple declarations are accepted when they denote the same
+    authority (the same set of entries, since order and duplication do not
+    change what an allowlist permits). Contradictory declarations are
+    rejected outright: in Mandata an empty allowlist means UNRESTRICTED, so
+    silently preferring one declaration over another can widen authority,
+    and a resolver that must never widen authority has no safe tie-break
+    beyond equality itself.
+    """
+    present = [(k, details[k]) for k in keys if k in details and details[k] is not None]
+    validated = [
+        (k, _authority_collection(v, f"{name} (key {k!r})")) for k, v in present
+    ]
+    if not validated:
+        return []
+    winner_key, winner = validated[0]
+    for key, value in validated[1:]:
+        if set(value) != set(winner):
+            raise ValueError(
+                f"conflicting {name} declarations: keys {winner_key!r} and {key!r} "
+                "supply different authority; supply one declaration or equivalent ones"
+            )
+    return winner
+
+
+# Authority-bearing keys the adapter cannot honor. Silent acceptance would
+# manufacture unrestricted authority out of a restriction the caller believed
+# they had declared, so presence of any of these is a construction error.
+_UNSUPPORTED_AUTHORITY_KEYS = ("allowed_destinations", "destinations")
+
+
+def _reject_unsupported_authority(details: dict) -> None:
+    for key in _UNSUPPORTED_AUTHORITY_KEYS:
         if key in details and details[key] is not None:
-            return details[key]
-    return None
+            raise ValueError(
+                f"the AP2 adapter does not support {key!r}: it has no faithful "
+                "mapping onto AP2 intent shapes, and silently dropping it would "
+                "produce unrestricted destination authority. Construct Bounds "
+                "directly for destination-restricted mandates."
+            )
 
 
 def _authority_collection(value, name: str) -> list:
@@ -72,12 +108,10 @@ def from_intent_mandate(intent: dict, principal: str, agent: str) -> Mandate:
     major units (``"500.00"``).
     """
     details = intent.get("mandate_details") or intent
+    _reject_unsupported_authority(details)
     currency = (details.get("currency") or "USD").upper()
     amount = details.get("max_amount") or details.get("amount_cap") or details.get("maxAmount")
-    payees = _authority_collection(
-        _resolve_key(details, "payees", "allowed_merchants", "merchants"),
-        "payees",
-    )
+    payees = _resolve_authority(details, "payees", "payees", "allowed_merchants", "merchants")
     days = details.get("expires_in_days") or details.get("validity_days") or 30
     bounds = Bounds(
         max_amount=_minor(amount, currency),
@@ -86,14 +120,11 @@ def from_intent_mandate(intent: dict, principal: str, agent: str) -> Mandate:
         expires_in_days=int(days),
         velocity_limit=int(details.get("velocity_limit") or 0),
         total_budget=_minor(details.get("total_budget"), currency),
-        merchant_categories=_authority_collection(
-            _resolve_key(details, "merchant_categories", "mccs"),
-            "merchant_categories",
+        merchant_categories=_resolve_authority(
+            details, "merchant_categories", "merchant_categories", "mccs"
         ),
-        geo_scope=_authority_collection(
-            _resolve_key(details, "geo_scope", "countries"),
-            "geo_scope",
-        ),
+        geo_scope=_resolve_authority(details, "geo_scope", "geo_scope", "countries"),
+        action_kinds=_resolve_authority(details, "action_kinds", "action_kinds", "actions"),
         confirm_above=_minor(details.get("confirm_above"), currency),
         confirm_new_payee=bool(details.get("confirm_new_payee") or False),
         decay_halflife_days=(

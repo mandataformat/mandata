@@ -778,6 +778,39 @@ def test_digest_positions_are_domain_tagged():
     assert "MMF-" not in bare.canonical_payload()
 
 
+def test_substituted_record_fails_signature_verification():
+    """The cryptographic layer must independently catch the cross-field
+    substitution even if schema validation is bypassed after the fact (a
+    tampered database row is just bytes — nothing re-validates it on load).
+    Before domain-tagging, moving the commitment into the artifact position
+    left the canonical payload, the hash and the ORIGINAL SIGNATURE all
+    valid; now the recomputed hash differs and the signature no longer
+    verifies."""
+    import dataclasses
+
+    from nacl.signing import SigningKey
+
+    from mandata import EvidenceLog
+    key = SigningKey.generate()
+    log = EvidenceLog(signing_key=key, commitment_key=KEY)
+    m = restricted()
+    pay(m, "t-sig", evidence_log=log)
+    rec = _record_for(log, "t-sig", "DECISION")
+    assert rec.destination_commitment and rec.signature
+    assert log.verify_chain(public_key=key.verify_key.encode().hex())
+
+    # simulate a database-level substitution: raw field surgery, no constructor
+    tampered = dataclasses.replace(rec)
+    object.__setattr__(tampered, "artifact_digest", rec.destination_commitment)
+    object.__setattr__(tampered, "destination_commitment", "")
+    assert tampered.hash != rec.hash, "domain tags make the positions structurally distinct"
+
+    idx = log.records.index(rec)
+    log.records[idx] = tampered
+    assert not log.verify_chain(public_key=key.verify_key.encode().hex()), \
+        "the original signature must not verify over the substituted record"
+
+
 def test_digest_format_validation():
     from mandata.models import EvidenceRecord
     base = {"mandate_id": "m", "agent": "a", "payee": "p", "amount": 1, "allowed": True,

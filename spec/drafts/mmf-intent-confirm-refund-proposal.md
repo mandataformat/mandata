@@ -557,9 +557,21 @@ audit verifies. Third, the key exists because account numbers are
 low-entropy: an unkeyed hash would be enumerable by anyone holding
 exported evidence. Verification is independent but authorized — the
 principal or gate operator discloses the commitment key to auditors
-through the same channel that authorizes audit access. The field
-serializes conditionally, so records without it are byte-identical to
-pre-commitment records and every existing chain and vector is unaffected.
+through the same channel that authorizes audit access.
+
+Serialization compatibility must be stated precisely. Both digests are
+conditionally appended with explicit domain tags, so a record carrying
+NEITHER digest serializes byte-identically to its pre-commitment form:
+every conformance vector and every production chain, none of which carry
+either digest, is unaffected and remains verifiable. The boundary is
+exactly that and no wider: a record carrying an artifact digest produced
+before the digests were domain-tagged would re-hash differently under
+the tagged form. That break is acceptable because signed revalidation is
+unreleased draft surface that has never shipped in any versioned
+artifact, but it is a real break in form and must not be misrepresented
+as compatibility. The same discipline applies to any future canonical
+field: conditional serialization preserves history only for records that
+do not carry the new field.
 
 Two trust properties must be stated rather than assumed. An HMAC is
 symmetric: any party holding the commitment key can produce any
