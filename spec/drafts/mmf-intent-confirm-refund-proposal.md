@@ -339,6 +339,12 @@ the customer actually instructed is the intent-verification layer
 this field is the mandate-side surface that layer composes with, not a
 substitute for it.
 
+Request identity (section 2.10) covers `action_kind` from the first
+implementation: an authorization recorded for one operation kind neither
+replays for nor dispatches as another under the same tx_id, at the gate
+and at claim, and the legacy migration fail-closed rule treats
+action-kind declarations exactly like the merchant envelope.
+
 ### 2.10 Request identity includes evaluation context
 
 **Status: implemented in the Python reference (unreleased draft);
@@ -348,7 +354,8 @@ Idempotency identity (§5.3 of the base spec) covers `(mandate_id, payee,
 amount, currency)`. Once scope context can influence a decision, that
 tuple is no longer the whole request: a retry reusing a `tx_id` with the
 same payee/amount/currency but altered or dropped `merchant_category` /
-`merchant_geo` context is a materially different instruction and MUST
+`merchant_geo` / `action_kind` context is a materially different
+instruction and MUST
 deny as `TX_CONFLICT` rather than replay the original decision. Identity
 is strict in both directions and independent of whether the mandate
 declares scope bounds: the context is part of the payment description a

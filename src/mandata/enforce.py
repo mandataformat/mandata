@@ -144,6 +144,7 @@ def enforce(
         if prior is not None and prior.same_request(
             mandate.mandate_id, payee, stored_amount, currency,
             merchant_category=merchant_category, merchant_geo=merchant_geo,
+            action_kind=action_kind,
         ):
             prior = ledger.get_tx(tx_id)  # reflect a just-applied TTL void
             check, allowed, status, replayed = prior.check, prior.allowed, prior.status, True
@@ -175,6 +176,7 @@ def enforce(
                     status,
                     merchant_category=merchant_category,
                     merchant_geo=merchant_geo,
+                    action_kind=action_kind,
                 )
             )
         else:
@@ -231,6 +233,7 @@ def enforce(
                     decided_at=at,
                     merchant_category=merchant_category,
                     merchant_geo=merchant_geo,
+                    action_kind=action_kind,
                 )
             )
         record = log.append(
@@ -281,6 +284,7 @@ def claim(
     currency: str | None = None,
     merchant_category: str | None = None,
     merchant_geo: str | None = None,
+    action_kind: str | None = None,
     evidence_log: EvidenceLog | None = None,
     store=None,
     at: float | None = None,
@@ -322,6 +326,7 @@ def claim(
     _check_scalars(
         tx_id=tx_id, payee=payee, currency=currency,
         merchant_category=merchant_category, merchant_geo=merchant_geo,
+        action_kind=action_kind,
         mandate_id=mandate.mandate_id, agent=mandate.agent,
     )
     chain, chain_error = mandate.resolve_chain()
@@ -353,17 +358,20 @@ def claim(
                 f"authorized transaction {tx_id} ({tx.payee!r}, {tx.authorized_amount!r}, {tx.currency!r})"
             )
             cause = "BINDING"
-        elif (tx.merchant_category, tx.merchant_geo) != (merchant_category, merchant_geo):
+        elif (tx.merchant_category, tx.merchant_geo, tx.action_kind) != (
+            merchant_category, merchant_geo, action_kind
+        ):
             # Scope context binds at dispatch exactly like the payee tuple:
             # the rail instruction must be the request that was authorized,
             # not a re-dressed one (request identity, issue #74).
             err = (
-                f"instruction context ({merchant_category!r}, {merchant_geo!r}) does not bind to "
-                f"authorized transaction {tx_id} ({tx.merchant_category!r}, {tx.merchant_geo!r})"
+                f"instruction context ({merchant_category!r}, {merchant_geo!r}, {action_kind!r}) does not bind to "
+                f"authorized transaction {tx_id} ({tx.merchant_category!r}, {tx.merchant_geo!r}, {tx.action_kind!r})"
             )
             cause = "BINDING"
         elif tx.identity_version == 0 and any(
-            node.bounds.merchant_categories or node.bounds.geo_scope for node in chain
+            node.bounds.merchant_categories or node.bounds.geo_scope or node.bounds.action_kinds
+            for node in chain
         ):
             # Legacy-migration fail-closed (issue #74): a pre-identity row's
             # NULL context cannot be distinguished between "the request
