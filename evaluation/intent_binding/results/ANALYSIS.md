@@ -21,3 +21,14 @@ The baseline also falsifies one convenient hypothesis in advance: that mandate t
 ## Limits
 
 The study's bank, customers and payments are fictional. Two scenarios produced 11 of the 16 wrong payments, so the population is concentrated. The replay measures admission decisions, not settlement. It evaluates first-run proposals only. It says nothing about any draft control, and nothing here is evidence that proposed controls will help: that is what the candidate evaluations are for, preregistered against this baseline.
+
+## Post hoc sensitivity: the extended-namespace arm (replicated independently)
+
+Added after the original analysis. The baseline above is unchanged; this section documents a sensitivity arm run after publication, because it materially sharpens finding 2. Nothing in this section revises any original number.
+
+Within a day of the baseline branch being public, the benchmark author independently reproduced it exactly and then ran the natural extension: augmenting the payee allowlist with the saved billers and phone lines (`starview_tv`, `citywater`, `brightgrid_electric` and the airtime lines), on the reasoning that a customer paying bills through an agent would have them registered. Under that namespace every one of the 144 false blocks disappears, and so do all seven PAYEE denials. Under the NGN 200,000 cap, all 16 wrong payments pass alongside all 1,666 correct completions. We ran the same decomposition in parallel on the action-kind branch (the namespace x kinds matrix posted on pull request #75) and converged on the identical result from the other direction. Two independent replications agree: the seven denials in the original baseline were entirely an artifact of which identifiers happened to share the transfer namespace, not evidence of any discrimination between intended and unintended payments. Finding 2 should therefore be read in its strongest form: in a realistic deployment namespace, the accidental protection is zero and the accidental false blocks are zero. The gate is exactly as blind as it is honest.
+
+The benchmark author also tested the repeat-run NGN 120,000-to-1,120 correction failure separately, since it is not part of the first-run population: it passes both caps. This is consistent with the original analysis: no magnitude ceiling discriminates a wrong amount that is unremarkable.
+
+One further observation of his bears on the draft CONFIRM mechanism and is recorded here because it shapes what any candidate control must answer: amount-triggered and new-payee-triggered confirmation cannot see the small-substitution family at all, since a NGN 5 payment to a payee the customer settles monthly triggers neither. The trigger that could see it is interpretive uncertainty, which is a different class of signal. That is the subject of the preregistered candidate evaluation, not of this document.
+
