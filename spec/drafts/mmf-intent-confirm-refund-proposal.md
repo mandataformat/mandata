@@ -479,18 +479,27 @@ and a different account belonging to the same payee is a substitution
 denied identically — the failure family of ACC-E17 in the Yola
 benchmark, where the payee was legitimate and the account was not.
 
-**Endpoint authenticity is an integration requirement, and it has
-teeth.** The context supplied to `enforce()` MUST be the rail-resolved
-endpoint identity, not an agent-supplied label: an enforcement decision
-over a label the agent chose freely is a decision over nothing. The
-teeth are at dispatch: `claim()` binds the destination pair exactly
-like the payee tuple, so the instruction submitted to the rail must be
-the request that was authorized — a mismatch at claim means money would
+**Endpoint authenticity is an integration requirement, and it is not
+established by the gate.** The context supplied to `enforce()` MUST be
+the rail-resolved endpoint identity, not an agent-supplied label: an
+enforcement decision over a label the agent chose freely is a decision
+over nothing. `claim()` binds the destination pair exactly like the
+payee tuple, so the instruction submitted to the rail must be the
+request that was authorized — a mismatch at claim means money would
 leave for the wrong account, and that is precisely where the binding is
-strongest. Request identity covers both fields: adding, dropping or
-changing a destination under the same tx_id conflicts as TX_CONFLICT,
-at the gate and across restarts, and legacy rows fail closed on
-destination-declaring chains exactly as for the other scope dimensions.
+strongest. But claim-time binding proves only consistency: that the
+destination at dispatch equals the destination at authorization. It
+does not independently prove that the destination identifier
+corresponds to the actual account receiving the money. That final
+guarantee is the rail integration's responsibility: the integration
+must resolve endpoint identity faithfully at evaluation time and
+execute against exactly that endpoint at settlement. Where the rail
+itself resolves an alias at execution time, the resolution must happen
+before evaluation, not after. Request identity covers both fields:
+adding, dropping or changing a destination under the same tx_id
+conflicts as TX_CONFLICT, at the gate and across restarts, and legacy
+rows fail closed on destination-declaring chains exactly as for the
+other scope dimensions.
 
 **Measured limits — read before relying on this field.** Destination
 binding establishes whether an account is permitted, never whether it
