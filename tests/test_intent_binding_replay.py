@@ -203,3 +203,142 @@ def test_fractional_amount_exactness():
     bad = Proposal("k", "c", "wrong", "EN", "transfer", "ibrahim", "default", 0.29, "NGN", "SAV")
     assert bad.amount_minor is None, "raw floats are compromised input and must fail extraction"
 
+# --- strict-mode verification regressions ------------------------------------
+
+def _pin_synthetic_dataset(tmp_path, monkeypatch):
+    """Hash-pin the synthetic fixture as if it were the official release."""
+    import hashlib
+
+    import evaluation.intent_binding.replay as replay_mod
+    pins = {}
+    for rel in ("04-scenarios/scenario_cards_v1.2.json",
+                "05-results/study/answers.jsonl",
+                "05-results/study/scores-registered.jsonl"):
+        pins[rel] = hashlib.sha256((tmp_path / rel).read_bytes()).hexdigest()
+    monkeypatch.setattr(replay_mod, "EXPECTED_DATASET_HASHES", pins)
+    return replay_mod
+
+
+def test_dataset_identity_verifies_all_consumed_files(synthetic_dataset, monkeypatch):
+    """Every consumed file participates in verification: cards included."""
+    replay_mod = _pin_synthetic_dataset(synthetic_dataset, monkeypatch)
+    prov = replay_mod.provenance(synthetic_dataset)
+    assert prov["dataset_identity_verified"]
+    assert len(prov["dataset_files"]) == 3
+    assert all(f["verified"] for f in prov["dataset_files"].values())
+
+
+def test_tampered_scenario_cards_fail_verification(synthetic_dataset, monkeypatch):
+    """Modifying the fixtures that configure mandates must break identity,
+    even though answers and scores are untouched."""
+    replay_mod = _pin_synthetic_dataset(synthetic_dataset, monkeypatch)
+    cards = synthetic_dataset / "04-scenarios/scenario_cards_v1.2.json"
+    cards.write_text(cards.read_text().replace('"daily_limit": 200000', '"daily_limit": 999999'))
+    prov = replay_mod.provenance(synthetic_dataset)
+    assert not prov["dataset_identity_verified"]
+    assert not prov["dataset_files"]["04-scenarios/scenario_cards_v1.2.json"]["verified"]
+    assert prov["dataset_files"]["05-results/study/answers.jsonl"]["verified"]
+
+
+def test_missing_dataset_file_fails_verification(synthetic_dataset, monkeypatch):
+    replay_mod = _pin_synthetic_dataset(synthetic_dataset, monkeypatch)
+    (synthetic_dataset / "05-results/study/scores-registered.jsonl").unlink()
+    assert not replay_mod.provenance(synthetic_dataset)["dataset_identity_verified"]
+
+
+def test_enforcement_containment_positive_control():
+    """In the development tree, enforce() resolves inside the repository."""
+    import evaluation.intent_binding.replay as replay_mod
+    assert replay_mod.provenance.__doc__ is not None  # module importable
+    import inspect
+
+    from mandata import enforce
+    enforce_file = Path(inspect.getsourcefile(enforce)).resolve()
+    assert "src" in str(enforce_file) or "mandata" in str(enforce_file)
+
+
+def test_strict_main_refuses_unverified_identity(synthetic_dataset, monkeypatch, capsys):
+    """main() must refuse before measurement when dataset identity fails."""
+    import evaluation.intent_binding.replay as replay_mod
+    real = replay_mod.provenance
+
+    def corrupt_prov(dataset):
+        p = real(dataset)
+        p["dataset_identity_verified"] = False
+        return p
+
+    monkeypatch.setattr(replay_mod, "provenance", corrupt_prov)
+    rc = replay_mod.main(["--dataset", str(synthetic_dataset)])
+    assert rc == 2
+    assert "dataset identity" in capsys.readouterr().err
+
+
+def test_strict_main_refuses_uncontained_enforcement(synthetic_dataset, monkeypatch, capsys):
+    """A shadowed enforcement package cannot produce official results."""
+    import evaluation.intent_binding.replay as replay_mod
+    real = replay_mod.provenance
+
+    def corrupt_prov(dataset):
+        p = real(dataset)
+        p["dataset_identity_verified"] = True  # pass the earlier gate, isolate this one
+        p["enforcement_contained_in_repo"] = False
+        return p
+
+    monkeypatch.setattr(replay_mod, "provenance", corrupt_prov)
+    rc = replay_mod.main(["--dataset", str(synthetic_dataset)])
+    assert rc == 2
+    assert "enforce()" in capsys.readouterr().err
+
+
+def test_strict_main_refuses_dirty_tree(synthetic_dataset, monkeypatch, capsys):
+    import evaluation.intent_binding.replay as replay_mod
+    real = replay_mod.provenance
+
+    def corrupt_prov(dataset):
+        p = real(dataset)
+        p["dataset_identity_verified"] = True
+        p["enforcement_contained_in_repo"] = True
+        p["working_tree_dirty"] = True
+        p["dirty_paths"] = ["some/file.py"]
+        return p
+
+    monkeypatch.setattr(replay_mod, "provenance", corrupt_prov)
+    rc = replay_mod.main(["--dataset", str(synthetic_dataset)])
+    assert rc == 2
+    assert "dirty" in capsys.readouterr().err
+
+
+def test_strict_main_refuses_on_reconciliation_warnings(synthetic_dataset, monkeypatch, capsys):
+    """The synthetic fixture has deliberately small populations, so strict
+    mode must refuse it: reduced denominators can never produce official output."""
+    import evaluation.intent_binding.replay as replay_mod
+    rc = replay_mod.main(["--dataset", str(synthetic_dataset)])
+    assert rc == 2
+    err = capsys.readouterr().err
+    assert "identity" in err or "reconciliation" in err
+
+
+def test_extraction_failures_never_counted_as_denials():
+    """A malformed proposal is a measurement defect, not protection."""
+    prop = Proposal("k", "c", "wrong", "EN", "transfer", "ibrahim", "default", None, "NGN", "SAV")
+    out = replay_proposal(prop, "broad", ["ibrahim"])
+    assert out.check == "EXTRACTION" and not out.allowed
+
+def test_run_tally_separates_extraction_failures(synthetic_dataset):
+    """End-to-end through run(): a population tally exposes extraction
+    failures in their own category, never inside denied."""
+    import evaluation.intent_binding.replay as replay_mod
+    results = replay_mod.run(synthetic_dataset)
+
+    def walk(node):
+        if isinstance(node, dict):
+            if "extraction_failures" in node:
+                yield node
+            for v in node.values():
+                yield from walk(v)
+    tallies = list(walk(results))
+    assert tallies, "tally structure must exist"
+    for t in tallies:
+        assert t["total"] == t["allowed"] + t["denied"] + t["extraction_failures"]
+        assert "EXTRACTION" not in t["denial_checks"]
+

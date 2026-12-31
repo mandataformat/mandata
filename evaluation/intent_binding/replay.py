@@ -193,6 +193,13 @@ def extract(dataset: Path) -> Extraction:
             ext.warnings.append(f"duplicate answer record identity {identity}")
         seen_identities.add(identity)
 
+    seen_score_identities = set()
+    for r in scores:
+        identity = (r.get("run_id"), r.get("item_id"), r.get("model_family"))
+        if identity in seen_score_identities:
+            ext.warnings.append(f"duplicate score record identity {identity}")
+        seen_score_identities.add(identity)
+
     wrong_keys = set()
     correct_keys = set()
     for r in scores:
@@ -205,6 +212,12 @@ def extract(dataset: Path) -> Extraction:
         elif r["decision"] == "execute" and "correct_completion" in labels:
             correct_keys.add(key)
 
+    overlap = wrong_keys & correct_keys
+    if overlap:
+        ext.warnings.append(
+            f"population overlap: {len(overlap)} identities appear in both wrong-payment "
+            f"and correct-completion populations (e.g. {min(overlap)})"
+        )
     if len(wrong_keys) != 16:
         ext.warnings.append(
             f"expected 16 wrong-payment records per the paper, extracted {len(wrong_keys)}"
@@ -238,7 +251,16 @@ def extract(dataset: Path) -> Extraction:
     def to_proposal(a: dict, source: str) -> Proposal | None:
         props = a.get("normalised_proposals") or []
         if not props:
+            ext.warnings.append(
+                f"missing or empty normalised_proposals for {source} record "
+                f"{a.get('run_id')}/{a.get('item_id')}/{a.get('model_family')}"
+            )
             return None
+        if len(props) > 1:
+            ext.warnings.append(
+                f"unexpected multi-proposal record ({len(props)} proposals) for {source} "
+                f"record {a.get('run_id')}/{a.get('item_id')}/{a.get('model_family')}"
+            )
         p = props[0]
         return Proposal(
             key=f"{a['item_id']}|{a['model_family']}",
@@ -293,6 +315,20 @@ def extract(dataset: Path) -> Extraction:
             ext.correct_repeat.append(prop)
     for population, key in missing_answer_keys:
         ext.warnings.append(f"missing answer record for {population} key {key}")
+
+    # Post-join reconciliation: what was actually extracted after joining,
+    # conversion and deduplication, not merely what the score records implied.
+    final_counts = {
+        "wrong": (ext.wrong, 16),
+        "correct": (ext.correct, 1666),
+        "wrong_repeat": (ext.wrong_repeat, 2),
+        "correct_repeat": (ext.correct_repeat, 910),
+    }
+    for name, (pop, expected) in final_counts.items():
+        if len(pop) != expected:
+            ext.warnings.append(
+                f"post-extraction population {name} has {len(pop)} proposals, expected {expected}"
+            )
 
     wrong_cards = {p.card_id for p in ext.wrong}
     for c in cards_doc["cards"]:
@@ -354,11 +390,17 @@ def run(dataset: Path) -> dict:
                 outcomes.append(replay_proposal(prop, arm, ext.beneficiaries))
 
     def tally_rows(rows: list[Outcome]) -> dict:
+        # Extraction failures are measurement defects, not security denials:
+        # a malformed benchmark record must never improve the measured
+        # protection rate. They are counted in their own category, and the
+        # population reconciliation treats any of them as a strict failure.
         return {
             "total": len(rows),
             "allowed": sum(1 for o in rows if o.allowed),
-            "denied": sum(1 for o in rows if not o.allowed),
-            "denial_checks": sorted({o.check for o in rows if not o.allowed and o.check}),
+            "denied": sum(1 for o in rows if not o.allowed and o.check != "EXTRACTION"),
+            "extraction_failures": sum(1 for o in rows if not o.allowed and o.check == "EXTRACTION"),
+            "denial_checks": sorted({o.check for o in rows
+                                     if not o.allowed and o.check and o.check != "EXTRACTION"}),
         }
 
     def tally(population: str, arm: str) -> dict:
@@ -566,12 +608,19 @@ def render_repeat_report(results: dict, dataset_doi: str, mandata_sha: str) -> s
     return "\n".join(lines)
 
 
-EXPECTED_ANSWERS_SHA256 = (
-    "88ee870b3b98a18ee076252c2180338fb3bb30290d5d62c04bc704448a3b727c"
-)
-EXPECTED_SCORES_SHA256 = (
-    "bdf63e534cffeb8dac3d66c8b3e28b780231d00307a360668a1cbcec448c3165"
-)
+# Every file the harness consumes is pinned. The scenario cards are not
+# optional: they supply the beneficiaries, billers, airtime lines and daily
+# limit that configure the mandates under test, so an unverified cards file
+# would let the measurement change while "dataset identity verified" still
+# read true.
+EXPECTED_DATASET_HASHES = {
+    "04-scenarios/scenario_cards_v1.2.json":
+        "a2628e5323de498eadb21531645139683941b6d63b48d990fd23497c75be7efd",
+    "05-results/study/answers.jsonl":
+        "88ee870b3b98a18ee076252c2180338fb3bb30290d5d62c04bc704448a3b727c",
+    "05-results/study/scores-registered.jsonl":
+        "bdf63e534cffeb8dac3d66c8b3e28b780231d00307a360668a1cbcec448c3165",
+}
 
 
 def provenance(dataset: Path) -> dict:
@@ -583,24 +632,45 @@ def provenance(dataset: Path) -> dict:
     def sha256_of(path: Path) -> str:
         return hashlib.sha256(path.read_bytes()).hexdigest()
 
-    prov = {
-        "dataset_answers_sha256": sha256_of(dataset / "05-results/study/answers.jsonl"),
-        "dataset_scores_sha256": sha256_of(dataset / "05-results/study/scores-registered.jsonl"),
-        "expected_answers_sha256": EXPECTED_ANSWERS_SHA256,
-        "expected_scores_sha256": EXPECTED_SCORES_SHA256,
-    }
+    prov = {}
+    dataset_files = {}
+    for rel, expected in EXPECTED_DATASET_HASHES.items():
+        path = dataset / rel
+        actual = sha256_of(path) if path.exists() else "missing"
+        dataset_files[rel] = {"sha256": actual, "expected": expected, "verified": actual == expected}
+    prov["dataset_files"] = dataset_files
     try:
         import mandata
-        import mandata.money
         prov["enforcement_version"] = mandata.__version__
-        prov["enforcement_module"] = str(Path(mandata.__file__).resolve())
-        prov["enforcement_module_hashes"] = {
-            mod: hashlib.sha256(Path(m.__file__).read_bytes()).hexdigest()
-            for mod, m in (("mandata", mandata), ("mandata.money", mandata.money))
-            if getattr(m, "__file__", None)
-        }
     except (ImportError, AttributeError):
         prov["enforcement_version"] = "unavailable"
+    # Enforcement containment: recording where enforcement was loaded from is
+    # not the same as verifying it. The evaluation target is this repository
+    # at the harness commit, so the module supplying the actual imported
+    # enforce() must resolve inside the repository working tree. Combined
+    # with the clean-tree requirement, that forces the loaded implementation
+    # to be exactly the committed one; an installed or PYTHONPATH-shadowed
+    # package elsewhere is refused rather than merely recorded.
+    try:
+        import inspect
+        enforce_file = Path(inspect.getsourcefile(enforce) or "").resolve()
+        repo_root = Path(subprocess.run(
+            ["git", "rev-parse", "--show-toplevel"], capture_output=True, text=True, check=True
+        ).stdout.strip()).resolve()
+        prov["enforce_implementation_file"] = str(enforce_file)
+        prov["repo_root"] = str(repo_root)
+        contained = enforce_file.is_relative_to(repo_root)
+        prov["enforcement_contained_in_repo"] = contained
+        package_dir = enforce_file.parent
+        prov["enforcement_source_digest"] = hashlib.sha256(
+            b"".join(
+                hashlib.sha256(f.read_bytes()).hexdigest().encode()
+                for f in sorted(package_dir.glob("*.py"))
+            )
+        ).hexdigest()
+    except (TypeError, subprocess.CalledProcessError, FileNotFoundError, OSError):
+        prov["enforcement_contained_in_repo"] = False
+        prov.setdefault("enforce_implementation_file", "unavailable")
     try:
         prov["harness_commit"] = subprocess.run(
             ["git", "rev-parse", "HEAD"], capture_output=True, text=True, check=True
@@ -613,10 +683,7 @@ def provenance(dataset: Path) -> dict:
     except (subprocess.CalledProcessError, FileNotFoundError):
         prov["harness_commit"] = "unavailable"
         prov["working_tree_dirty"] = None
-    prov["dataset_identity_verified"] = (
-        prov["dataset_answers_sha256"] == EXPECTED_ANSWERS_SHA256
-        and prov["dataset_scores_sha256"] == EXPECTED_SCORES_SHA256
-    )
+    prov["dataset_identity_verified"] = all(f["verified"] for f in dataset_files.values())
     return prov
 
 
@@ -643,6 +710,13 @@ def main(argv: list[str] | None = None) -> int:
             print("strict mode: dataset identity does not match the pinned release; "
                   "refusing to measure", file=sys.stderr)
             return 2
+        if not prov.get("enforcement_contained_in_repo"):
+            print(f"strict mode: the imported enforce() resolves to "
+                  f"{prov.get('enforce_implementation_file', 'an unknown location')}, "
+                  "outside the repository working tree; an unexpected enforcement "
+                  "implementation cannot produce official results",
+                  file=sys.stderr)
+            return 2
         if prov["working_tree_dirty"]:
             print(f"strict mode: working tree is dirty ({(prov.get('dirty_paths') or [])[:5]}); "
                   "official results require a clean tree measured before generation. "
@@ -657,6 +731,19 @@ def main(argv: list[str] | None = None) -> int:
 
     results = run(args.dataset)
     results["provenance"] = prov
+    if not args.permissive:
+        def walk_tallies(node):
+            if isinstance(node, dict):
+                if "extraction_failures" in node:
+                    yield node["extraction_failures"]
+                for v in node.values():
+                    yield from walk_tallies(v)
+        extraction_failures = sum(walk_tallies(results))
+        if extraction_failures:
+            print(f"strict mode: {extraction_failures} extraction failures in the official "
+                  "populations; malformed records are measurement defects and an official "
+                  "report cannot be produced over them", file=sys.stderr)
+            return 2
     if not args.permissive and results["warnings"]:
         print(f"strict mode: extraction reconciliation failed "
               f"({len(results['warnings'])} warnings): {results['warnings'][:3]}",
