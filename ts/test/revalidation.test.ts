@@ -7,6 +7,9 @@
  */
 
 import assert from "node:assert/strict";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import test from "node:test";
 
 import {
@@ -28,6 +31,7 @@ import {
   issueCredential,
   enforce,
 } from "../src/index";
+import { SQLiteStore } from "../src/sqlite";
 
 const DAY = 86400;
 const T0 = 1_700_000_000;
@@ -457,6 +461,45 @@ test("decision-time recovery honors a chain-carried renewal across restart", () 
   });
   assert.equal(d2.allowed, false, "no renewal in an empty chain");
   assert.equal(d2.check, "REVALIDATION_REQUIRED");
+});
+
+test("sqlite persistence roundtrip preserves the artifact commitment", () => {
+  // The evidence commitment must survive persistence: close, reopen, and
+  // the reconstructed record carries the same digest, the same hash and a
+  // verifiable chain — otherwise the commitment exists only until the first
+  // restart. Mirrors test_sqlite_persistence_roundtrip in the Python suite.
+  const dir = mkdtempSync(path.join(tmpdir(), "mandata-reval-"));
+  try {
+    const db = path.join(dir, "evidence.db");
+    const store = new SQLiteStore(db);
+    const log = new EvidenceLog({ store });
+    const m = make({ revalidateAfterDays: 7 });
+    const instr = instructionFor(m, T0 + 8 * DAY);
+    revalidate(m, instr, {
+      expectedPublicKey: PRINCIPAL_VK,
+      at: T0 + 8 * DAY,
+      evidenceLog: log,
+    });
+    const original = log.records[log.records.length - 1];
+    assert(original.artifactDigest, "commitment recorded in memory");
+    const originalHash = original.hash;
+    const headBefore = log.headHash;
+
+    // Simulate a restart: a fresh store object over the same file.
+    const store2 = new SQLiteStore(db);
+    const log2 = new EvidenceLog({ store: store2 });
+    const reloaded = log2.records.filter((r) => r.event === "REVALIDATED");
+    assert.equal(reloaded.length, 1);
+    const rec = reloaded[0];
+    assert.equal(rec.artifactDigest, original.artifactDigest, "commitment survives persistence");
+    assert.equal(rec.hash, originalHash, "record hash identical after reconstruction");
+    assert.equal(log2.headHash, headBefore);
+    assert(log2.verifyChain());
+    // and the assessor procedure verifies the RELOADED artifact
+    assessorVerify(rec, PRINCIPAL_VK);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 test("instruction bytes are identical across the two gates", () => {
