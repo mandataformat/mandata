@@ -107,7 +107,13 @@ export function makeSchema(
       throw new Error(`unknown artifact field kind ${kind} for ${name}`);
     }
   }
-  return Object.freeze({ artifactType, version, fields });
+  // Deep-frozen: Object.freeze is shallow, so the field entries and the
+  // array itself are frozen explicitly, on copies, leaving the caller's
+  // input untouched. A mutable schema is a moving verification target.
+  const frozenFields = Object.freeze(
+    fields.map(([n, k]) => Object.freeze([n, k] as [string, string])),
+  );
+  return Object.freeze({ artifactType, version, fields: frozenFields });
 }
 
 export type ArtifactValue = string | number | boolean | Buffer | string[] | null;
