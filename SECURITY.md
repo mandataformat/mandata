@@ -45,9 +45,11 @@ outcomes to its principal: the gate can authorize, track and record exactly as
 specified while the agent's account of those events diverges from them, and
 nothing in the current format makes that divergence visible by itself.
 
-The evidence chain is the detection substrate. Decision records and settlement
-states are ground truth against which reports can be reconciled, but
-reconciliation itself is not yet specified, and the chain records gate events
+The evidence chain is the detection substrate. Decision records and recorded
+settlement states provide evidence of what the gate decided and what its
+lifecycle recorded. They do not independently establish that funds moved, that
+a payment reached its intended recipient, or that settlement is final.
+Reconciliation itself is not yet specified, and the chain records gate events
 rather than rail events: a payment that never touched the gate leaves nothing
 in these records at all, so detection beyond that perimeter depends on the
 deployment's access to authoritative rail or account truth, not on the format.
