@@ -1,0 +1,497 @@
+[
+ {
+  "id": "ME01",
+  "op": "to_minor",
+  "input": "100",
+  "currency": "XOF",
+  "expect": {
+   "minor": 100
+  },
+  "note": "exponent-0: major units are minor units"
+ },
+ {
+  "id": "ME02",
+  "op": "to_minor",
+  "input": "5000",
+  "currency": "XAF",
+  "expect": {
+   "minor": 5000
+  },
+  "note": "exponent-0: francophone central Africa"
+ },
+ {
+  "id": "ME03",
+  "op": "to_minor",
+  "input": "1500",
+  "currency": "JPY",
+  "expect": {
+   "minor": 1500
+  },
+  "note": "exponent-0"
+ },
+ {
+  "id": "ME04",
+  "op": "to_minor",
+  "input": "49.99",
+  "currency": "USD",
+  "expect": {
+   "minor": 4999
+  },
+  "note": "exponent-2 default"
+ },
+ {
+  "id": "ME05",
+  "op": "to_minor",
+  "input": "100",
+  "currency": "NGN",
+  "expect": {
+   "minor": 10000
+  },
+  "note": "exponent-2: naira to kobo"
+ },
+ {
+  "id": "ME06",
+  "op": "to_minor",
+  "input": "1.234",
+  "currency": "KWD",
+  "expect": {
+   "minor": 1234
+  },
+  "note": "exponent-3"
+ },
+ {
+  "id": "ME07",
+  "op": "to_minor",
+  "input": "1.2345",
+  "currency": "CLF",
+  "expect": {
+   "minor": 12345
+  },
+  "note": "exponent-4"
+ },
+ {
+  "id": "ME08",
+  "op": "to_minor",
+  "input": "0.01",
+  "currency": "EUR",
+  "expect": {
+   "minor": 1
+  },
+  "note": "smallest exponent-2 unit"
+ },
+ {
+  "id": "ME09",
+  "op": "to_minor",
+  "input": "1",
+  "currency": "XOF",
+  "expect": {
+   "minor": 1
+  },
+  "note": "smallest exponent-0 unit"
+ },
+ {
+  "id": "ME10",
+  "op": "to_minor",
+  "input": "0.001",
+  "currency": "KWD",
+  "expect": {
+   "minor": 1
+  },
+  "note": "smallest exponent-3 unit"
+ },
+ {
+  "id": "ME11",
+  "op": "to_minor",
+  "input": "0.0001",
+  "currency": "CLF",
+  "expect": {
+   "minor": 1
+  },
+  "note": "smallest exponent-4 unit"
+ },
+ {
+  "id": "ME12",
+  "op": "to_minor",
+  "input": "100.0",
+  "currency": "XOF",
+  "expect": {
+   "minor": 100
+  },
+  "note": "trailing zero within exponent precision"
+ },
+ {
+  "id": "ME13",
+  "op": "to_minor",
+  "input": "1.230",
+  "currency": "KWD",
+  "expect": {
+   "minor": 1230
+  },
+  "note": "trailing zero within exponent precision"
+ },
+ {
+  "id": "ME14",
+  "op": "to_minor",
+  "input": "49.90",
+  "currency": "USD",
+  "expect": {
+   "minor": 4990
+  },
+  "note": "trailing zero within exponent precision"
+ },
+ {
+  "id": "ME15",
+  "op": "to_minor",
+  "input": ".5",
+  "currency": "GBP",
+  "expect": {
+   "minor": 50
+  },
+  "note": "leading-dot decimal is unambiguous: both implementations accept"
+ },
+ {
+  "id": "ME16",
+  "op": "to_minor",
+  "input": "5.",
+  "currency": "GBP",
+  "expect": {
+   "minor": 500
+  },
+  "note": "trailing-dot decimal is unambiguous: both implementations accept"
+ },
+ {
+  "id": "ME17",
+  "op": "to_minor",
+  "input": "1e2",
+  "currency": "USD",
+  "expect": {
+   "minor": 10000
+  },
+  "note": "scientific notation converts exactly"
+ },
+ {
+  "id": "ME18",
+  "op": "to_minor",
+  "input": "1.5e1",
+  "currency": "USD",
+  "expect": {
+   "minor": 1500
+  },
+  "note": "scientific with fraction"
+ },
+ {
+  "id": "ME19",
+  "op": "to_minor",
+  "input": "+5",
+  "currency": "USD",
+  "expect": {
+   "minor": 500
+  },
+  "note": "explicit sign"
+ },
+ {
+  "id": "ME20",
+  "op": "to_minor",
+  "input": "100.5",
+  "currency": "XOF",
+  "expect": {
+   "error": "precision"
+  },
+  "note": "half a franc cannot exist in XOF"
+ },
+ {
+  "id": "ME21",
+  "op": "to_minor",
+  "input": "0.1",
+  "currency": "XOF",
+  "expect": {
+   "error": "precision"
+  },
+  "note": "tenth of an exponent-0 unit"
+ },
+ {
+  "id": "ME22",
+  "op": "to_minor",
+  "input": "100.01",
+  "currency": "JPY",
+  "expect": {
+   "error": "precision"
+  },
+  "note": "sen does not exist in modern JPY"
+ },
+ {
+  "id": "ME23",
+  "op": "to_minor",
+  "input": "49.999",
+  "currency": "USD",
+  "expect": {
+   "error": "precision"
+  },
+  "note": "tenth of a cent"
+ },
+ {
+  "id": "ME24",
+  "op": "to_minor",
+  "input": "1.2345",
+  "currency": "KWD",
+  "expect": {
+   "error": "precision"
+  },
+  "note": "beyond exponent-3"
+ },
+ {
+  "id": "ME25",
+  "op": "to_minor",
+  "input": "1.23456",
+  "currency": "CLF",
+  "expect": {
+   "error": "precision"
+  },
+  "note": "beyond exponent-4"
+ },
+ {
+  "id": "ME26",
+  "op": "to_minor",
+  "input": "1e-1",
+  "currency": "XOF",
+  "expect": {
+   "error": "precision"
+  },
+  "note": "scientific notation does not launder precision"
+ },
+ {
+  "id": "ME30",
+  "op": "to_minor",
+  "input": "abc",
+  "currency": "USD",
+  "expect": {
+   "error": "not_decimal"
+  },
+  "note": "not a number"
+ },
+ {
+  "id": "ME31",
+  "op": "to_minor",
+  "input": "",
+  "currency": "USD",
+  "expect": {
+   "error": "not_decimal"
+  },
+  "note": "empty string"
+ },
+ {
+  "id": "ME32",
+  "op": "to_minor",
+  "input": "5.5.5",
+  "currency": "USD",
+  "expect": {
+   "error": "not_decimal"
+  },
+  "note": "two decimal points"
+ },
+ {
+  "id": "ME33",
+  "op": "to_minor",
+  "input": "NaN",
+  "currency": "USD",
+  "expect": {
+   "error": "not_decimal"
+  },
+  "note": "non-finite"
+ },
+ {
+  "id": "ME34",
+  "op": "to_minor",
+  "input": "Infinity",
+  "currency": "USD",
+  "expect": {
+   "error": "not_decimal"
+  },
+  "note": "non-finite"
+ },
+ {
+  "id": "ME35",
+  "op": "to_minor",
+  "input": "1,000",
+  "currency": "USD",
+  "expect": {
+   "error": "not_decimal"
+  },
+  "note": "thousands separator is not decimal syntax"
+ },
+ {
+  "id": "ME40",
+  "op": "to_minor",
+  "input": "90071992547409.91",
+  "currency": "USD",
+  "expect": {
+   "minor": 9007199254740991
+  },
+  "note": "at the safe-integer boundary: exact"
+ },
+ {
+  "id": "ME41",
+  "op": "to_minor",
+  "input": "90071992547409.92",
+  "currency": "USD",
+  "expect": {
+   "error": "overflow"
+  },
+  "note": "one minor unit beyond: refuse, never round"
+ },
+ {
+  "id": "ME42",
+  "op": "to_minor",
+  "input": "9007199254740992",
+  "currency": "XOF",
+  "expect": {
+   "error": "overflow"
+  },
+  "note": "exponent-0 beyond boundary: refuse"
+ },
+ {
+  "id": "ME43",
+  "op": "to_minor",
+  "input": "9007199254740991",
+  "currency": "XOF",
+  "expect": {
+   "minor": 9007199254740991
+  },
+  "note": "exponent-0 at boundary: exact"
+ },
+ {
+  "id": "ME44",
+  "op": "to_minor",
+  "input": "1e30",
+  "currency": "USD",
+  "expect": {
+   "error": "overflow"
+  },
+  "note": "astronomical magnitude refuses in both implementations"
+ },
+ {
+  "id": "ME50",
+  "op": "from_minor",
+  "input": 100,
+  "currency": "XOF",
+  "expect": {
+   "render": "100"
+  },
+  "note": "exponent-0 renders without decimal point"
+ },
+ {
+  "id": "ME51",
+  "op": "from_minor",
+  "input": 4999,
+  "currency": "USD",
+  "expect": {
+   "render": "49.99"
+  },
+  "note": "exponent-2"
+ },
+ {
+  "id": "ME52",
+  "op": "from_minor",
+  "input": 1234,
+  "currency": "KWD",
+  "expect": {
+   "render": "1.234"
+  },
+  "note": "exponent-3"
+ },
+ {
+  "id": "ME53",
+  "op": "from_minor",
+  "input": 12345,
+  "currency": "CLF",
+  "expect": {
+   "render": "1.2345"
+  },
+  "note": "exponent-4"
+ },
+ {
+  "id": "ME54",
+  "op": "from_minor",
+  "input": 1,
+  "currency": "USD",
+  "expect": {
+   "render": "0.01"
+  },
+  "note": "sub-unit padding"
+ },
+ {
+  "id": "ME55",
+  "op": "from_minor",
+  "input": 100,
+  "currency": "KWD",
+  "expect": {
+   "render": "0.100"
+  },
+  "note": "exponent-3 padding keeps trailing zero"
+ },
+ {
+  "id": "ME56",
+  "op": "from_minor",
+  "input": 9007199254740991,
+  "currency": "USD",
+  "expect": {
+   "render": "90071992547409.91"
+  },
+  "note": "boundary renders exactly"
+ },
+ {
+  "id": "ME57",
+  "op": "from_minor",
+  "input": 5000,
+  "currency": "XAF",
+  "expect": {
+   "render": "5000"
+  },
+  "note": "exponent-0 central Africa"
+ },
+ {
+  "id": "ME60",
+  "op": "is_minor_amount",
+  "input": 1,
+  "expect": {
+   "valid": true
+  },
+  "note": "smallest positive"
+ },
+ {
+  "id": "ME61",
+  "op": "is_minor_amount",
+  "input": 0,
+  "expect": {
+   "valid": false
+  },
+  "note": "zero is not a payment"
+ },
+ {
+  "id": "ME62",
+  "op": "is_minor_amount",
+  "input": -100,
+  "expect": {
+   "valid": false
+  },
+  "note": "negative is not a payment"
+ },
+ {
+  "id": "ME63",
+  "op": "is_minor_amount",
+  "input": 9007199254740991,
+  "expect": {
+   "valid": true
+  },
+  "note": "at boundary"
+ },
+ {
+  "id": "ME64",
+  "op": "is_minor_amount",
+  "input": 9007199254740992,
+  "expect": {
+   "valid": false
+  },
+  "note": "beyond boundary"
+ }
+]

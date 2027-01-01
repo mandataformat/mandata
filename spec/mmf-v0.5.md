@@ -1,5 +1,20 @@
 # The Mandata Mandate Format (MMF) — v0.5
 
+> **Security supersession notice (credential sections).** The credential
+> format and canonicalization rules of this specification (section 7 and the
+> canonical-form rules it depends on) are superseded by the v0.6 canonical
+> format draft (`drafts/mmf-v0.6-canonical-format.md`) and MUST NOT be
+> implemented for new deployments. The signed authority representation
+> defined here omits authority-bearing scope fields added after the original
+> credential design, so a credential can remain valid over authority
+> materially different from what the principal signed, and verification
+> accepts historical formats without a version boundary. This document is
+> preserved for historical reference; its non-credential sections remain the
+> current draft for the surfaces they cover. Conformance vectors generated
+> against the v0.5 credential format are archived under
+> `spec/vectors/archive/` and `spec/drafts/vectors/archive/` with explicit
+> provenance notes.
+
 **Status:** Draft specification (v0.5; supersedes [v0.3.24](mmf-v0.3.24.md), [v0.3.23](mmf-v0.3.23.md), [v0.3.22](mmf-v0.3.22.md), [v0.3.21](mmf-v0.3.21.md), [v0.3.20](mmf-v0.3.20.md), [v0.3.19](mmf-v0.3.19.md), [v0.3.18](mmf-v0.3.18.md), [v0.3.17](mmf-v0.3.17.md), [v0.3.16](mmf-v0.3.16.md), [v0.3.15](mmf-v0.3.15.md), [v0.3.14](mmf-v0.3.14.md), [v0.3.13](mmf-v0.3.13.md), [v0.3.12](mmf-v0.3.12.md), [v0.3.11](mmf-v0.3.11.md), [v0.3.10](mmf-v0.3.10.md), [v0.3.9](mmf-v0.3.9.md), [v0.3.8](mmf-v0.3.8.md), [v0.3.7](mmf-v0.3.7.md), [v0.3.6](mmf-v0.3.6.md), [v0.3.5](mmf-v0.3.5.md), [v0.3.4](mmf-v0.3.4.md), [v0.3.3](mmf-v0.3.3.md), [v0.3.2](mmf-v0.3.2.md), [v0.3.1](mmf-v0.3.1.md), [v0.3](mmf-v0.3.md) and [v0.2](mmf-v0.2.md))
 **Reference implementation:** `mandata` ≥ 0.4.25 (Python), `@mandataformat/mandata` ≥ 0.4.25 (TypeScript)
 **License:** Apache-2.0
@@ -57,7 +72,6 @@ relate to funds actually moved.
     "geo_scope": ["US", "US-OR"],
     "confirm_above": 40000,
     "confirm_new_payee": false,
-    "confirm_unscoped": false,
     "confirm_ttl_seconds": 86400,
     "decay_halflife_days": null,
     "revalidate_after_days": null
@@ -83,11 +97,10 @@ relate to funds actually moved.
 | `bounds.total_budget` | integer\|null | MAY | Minor units, 1 ≤ value ≤ 2⁵³−1; cumulative cap over `budget_window_days`; null = unlimited. Unresolved open reservations (AUTHORIZED or CLAIMED) count against available budget at ANY age — an open claim that outlives the window still consumes it until settled or voided |
 | `bounds.budget_window_days` | integer | MUST | ≥ 1; trailing window for `total_budget`. Producers that omit it MUST be treated as 30 |
 | `bounds.clamp` | boolean | MAY | Default false. When true on the leaf, an over-`max_amount` request is authorized at the effective cap (check `CAP_EXCEEDED`, `allowed = true`, `clamped = true`) instead of denied; only the leaf's value is read |
-| `bounds.merchant_categories` | string[] | MAY | Default []. Rail merchant-category identifiers (e.g. ISO 18245 MCC strings). Non-empty declares the merchant envelope: a request without `merchant_category` denies `SCOPE_UNVERIFIED` (or parks under `confirm_unscoped`), a category outside the set denies `CATEGORY` |
-| `bounds.geo_scope` | string[] | MAY | Default []. ISO 3166 scope entries evaluated against the merchant's transacting location (`merchant_geo`, §5.8.1). A country entry ("US") covers its subdivisions ("US-OR"); a subdivision entry matches exactly. Absent context fails closed as `SCOPE_UNVERIFIED` (or parks under `confirm_unscoped`) |
+| `bounds.merchant_categories` | string[] | MAY | Default []. Rail merchant-category identifiers (e.g. ISO 18245 MCC strings). Non-empty declares the merchant envelope: a request without `merchant_category` denies `SCOPE_UNVERIFIED`, a category outside the set denies `CATEGORY` |
+| `bounds.geo_scope` | string[] | MAY | Default []. ISO 3166 scope entries evaluated against the merchant's transacting location (`merchant_geo`, §5.8.1). A country entry ("US") covers its subdivisions ("US-OR"); a subdivision entry matches exactly. Absent context fails closed as `SCOPE_UNVERIFIED` |
 | `bounds.confirm_above` | integer\|null | MAY | Minor units, 1 ≤ value ≤ 2⁵³−1; null = unset. An allowed decision whose effective amount exceeds the (possibly decayed) threshold parks `PENDING_CONFIRM` with check `CONFIRM` (§5.8.2) |
 | `bounds.confirm_new_payee` | boolean | MAY | Default false. When true on the leaf, an allowed decision to a payee the mandate has no prior allowed transaction to parks `PENDING_CONFIRM` |
-| `bounds.confirm_unscoped` | boolean | MAY | Default false. When true on the leaf, a request omitting declared scope context parks `PENDING_CONFIRM` instead of denying `SCOPE_UNVERIFIED` |
 | `bounds.confirm_ttl_seconds` | integer | MUST | ≥ 1, default 86400. Absolute seconds from the decision timestamp (`decided_at`) after which a `PENDING_CONFIRM` transaction auto-voids on next touch (§5.8.3) |
 | `bounds.decay_halflife_days` | integer\|null | MAY | ≥ 1; requires `confirm_above` (§5.8.4). The effective `confirm_above` halves once per halflife since the last principal signal — integer shift, deterministic |
 | `bounds.revalidate_after_days` | integer\|null | MAY | 1 ≤ value ≤ `expires_in_days`; null = unset. Past the interval since the last principal signal, decisions deny `REVALIDATION_REQUIRED` and claims are rejected (§5.8.5) |
@@ -225,12 +238,12 @@ is authorized **only if all checks pass and no confirm trigger fires**.
 | 5 | `CAP_EXCEEDED` | `amount > max_amount` for any mandate in the chain. When the leaf's `clamp` is true the breach is not a denial: the request authorizes at the effective cap with check `CAP_EXCEEDED` and `clamped = true` |
 | 6 | `CURRENCY` | tx `currency` absent, or differs from any chain member's `currency` |
 | 7 | `PAYEE` | Any chain member has non-empty `allowed_payees` not containing payee |
-| 7a | `SCOPE_UNVERIFIED` | Any chain member declares `merchant_categories` (or `geo_scope`) and the request carries no `merchant_category` (or `merchant_geo`) context, and the leaf's `confirm_unscoped` is false (§5.8.1) |
+| 7a | `SCOPE_UNVERIFIED` | Any chain member declares `merchant_categories` (or `geo_scope`) and the request carries no `merchant_category` (or `merchant_geo`) context (§5.8.1) |
 | 7b | `CATEGORY` | `merchant_category` is present and outside some chain member's declared `merchant_categories` |
 | 7c | `GEO` | `merchant_geo` is present and outside some chain member's declared `geo_scope` |
 | 8 | `VELOCITY` | Any chain member has `velocity_limit > 0` and the number of authorizations **issued** in the trailing 86400 s `>= velocity_limit` |
 | 9 | `BUDGET` | Any chain member has `total_budget` set and `outstanding + amount > total_budget` (outstanding = unreleased windowed spend + unresolved open reservations at any age, §5.2) |
-| — | `CONFIRM` | all checks pass but a leaf confirm trigger fires (§5.8.2): unscoped context under `confirm_unscoped`, effective amount above the (decayed) `confirm_above`, or an unseen payee under `confirm_new_payee` |
+| — | `CONFIRM` | all checks pass but a leaf confirm trigger fires (§5.8.2): effective amount above the (decayed) `confirm_above`, or an unseen payee under `confirm_new_payee` |
 | — | `WITHIN` | all checks pass, no confirm trigger |
 
 **Chain.** The chain of a mandate is the mandate followed by its resolved
@@ -956,21 +969,29 @@ every bound and still be the wrong purchase.
   entry matches exactly; a country-level context never satisfies a
   subdivision-level scope.
 - Declaring a scope makes the corresponding context mandatory: its
-  absence denies `SCOPE_UNVERIFIED`, unless the leaf's `confirm_unscoped`
-  is true, in which case evaluation continues and the confirm rule
-  (§5.8.2) parks the transaction.
+  absence denies `SCOPE_UNVERIFIED`. Scope restrictions are hard
+  authority boundaries — an earlier draft of this document parked
+  unscoped requests for principal confirmation (`confirm_unscoped`), but
+  that path was an authorization bypass: confirmation grants dispatch
+  authority without re-evaluation and does not collect or bind the
+  missing context, so the restriction progressed toward dispatch without
+  ever being established. It is removed; completing the context means a
+  fresh evaluation carrying it, not approval of an unproven record.
 
 #### 5.8.2 The CONFIRM outcome (`PENDING_CONFIRM`)
 
 After every ordered check passes, the leaf's confirm triggers evaluate in
 this order — first match wins; triggers are leaf-only (like `clamp`):
 
-1. **Unscoped context** — `confirm_unscoped` and a declared scope whose
-   context is absent.
-2. **Amount** — effective amount > effective `confirm_above` (§5.8.4).
-3. **New payee** — `confirm_new_payee` and no prior allowed transaction
+1. **Amount** — effective amount > effective `confirm_above` (§5.8.4).
+2. **New payee** — `confirm_new_payee` and no prior allowed transaction
    to this payee in the mandate's ledger. A store unable to answer MUST
    be treated as answering "unseen" — the conservative answer.
+
+Confirmation is coherent for these triggers because the parked
+transaction is fully scoped: the envelope was proven at decision time,
+which is what the confirmation step's no-re-evaluation assumption relies
+on. There is deliberately no trigger for missing scope context.
 
 A `CONFIRM` decision (`allowed = true`, check `CONFIRM`) records status
 `PENDING_CONFIRM` and **holds the reservation** on every chain member —
@@ -1099,6 +1120,12 @@ descendant, and sibling delegates share their ancestors' velocity and budget.
 
 ## 7. Credentials
 
+> **Superseded.** This section is replaced in full by the v0.6 canonical
+> format draft. It is retained here only as the historical record of the
+> format the security remediation replaces; see the notice at the top of
+> this document.
+
+
 A credential is the principal's Ed25519 signature over
 the length-prefixed canonical form of §5.6:
 `len:mandate_id | len:agent | len:bounds_hash | len:EXPIRES_AT`, where
@@ -1173,9 +1200,13 @@ Reason strings, detail strings and internal APIs are implementation-defined.
 ## 9. Changes from v0.3.24
 
 - **§2 intent bounds**: `merchant_categories`, `geo_scope`, `confirm_above`,
-  `confirm_new_payee`, `confirm_unscoped`, `confirm_ttl_seconds`,
+  `confirm_new_payee`, `confirm_ttl_seconds`,
   `decay_halflife_days`, `revalidate_after_days`; `clamp` promoted to a
-  normative bound.
+  normative bound. (`confirm_unscoped` appeared in an earlier draft of
+  this revision and was removed before ratification: unscoped parking
+  let a restriction progress toward dispatch without ever being
+  established, because confirmation neither re-evaluates nor binds the
+  missing context.)
 - **§3 transaction context**: optional `merchant_category`, `merchant_geo`
   and `context_hash`; `context_hash` rides the evidence `reference` field
   verbatim (presence mandated, pre-image deployment-specific).

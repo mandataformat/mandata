@@ -58,6 +58,7 @@ function make() {
     "user:alice",
     "agent:bot",
     new Bounds({ maxAmount: 500, currency: "GBP", allowedPayees: ["store.example"] }),
+    { issuedAt: Math.floor(Date.now() / 1000) - 60 },  // exact integer seconds: exact ms conversion
   );
   const cred = issueCredential(m, ED_SEED, pqKey);
   return { pqKey, m, cred };
@@ -80,7 +81,7 @@ describe("pq: hybrid credentials", async (t) => {
       mandateId: cred.mandateId,
       agent: cred.agent,
       boundsHash: cred.boundsHash,
-      expiresAt: cred.expiresAt,
+      expiresAtMs: cred.expiresAtMs,
       signature: "00" + cred.signature.slice(2),
       publicKey: cred.publicKey,
       pqAlgorithm: cred.pqAlgorithm,
@@ -100,7 +101,7 @@ describe("pq: hybrid credentials", async (t) => {
       mandateId: cred.mandateId,
       agent: cred.agent,
       boundsHash: cred.boundsHash,
-      expiresAt: cred.expiresAt,
+      expiresAtMs: cred.expiresAtMs,
       signature: cred.signature,
       publicKey: cred.publicKey,
       pqAlgorithm: cred.pqAlgorithm,
@@ -129,7 +130,7 @@ describe("pq: hybrid credentials", async (t) => {
       mandateId: cred.mandateId,
       agent: cred.agent,
       boundsHash: cred.boundsHash,
-      expiresAt: cred.expiresAt,
+      expiresAtMs: cred.expiresAtMs,
       signature: cred.signature,
       publicKey: cred.publicKey,
       pqAlgorithm: cred.pqAlgorithm,
@@ -198,7 +199,7 @@ describe("pq: signature vectors", async (t) => {
       const pqKey = keypairFromSeed(Buffer.from(v.mldsa87_seed_hex, "hex"));
       assert.equal(publicKeyHex(pqKey), v.mldsa87_public_key_hex);
 
-      const payload = hybridPayload(v.inputs.mandate_id, v.inputs.agent, v.inputs.bounds_hash, v.inputs.expires_at);
+      const payload = hybridPayload(v.inputs.mandate_id, v.inputs.agent, v.inputs.bounds_hash, v.inputs.expires_at_ms);
       assert.equal(payload.toString("hex"), v.expected.payload_hex);
 
       // Ed25519 component: reproduce + verify through the raw primitives.
@@ -236,21 +237,23 @@ describe("pq: policy vectors", async (t) => {
         mandateId: spec.mandate_id,
         agent: spec.agent,
         boundsHash: spec.bounds_hash,
-        expiresAt: spec.expires_at,
+        expiresAtMs: spec.expires_at_ms,
         signature: spec.signature,
         publicKey: spec.public_key,
         pqAlgorithm: spec.pq_algorithm ?? "",
         pqPublicKey: spec.pq_public_key ?? "",
         pqSignature: spec.pq_signature ?? "",
+        ...(spec.credential_format !== undefined ? { credentialFormat: spec.credential_format } : {}),
       });
     }
     return new Credential({
       mandateId: spec.mandate_id,
       agent: spec.agent,
       boundsHash: spec.bounds_hash,
-      expiresAt: spec.expires_at,
+      expiresAtMs: spec.expires_at_ms,
       signature: spec.signature,
       publicKey: spec.public_key,
+      ...(spec.credential_format !== undefined ? { credentialFormat: spec.credential_format } : {}),
     });
   }
 
@@ -281,7 +284,7 @@ describe("pq: cross-verification with the Python implementation", async (t) => {
       mandateId: fc.mandate_id,
       agent: fc.agent,
       boundsHash: fc.bounds_hash,
-      expiresAt: fc.expires_at,
+      expiresAtMs: fc.expires_at_ms,
       signature: fc.signature,
       publicKey: fc.public_key,
       pqAlgorithm: fc.pq_algorithm,

@@ -94,10 +94,13 @@ class TestScopeBounds:
         d = enforce(m, "hotel", 27_500, "USD", at=T0)  # no geo context at all
         assert not d.allowed and d.check == "SCOPE_UNVERIFIED"
 
-    def test_scope_unverified_parks_when_confirm_unscoped(self):
-        m = make(geo_scope=["US-OR"], confirm_unscoped=True)
+    def test_scope_unverified_never_parks(self):
+        """Missing scope context denies unconditionally: an unbound confirmation
+        cannot establish the missing scope, so the unscoped-parking path was an
+        authorization bypass and is removed."""
+        m = make(geo_scope=["US-OR"])
         d = enforce(m, "hotel", 27_500, "USD", at=T0)
-        assert d.allowed and d.check == "CONFIRM" and d.status == PENDING_CONFIRM
+        assert not d.allowed and d.check == "SCOPE_UNVERIFIED"
 
 
 class TestConfirm:
@@ -106,6 +109,19 @@ class TestConfirm:
         d = enforce(m, "merchant", 60_000, "USD", at=T0, tx_id="t1")
         assert d.allowed and d.check == "CONFIRM" and d.status == PENDING_CONFIRM
         assert not d.binds("merchant", 60_000, "USD")
+
+    def test_parked_transactions_consume_budget(self):
+        """Financial invariant: a parked confirmation holds its reservation,
+        so parallel pending transactions cannot defeat the budget. The draft
+        text once claimed otherwise; the guarantee is the opposite."""
+        m = make(max_amount=1_000_000, confirm_above=100_000, total_budget=600_000,
+                 budget_window_days=30)
+        d1 = enforce(m, "merchant", 500_000, "USD", at=T0, tx_id="bp1")
+        assert d1.allowed and d1.check == "CONFIRM" and d1.status == PENDING_CONFIRM
+        d2 = enforce(m, "merchant", 500_000, "USD", at=T0 + 60, tx_id="bp2")
+        assert not d2.allowed and d2.check == "BUDGET", (
+            "the parked reservation must count: two parked 500k exceed the 600k budget"
+        )
 
     def test_under_threshold_authorizes(self):
         m = make(confirm_above=50_000)
@@ -503,7 +519,11 @@ class TestSignedRevalidation:
         import json
         rec = log.records[-1]
         artifact = json.loads(rec.detail)
-        artifact["signature"] = "00" + artifact["signature"][2:]
+        # Corruption must differ from the original byte: a leading "00" would
+        # otherwise leave the signature unchanged (~1/256 of runs, since the
+        # mandate id and hence the signed message vary per run).
+        lead = artifact["signature"][:2]
+        artifact["signature"] = ("00" if lead != "00" else "01") + artifact["signature"][2:]
         rec = dataclasses.replace(rec, detail=json.dumps(artifact))
         from mandata.revalidation import RevalidationInstruction, verify_revalidation_signature
         reconstructed = RevalidationInstruction(

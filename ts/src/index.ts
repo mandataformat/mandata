@@ -6,7 +6,8 @@
 export { anchor, verifyAnchor } from "./anchoring";
 export type { Anchor } from "./anchoring";
 export { assertScalars, canonicalNumber, lpField, lpFields } from "./canonical";
-export { Credential, boundsHash, credentialPayload, issueCredential, verifyCredential } from "./credentials";
+export { CREDENTIAL_FORMAT, Credential, boundsHash, credentialPayload, chainDigest, expiryMs, issueCredential, verifyCredential } from "./credentials";
+export { canonicalMandateBytes, CANONICAL_ORDER, FIELD_REGISTRY } from "./canonMandate";
 export type { CredentialInit } from "./credentials";
 export { delegate } from "./delegation";
 export { privateKeyFromSeedHex, publicKeyFromHex, publicKeyHex, signHex, verifyHex } from "./ed25519";

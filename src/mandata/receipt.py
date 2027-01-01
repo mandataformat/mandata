@@ -40,6 +40,8 @@ def render_receipt(mandate, evidence_log: EvidenceLog | None = None, ledger=None
         lines.append(f"  payees:    {', '.join(b.allowed_payees)}")
     if b.merchant_categories:
         lines.append(f"  categories: {', '.join(b.merchant_categories)}")
+    if b.action_kinds:
+        lines.append(f"  operations: {', '.join(b.action_kinds)}")
     if b.geo_scope:
         lines.append(f"  geo:       {', '.join(b.geo_scope)}")
     confirms = []
@@ -47,8 +49,6 @@ def render_receipt(mandate, evidence_log: EvidenceLog | None = None, ledger=None
         confirms.append(f"over {money(b.confirm_above)}")
     if b.confirm_new_payee:
         confirms.append("first payment to a new payee")
-    if b.confirm_unscoped:
-        confirms.append("missing scope context")
     if confirms:
         lines.append(f"  confirm:   ask before {'; '.join(confirms)}")
     if b.revalidate_after_days is not None:

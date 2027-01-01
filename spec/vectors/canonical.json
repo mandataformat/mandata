@@ -1,0 +1,625 @@
+{
+ "kind": "mmf-v06-canonical-conformance",
+ "format": "MMF-CREDENTIAL-v1",
+ "note": "Cross-language canonical conformance. Every case pins exact bytes or exact integer outputs, never hashes alone. Both implementations consume this file; divergence in any case is a conformance failure by definition.",
+ "vectors": [
+  {
+   "id": "P01",
+   "kind": "canonical-primitive",
+   "note": "ASCII string: byte length equals character count here and only here.",
+   "expected": {
+    "tag_hex": "73",
+    "value_hex": "68656c6c6f"
+   }
+  },
+  {
+   "id": "P02",
+   "kind": "canonical-primitive",
+   "note": "Multibyte UTF-8: the length prefix counts bytes, never characters. 'caf\u00e9' is 4 characters and 5 bytes; an implementation counting characters produces a different length prefix and a different canonical stream.",
+   "expected": {
+    "tag_hex": "73",
+    "value_hex": "636166c3a9"
+   }
+  },
+  {
+   "id": "P03",
+   "kind": "canonical-primitive",
+   "note": "CJK multibyte: 3 bytes per character in UTF-8.",
+   "expected": {
+    "tag_hex": "73",
+    "value_hex": ""
+   }
+  },
+  {
+   "id": "P04",
+   "kind": "canonical-primitive",
+   "note": "Emoji outside the BMP: surrogate pairs in UTF-16 are single scalars; the encoding is the 4-byte UTF-8 sequence, and a UTF-16-length-counting implementation diverges here.",
+   "expected": {
+    "tag_hex": "73",
+    "value_hex": "706179f09f92b8"
+   }
+  },
+  {
+   "id": "P05",
+   "kind": "canonical-primitive",
+   "note": "Empty string: present, zero-length, distinct from null.",
+   "expected": {
+    "tag_hex": "73",
+    "value_hex": ""
+   }
+  },
+  {
+   "id": "P06",
+   "kind": "canonical-primitive",
+   "note": "Zero integer: distinct encoding from null, empty and false.",
+   "expected": {
+    "tag_hex": "69",
+    "value_hex": "30"
+   }
+  },
+  {
+   "id": "P07",
+   "kind": "canonical-primitive",
+   "note": "Negative integer: base-10 ASCII with sign.",
+   "expected": {
+    "tag_hex": "69",
+    "value_hex": "2d3432"
+   }
+  },
+  {
+   "id": "P08",
+   "kind": "canonical-primitive",
+   "note": "Large integer at the safe boundary: 2^53-1.",
+   "expected": {
+    "tag_hex": "69",
+    "value_hex": "39303037313939323534373430393931"
+   }
+  },
+  {
+   "id": "P09",
+   "kind": "canonical-primitive",
+   "note": "Boolean true encodes as exactly '1'; false as '0' \u2014 and neither may be produced by the integer encoder, because bool is not int in the canonical type system.",
+   "expected": {
+    "tag_hex": "62",
+    "value_hex": "31"
+   }
+  },
+  {
+   "id": "P10",
+   "kind": "canonical-primitive",
+   "note": "Boolean false.",
+   "expected": {
+    "tag_hex": "62",
+    "value_hex": "30"
+   }
+  },
+  {
+   "id": "P11",
+   "kind": "canonical-primitive",
+   "note": "Null: present as an entry, empty as a value.",
+   "expected": {
+    "tag_hex": "6e",
+    "value_hex": ""
+   }
+  },
+  {
+   "id": "P12",
+   "kind": "canonical-primitive",
+   "note": "Set-like collection: input order must not affect the encoding. This vector supplies ['b', 'a', 'c'] and the canonical form sorts byte-wise.",
+   "expected": {
+    "tag_hex": "6c",
+    "value_hex": "333a313a73313a61313a73313a62313a73313a63"
+   }
+  },
+  {
+   "id": "P13",
+   "kind": "canonical-primitive",
+   "note": "Duplicate members are preserved: the canonical layer encodes what is. A deduplicating implementation produces a different count and different bytes.",
+   "expected": {
+    "tag_hex": "6c",
+    "value_hex": "323a313a73313a78313a73313a78"
+   }
+  },
+  {
+   "id": "P14",
+   "kind": "canonical-primitive",
+   "note": "Empty collection: count zero, distinct from null and from an absent entry.",
+   "expected": {
+    "tag_hex": "6c",
+    "value_hex": "303a"
+   }
+  },
+  {
+   "id": "P15",
+   "kind": "canonical-primitive",
+   "note": "Comma-bearing members: the v0.5 defect class pinned at the primitive layer. ['x,y', 'z'] length-prefixes each member, so no delimiter interpretation exists.",
+   "expected": {
+    "tag_hex": "6c",
+    "value_hex": "323a313a73313a7a313a73333a782c79"
+   }
+  },
+  {
+   "id": "P16",
+   "kind": "canonical-primitive",
+   "note": "Nested tuple: a destination triple as structured fields in schema-fixed order.",
+   "expected": {
+    "tag_hex": "74",
+    "value_hex": "333a353a7061796565313a73353a746573636f393a6e616d657370616365313a73373a62616e6b2d6e67373a6163636f756e74313a7331303a30313233343536373839"
+   }
+  },
+  {
+   "id": "P17",
+   "kind": "canonical-primitive",
+   "note": "Collection of tuples: nested destination triples inside a sorted collection.",
+   "expected": {
+    "tag_hex": "6c",
+    "value_hex": "323a313a7435333a333a353a7061796565313a73373a612d7061796565393a6e616d657370616365313a73313a6e373a6163636f756e74313a73313a32313a7435333a333a353a7061796565313a73373a622d7061796565393a6e616d657370616365313a73313a6e373a6163636f756e74313a73313a31"
+   }
+  },
+  {
+   "id": "T01",
+   "kind": "canonical-timestamp",
+   "note": "the reviewer's boundary case: exact value is fractional in ms",
+   "inputs": {
+    "seconds": 1.0002
+   },
+   "expected": {
+    "floor_ms": 1000,
+    "ceil_ms": 1001
+   }
+  },
+  {
+   "id": "T02",
+   "kind": "canonical-timestamp",
+   "note": "exact integer second: conversion is exact identity",
+   "inputs": {
+    "seconds": 1700000000.0
+   },
+   "expected": {
+    "floor_ms": 1700000000000,
+    "ceil_ms": 1700000000000
+   }
+  },
+  {
+   "id": "T03",
+   "kind": "canonical-timestamp",
+   "note": "epoch-magnitude fractional: double cannot represent integer ms exactly here; conversion is exact arithmetic on the actual double value",
+   "inputs": {
+    "seconds": 1700000000.0002
+   },
+   "expected": {
+    "floor_ms": 1700000000000,
+    "ceil_ms": 1700000000001
+   }
+  },
+  {
+   "id": "T04",
+   "kind": "canonical-timestamp",
+   "note": "the classic non-representable decimal",
+   "inputs": {
+    "seconds": 0.1
+   },
+   "expected": {
+    "floor_ms": 100,
+    "ceil_ms": 101
+   }
+  },
+  {
+   "id": "T05",
+   "kind": "canonical-timestamp",
+   "note": "small magnitude: sub-millisecond positive value floors to zero",
+   "inputs": {
+    "seconds": 1e-07
+   },
+   "expected": {
+    "floor_ms": 0,
+    "ceil_ms": 1
+   }
+  },
+  {
+   "id": "T06",
+   "kind": "canonical-timestamp",
+   "note": "ms-snapped float that round-trips non-exactly at epoch magnitude",
+   "inputs": {
+    "seconds": 1798730916.759
+   },
+   "expected": {
+    "floor_ms": 1798730916759,
+    "ceil_ms": 1798730916760
+   }
+  },
+  {
+   "id": "T07",
+   "kind": "canonical-timestamp",
+   "note": "one millisecond at small magnitude, exactly representable enough to probe",
+   "inputs": {
+    "seconds": 0.001
+   },
+   "expected": {
+    "floor_ms": 1,
+    "ceil_ms": 2
+   }
+  },
+  {
+   "id": "T08",
+   "kind": "canonical-timestamp",
+   "note": "near the 2^53-1 millisecond safe boundary in seconds",
+   "inputs": {
+    "seconds": 9007199254.740992
+   },
+   "expected": {
+    "floor_ms": 9007199254740,
+    "ceil_ms": 9007199254741
+   }
+  },
+  {
+   "id": "T09",
+   "kind": "canonical-expiry",
+   "note": "expiry derives once in exact arithmetic: exact issuance milliseconds plus the integer window, floored. Implementations must agree bit-for-bit.",
+   "inputs": {
+    "issued_at": 1700000000.0002,
+    "expires_in_days": 30
+   },
+   "expected": {
+    "expiry_ms": 1702592000000
+   }
+  },
+  {
+   "id": "T10",
+   "kind": "canonical-expiry",
+   "note": "exact integer-second issuance: expiry is exact to the millisecond.",
+   "inputs": {
+    "issued_at": 1700000000.0,
+    "expires_in_days": 30
+   },
+   "expected": {
+    "expiry_ms": 1702592000000
+   }
+  },
+  {
+   "id": "M01",
+   "kind": "canonical-mandate",
+   "note": "Reference mandate: the complete canonical byte stream, pinned exactly. Any implementation whose bytes differ is a different protocol.",
+   "inputs": {
+    "principal": "alice@corp",
+    "agent": "procurement-bot",
+    "mandate_id": "m-root",
+    "issued_at": 1700000000.0,
+    "bounds": {
+     "max_amount": 50000,
+     "currency": "GBP",
+     "allowed_payees": [
+      "tesco.com",
+      "amazon.co.uk"
+     ],
+     "expires_in_days": 30,
+     "velocity_limit": 10,
+     "total_budget": 200000,
+     "budget_window_days": 30
+    }
+   },
+   "expected": {
+    "canonical_hex": "393a7072696e636970616c313a7331303a616c69636540636f7270353a6167656e74313a7331353a70726f637572656d656e742d626f7431303a6d616e646174655f6964313a73363a6d2d726f6f74393a6973737565645f6174313a6931333a3137303030303030303030303031373a706172656e745f6d616e646174655f6964313a6e303a31303a6d61785f616d6f756e74313a69353a3530303030383a63757272656e6379313a73333a47425031343a616c6c6f7765645f706179656573313a6c33343a323a313a7331323a616d617a6f6e2e636f2e756b313a73393a746573636f2e636f6d31353a657870697265735f696e5f64617973313a69323a333031343a76656c6f636974795f6c696d6974313a69323a313031323a746f74616c5f627564676574313a69363a32303030303031383a6275646765745f77696e646f775f64617973313a69323a3330353a636c616d70313a62313a3031393a6d65726368616e745f63617465676f72696573313a6c323a303a393a67656f5f73636f7065313a6c323a303a31323a616374696f6e5f6b696e6473313a6c323a303a32303a616c6c6f7765645f64657374696e6174696f6e73313a6c323a303a31333a636f6e6669726d5f61626f7665313a6e303a31373a636f6e6669726d5f6e65775f7061796565313a62313a3031393a636f6e6669726d5f74746c5f7365636f6e6473313a69353a383634303031393a64656361795f68616c666c6966655f64617973313a6e303a32313a726576616c69646174655f61667465725f64617973313a6e303a"
+   }
+  },
+  {
+   "id": "M02",
+   "kind": "canonical-mandate",
+   "note": "Empty restrictions: no payee list, no scope, no destinations. Null, empty and absent states must each be visible in the encoding.",
+   "inputs": {
+    "principal": "alice@corp",
+    "agent": "procurement-bot",
+    "mandate_id": "m-root",
+    "issued_at": 1700000000.0,
+    "bounds": {
+     "max_amount": 50000,
+     "currency": "GBP",
+     "allowed_payees": [],
+     "expires_in_days": 30,
+     "velocity_limit": 10,
+     "total_budget": null,
+     "budget_window_days": 30
+    }
+   },
+   "expected": {
+    "canonical_hex": "393a7072696e636970616c313a7331303a616c69636540636f7270353a6167656e74313a7331353a70726f637572656d656e742d626f7431303a6d616e646174655f6964313a73363a6d2d726f6f74393a6973737565645f6174313a6931333a3137303030303030303030303031373a706172656e745f6d616e646174655f6964313a6e303a31303a6d61785f616d6f756e74313a69353a3530303030383a63757272656e6379313a73333a47425031343a616c6c6f7765645f706179656573313a6c323a303a31353a657870697265735f696e5f64617973313a69323a333031343a76656c6f636974795f6c696d6974313a69323a313031323a746f74616c5f627564676574313a6e303a31383a6275646765745f77696e646f775f64617973313a69323a3330353a636c616d70313a62313a3031393a6d65726368616e745f63617465676f72696573313a6c323a303a393a67656f5f73636f7065313a6c323a303a31323a616374696f6e5f6b696e6473313a6c323a303a32303a616c6c6f7765645f64657374696e6174696f6e73313a6c323a303a31333a636f6e6669726d5f61626f7665313a6e303a31373a636f6e6669726d5f6e65775f7061796565313a62313a3031393a636f6e6669726d5f74746c5f7365636f6e6473313a69353a383634303031393a64656361795f68616c666c6966655f64617973313a6e303a32313a726576616c69646174655f61667465725f64617973313a6e303a"
+   }
+  },
+  {
+   "id": "M03",
+   "kind": "canonical-mandate",
+   "note": "Fully populated: every authority and policy field set, including nested destination triples and the confirmation/decay/revalidation policy fields.",
+   "inputs": {
+    "principal": "alice@corp",
+    "agent": "procurement-bot",
+    "mandate_id": "m-root",
+    "issued_at": 1700000000.0,
+    "bounds": {
+     "max_amount": 50000,
+     "currency": "GBP",
+     "allowed_payees": [
+      "tesco.com",
+      "amazon.co.uk"
+     ],
+     "expires_in_days": 30,
+     "velocity_limit": 10,
+     "total_budget": 200000,
+     "budget_window_days": 30,
+     "merchant_categories": [
+      "5411",
+      "5912"
+     ],
+     "geo_scope": [
+      "GB",
+      "US"
+     ],
+     "action_kinds": [
+      "purchase"
+     ],
+     "allowed_destinations": [
+      [
+       "tesco.com",
+       "bank-ng",
+       "0123456789"
+      ]
+     ],
+     "confirm_above": 1000,
+     "confirm_new_payee": true,
+     "confirm_ttl_seconds": 3600,
+     "decay_halflife_days": 7,
+     "revalidate_after_days": 30,
+     "clamp": true
+    }
+   },
+   "expected": {
+    "canonical_hex": "393a7072696e636970616c313a7331303a616c69636540636f7270353a6167656e74313a7331353a70726f637572656d656e742d626f7431303a6d616e646174655f6964313a73363a6d2d726f6f74393a6973737565645f6174313a6931333a3137303030303030303030303031373a706172656e745f6d616e646174655f6964313a6e303a31303a6d61785f616d6f756e74313a69353a3530303030383a63757272656e6379313a73333a47425031343a616c6c6f7765645f706179656573313a6c33343a323a313a7331323a616d617a6f6e2e636f2e756b313a73393a746573636f2e636f6d31353a657870697265735f696e5f64617973313a69323a333031343a76656c6f636974795f6c696d6974313a69323a313031323a746f74616c5f627564676574313a69363a32303030303031383a6275646765745f77696e646f775f64617973313a69323a3330353a636c616d70313a62313a3131393a6d65726368616e745f63617465676f72696573313a6c32303a323a313a73343a35343131313a73343a35393132393a67656f5f73636f7065313a6c31363a323a313a73323a4742313a73323a555331323a616374696f6e5f6b696e6473313a6c31353a313a313a73383a707572636861736532303a616c6c6f7765645f64657374696e6174696f6e73313a6c37393a313a313a7437313a333a353a7061796565313a73393a746573636f2e636f6d393a6e616d657370616365313a73373a62616e6b2d6e67373a6163636f756e74313a7331303a3031323334353637383931333a636f6e6669726d5f61626f7665313a69343a3130303031373a636f6e6669726d5f6e65775f7061796565313a62313a3131393a636f6e6669726d5f74746c5f7365636f6e6473313a69343a3336303031393a64656361795f68616c666c6966655f64617973313a69313a3732313a726576616c69646174655f61667465725f64617973313a69323a3330"
+   }
+  },
+  {
+   "id": "M04",
+   "kind": "canonical-mandate",
+   "note": "Unicode in signed fields: UTF-8 byte lengths throughout.",
+   "inputs": {
+    "principal": "zo\u00eb@example.com",
+    "agent": "-bot",
+    "mandate_id": "m-root",
+    "issued_at": 1700000000.0,
+    "bounds": {
+     "max_amount": 50000,
+     "currency": "GBP",
+     "allowed_payees": [
+      "tesco.com",
+      "amazon.co.uk"
+     ],
+     "expires_in_days": 30,
+     "velocity_limit": 10,
+     "total_budget": 200000,
+     "budget_window_days": 30
+    }
+   },
+   "expected": {
+    "canonical_hex": "393a7072696e636970616c313a7331363a7a6fc3ab406578616d706c652e636f6d353a6167656e74313a73343a2d626f7431303a6d616e646174655f6964313a73363a6d2d726f6f74393a6973737565645f6174313a6931333a3137303030303030303030303031373a706172656e745f6d616e646174655f6964313a6e303a31303a6d61785f616d6f756e74313a69353a3530303030383a63757272656e6379313a73333a47425031343a616c6c6f7765645f706179656573313a6c33343a323a313a7331323a616d617a6f6e2e636f2e756b313a73393a746573636f2e636f6d31353a657870697265735f696e5f64617973313a69323a333031343a76656c6f636974795f6c696d6974313a69323a313031323a746f74616c5f627564676574313a69363a32303030303031383a6275646765745f77696e646f775f64617973313a69323a3330353a636c616d70313a62313a3031393a6d65726368616e745f63617465676f72696573313a6c323a303a393a67656f5f73636f7065313a6c323a303a31323a616374696f6e5f6b696e6473313a6c323a303a32303a616c6c6f7765645f64657374696e6174696f6e73313a6c323a303a31333a636f6e6669726d5f61626f7665313a6e303a31373a636f6e6669726d5f6e65775f7061796565313a62313a3031393a636f6e6669726d5f74746c5f7365636f6e6473313a69353a383634303031393a64656361795f68616c666c6966655f64617973313a6e303a32313a726576616c69646174655f61667465725f64617973313a6e303a"
+   }
+  },
+  {
+   "id": "M05",
+   "kind": "canonical-mandate",
+   "note": "Collection order invariance: the same payees in reverse order must produce the identical canonical bytes as M01.",
+   "inputs": {
+    "principal": "alice@corp",
+    "agent": "procurement-bot",
+    "mandate_id": "m-root",
+    "issued_at": 1700000000.0,
+    "bounds": {
+     "max_amount": 50000,
+     "currency": "GBP",
+     "allowed_payees": [
+      "amazon.co.uk",
+      "tesco.com"
+     ],
+     "expires_in_days": 30,
+     "velocity_limit": 10,
+     "total_budget": 200000,
+     "budget_window_days": 30
+    }
+   },
+   "expected": {
+    "canonical_hex": "393a7072696e636970616c313a7331303a616c69636540636f7270353a6167656e74313a7331353a70726f637572656d656e742d626f7431303a6d616e646174655f6964313a73363a6d2d726f6f74393a6973737565645f6174313a6931333a3137303030303030303030303031373a706172656e745f6d616e646174655f6964313a6e303a31303a6d61785f616d6f756e74313a69353a3530303030383a63757272656e6379313a73333a47425031343a616c6c6f7765645f706179656573313a6c33343a323a313a7331323a616d617a6f6e2e636f2e756b313a73393a746573636f2e636f6d31353a657870697265735f696e5f64617973313a69323a333031343a76656c6f636974795f6c696d6974313a69323a313031323a746f74616c5f627564676574313a69363a32303030303031383a6275646765745f77696e646f775f64617973313a69323a3330353a636c616d70313a62313a3031393a6d65726368616e745f63617465676f72696573313a6c323a303a393a67656f5f73636f7065313a6c323a303a31323a616374696f6e5f6b696e6473313a6c323a303a32303a616c6c6f7765645f64657374696e6174696f6e73313a6c323a303a31333a636f6e6669726d5f61626f7665313a6e303a31373a636f6e6669726d5f6e65775f7061796565313a62313a3031393a636f6e6669726d5f74746c5f7365636f6e6473313a69353a383634303031393a64656361795f68616c666c6966655f64617973313a6e303a32313a726576616c69646174655f61667465725f64617973313a6e303a"
+   }
+  },
+  {
+   "id": "M06",
+   "kind": "canonical-mandate",
+   "note": "Duplicate collection members are preserved, changing the bytes relative to M01.",
+   "inputs": {
+    "principal": "alice@corp",
+    "agent": "procurement-bot",
+    "mandate_id": "m-root",
+    "issued_at": 1700000000.0,
+    "bounds": {
+     "max_amount": 50000,
+     "currency": "GBP",
+     "allowed_payees": [
+      "tesco.com",
+      "amazon.co.uk",
+      "tesco.com"
+     ],
+     "expires_in_days": 30,
+     "velocity_limit": 10,
+     "total_budget": 200000,
+     "budget_window_days": 30
+    }
+   },
+   "expected": {
+    "canonical_hex": "393a7072696e636970616c313a7331303a616c69636540636f7270353a6167656e74313a7331353a70726f637572656d656e742d626f7431303a6d616e646174655f6964313a73363a6d2d726f6f74393a6973737565645f6174313a6931333a3137303030303030303030303031373a706172656e745f6d616e646174655f6964313a6e303a31303a6d61785f616d6f756e74313a69353a3530303030383a63757272656e6379313a73333a47425031343a616c6c6f7765645f706179656573313a6c34383a333a313a7331323a616d617a6f6e2e636f2e756b313a73393a746573636f2e636f6d313a73393a746573636f2e636f6d31353a657870697265735f696e5f64617973313a69323a333031343a76656c6f636974795f6c696d6974313a69323a313031323a746f74616c5f627564676574313a69363a32303030303031383a6275646765745f77696e646f775f64617973313a69323a3330353a636c616d70313a62313a3031393a6d65726368616e745f63617465676f72696573313a6c323a303a393a67656f5f73636f7065313a6c323a303a31323a616374696f6e5f6b696e6473313a6c323a303a32303a616c6c6f7765645f64657374696e6174696f6e73313a6c323a303a31333a636f6e6669726d5f61626f7665313a6e303a31373a636f6e6669726d5f6e65775f7061796565313a62313a3031393a636f6e6669726d5f74746c5f7365636f6e6473313a69353a383634303031393a64656361795f68616c666c6966655f64617973313a6e303a32313a726576616c69646174655f61667465725f64617973313a6e303a"
+   }
+  },
+  {
+   "id": "M07",
+   "kind": "canonical-mandate",
+   "note": "Destination triple nesting: member substitution inside one triple.",
+   "inputs": {
+    "principal": "alice@corp",
+    "agent": "procurement-bot",
+    "mandate_id": "m-root",
+    "issued_at": 1700000000.0,
+    "bounds": {
+     "max_amount": 50000,
+     "currency": "GBP",
+     "allowed_payees": [
+      "tesco.com",
+      "amazon.co.uk"
+     ],
+     "expires_in_days": 30,
+     "velocity_limit": 10,
+     "total_budget": 200000,
+     "budget_window_days": 30,
+     "allowed_destinations": [
+      [
+       "tesco.com",
+       "bank-ng",
+       "0123456789"
+      ],
+      [
+       "amazon.co.uk",
+       "bank-gh",
+       "9876543210"
+      ]
+     ]
+    }
+   },
+   "expected": {
+    "canonical_hex": "393a7072696e636970616c313a7331303a616c69636540636f7270353a6167656e74313a7331353a70726f637572656d656e742d626f7431303a6d616e646174655f6964313a73363a6d2d726f6f74393a6973737565645f6174313a6931333a3137303030303030303030303031373a706172656e745f6d616e646174655f6964313a6e303a31303a6d61785f616d6f756e74313a69353a3530303030383a63757272656e6379313a73333a47425031343a616c6c6f7765645f706179656573313a6c33343a323a313a7331323a616d617a6f6e2e636f2e756b313a73393a746573636f2e636f6d31353a657870697265735f696e5f64617973313a69323a333031343a76656c6f636974795f6c696d6974313a69323a313031323a746f74616c5f627564676574313a69363a32303030303031383a6275646765745f77696e646f775f64617973313a69323a3330353a636c616d70313a62313a3031393a6d65726368616e745f63617465676f72696573313a6c323a303a393a67656f5f73636f7065313a6c323a303a31323a616374696f6e5f6b696e6473313a6c323a303a32303a616c6c6f7765645f64657374696e6174696f6e73313a6c3136303a323a313a7437313a333a353a7061796565313a73393a746573636f2e636f6d393a6e616d657370616365313a73373a62616e6b2d6e67373a6163636f756e74313a7331303a30313233343536373839313a7437353a333a353a7061796565313a7331323a616d617a6f6e2e636f2e756b393a6e616d657370616365313a73373a62616e6b2d6768373a6163636f756e74313a7331303a3938373635343332313031333a636f6e6669726d5f61626f7665313a6e303a31373a636f6e6669726d5f6e65775f7061796565313a62313a3031393a636f6e6669726d5f74746c5f7365636f6e6473313a69353a383634303031393a64656361795f68616c666c6966655f64617973313a6e303a32313a726576616c69646174655f61667465725f64617973313a6e303a"
+   }
+  },
+  {
+   "id": "M08",
+   "kind": "canonical-mandate",
+   "note": "Fractional issuance timestamp: conversion ceilings exactly.",
+   "inputs": {
+    "principal": "alice@corp",
+    "agent": "procurement-bot",
+    "mandate_id": "m-root",
+    "issued_at": 1700000000.0002,
+    "bounds": {
+     "max_amount": 50000,
+     "currency": "GBP",
+     "allowed_payees": [
+      "tesco.com",
+      "amazon.co.uk"
+     ],
+     "expires_in_days": 30,
+     "velocity_limit": 10,
+     "total_budget": 200000,
+     "budget_window_days": 30
+    }
+   },
+   "expected": {
+    "canonical_hex": "393a7072696e636970616c313a7331303a616c69636540636f7270353a6167656e74313a7331353a70726f637572656d656e742d626f7431303a6d616e646174655f6964313a73363a6d2d726f6f74393a6973737565645f6174313a6931333a3137303030303030303030303131373a706172656e745f6d616e646174655f6964313a6e303a31303a6d61785f616d6f756e74313a69353a3530303030383a63757272656e6379313a73333a47425031343a616c6c6f7765645f706179656573313a6c33343a323a313a7331323a616d617a6f6e2e636f2e756b313a73393a746573636f2e636f6d31353a657870697265735f696e5f64617973313a69323a333031343a76656c6f636974795f6c696d6974313a69323a313031323a746f74616c5f627564676574313a69363a32303030303031383a6275646765745f77696e646f775f64617973313a69323a3330353a636c616d70313a62313a3031393a6d65726368616e745f63617465676f72696573313a6c323a303a393a67656f5f73636f7065313a6c323a303a31323a616374696f6e5f6b696e6473313a6c323a303a32303a616c6c6f7765645f64657374696e6174696f6e73313a6c323a303a31333a636f6e6669726d5f61626f7665313a6e303a31373a636f6e6669726d5f6e65775f7061796565313a62313a3031393a636f6e6669726d5f74746c5f7365636f6e6473313a69353a383634303031393a64656361795f68616c666c6966655f64617973313a6e303a32313a726576616c69646174655f61667465725f64617973313a6e303a"
+   }
+  },
+  {
+   "id": "M09",
+   "kind": "canonical-mandate",
+   "note": "Delegation linkage: parent_mandate_id populated versus null.",
+   "inputs": {
+    "principal": "alice@corp",
+    "agent": "procurement-bot",
+    "mandate_id": "m-root",
+    "issued_at": 1700000000.0,
+    "bounds": {
+     "max_amount": 50000,
+     "currency": "GBP",
+     "allowed_payees": [
+      "tesco.com",
+      "amazon.co.uk"
+     ],
+     "expires_in_days": 30,
+     "velocity_limit": 10,
+     "total_budget": 200000,
+     "budget_window_days": 30
+    },
+    "parent_mandate_id": "parent-abc"
+   },
+   "expected": {
+    "canonical_hex": "393a7072696e636970616c313a7331303a616c69636540636f7270353a6167656e74313a7331353a70726f637572656d656e742d626f7431303a6d616e646174655f6964313a73363a6d2d726f6f74393a6973737565645f6174313a6931333a3137303030303030303030303031373a706172656e745f6d616e646174655f6964313a7331303a706172656e742d61626331303a6d61785f616d6f756e74313a69353a3530303030383a63757272656e6379313a73333a47425031343a616c6c6f7765645f706179656573313a6c33343a323a313a7331323a616d617a6f6e2e636f2e756b313a73393a746573636f2e636f6d31353a657870697265735f696e5f64617973313a69323a333031343a76656c6f636974795f6c696d6974313a69323a313031323a746f74616c5f627564676574313a69363a32303030303031383a6275646765745f77696e646f775f64617973313a69323a3330353a636c616d70313a62313a3031393a6d65726368616e745f63617465676f72696573313a6c323a303a393a67656f5f73636f7065313a6c323a303a31323a616374696f6e5f6b696e6473313a6c323a303a32303a616c6c6f7765645f64657374696e6174696f6e73313a6c323a303a31333a636f6e6669726d5f61626f7665313a6e303a31373a636f6e6669726d5f6e65775f7061796565313a62313a3031393a636f6e6669726d5f74746c5f7365636f6e6473313a69353a383634303031393a64656361795f68616c666c6966655f64617973313a6e303a32313a726576616c69646174655f61667465725f64617973313a6e303a"
+   }
+  },
+  {
+   "id": "D01",
+   "kind": "canonical-collision",
+   "note": "The v0.5 comma-join defect class: these two collections were byte-identical under the vulnerable encoding. Under the length-prefixed canonical form they MUST differ. Both encodings are pinned; a conforming implementation must reproduce both and they must be unequal.",
+   "inputs": {
+    "collection_a": [
+     "x,y",
+     "z"
+    ],
+    "collection_b": [
+     "x",
+     "y,z"
+    ],
+    "template": {
+     "principal": "alice@corp",
+     "agent": "procurement-bot",
+     "mandate_id": "m-root",
+     "issued_at": 1700000000.0,
+     "bounds": {
+      "max_amount": 50000,
+      "currency": "GBP",
+      "allowed_payees": [
+       "tesco.com",
+       "amazon.co.uk"
+      ],
+      "expires_in_days": 30,
+      "velocity_limit": 10,
+      "total_budget": 200000,
+      "budget_window_days": 30
+     }
+    }
+   },
+   "expected": {
+    "hex_a": "393a7072696e636970616c313a7331303a616c69636540636f7270353a6167656e74313a7331353a70726f637572656d656e742d626f7431303a6d616e646174655f6964313a73363a6d2d726f6f74393a6973737565645f6174313a6931333a3137303030303030303030303031373a706172656e745f6d616e646174655f6964313a6e303a31303a6d61785f616d6f756e74313a69353a3530303030383a63757272656e6379313a73333a47425031343a616c6c6f7765645f706179656573313a6c31363a323a313a73313a7a313a73333a782c7931353a657870697265735f696e5f64617973313a69323a333031343a76656c6f636974795f6c696d6974313a69323a313031323a746f74616c5f627564676574313a69363a32303030303031383a6275646765745f77696e646f775f64617973313a69323a3330353a636c616d70313a62313a3031393a6d65726368616e745f63617465676f72696573313a6c323a303a393a67656f5f73636f7065313a6c323a303a31323a616374696f6e5f6b696e6473313a6c323a303a32303a616c6c6f7765645f64657374696e6174696f6e73313a6c323a303a31333a636f6e6669726d5f61626f7665313a6e303a31373a636f6e6669726d5f6e65775f7061796565313a62313a3031393a636f6e6669726d5f74746c5f7365636f6e6473313a69353a383634303031393a64656361795f68616c666c6966655f64617973313a6e303a32313a726576616c69646174655f61667465725f64617973313a6e303a",
+    "hex_b": "393a7072696e636970616c313a7331303a616c69636540636f7270353a6167656e74313a7331353a70726f637572656d656e742d626f7431303a6d616e646174655f6964313a73363a6d2d726f6f74393a6973737565645f6174313a6931333a3137303030303030303030303031373a706172656e745f6d616e646174655f6964313a6e303a31303a6d61785f616d6f756e74313a69353a3530303030383a63757272656e6379313a73333a47425031343a616c6c6f7765645f706179656573313a6c31363a323a313a73313a78313a73333a792c7a31353a657870697265735f696e5f64617973313a69323a333031343a76656c6f636974795f6c696d6974313a69323a313031323a746f74616c5f627564676574313a69363a32303030303031383a6275646765745f77696e646f775f64617973313a69323a3330353a636c616d70313a62313a3031393a6d65726368616e745f63617465676f72696573313a6c323a303a393a67656f5f73636f7065313a6c323a303a31323a616374696f6e5f6b696e6473313a6c323a303a32303a616c6c6f7765645f64657374696e6174696f6e73313a6c323a303a31333a636f6e6669726d5f61626f7665313a6e303a31373a636f6e6669726d5f6e65775f7061796565313a62313a3031393a636f6e6669726d5f74746c5f7365636f6e6473313a69353a383634303031393a64656361795f68616c666c6966655f64617973313a6e303a32313a726576616c69646174655f61667465725f64617973313a6e303a",
+    "must_differ": true
+   }
+  },
+  {
+   "id": "D02",
+   "kind": "canonical-collision",
+   "note": "The v0.5 comma-join defect class: these two collections were byte-identical under the vulnerable encoding. Under the length-prefixed canonical form they MUST differ. Both encodings are pinned; a conforming implementation must reproduce both and they must be unequal.",
+   "inputs": {
+    "collection_a": [
+     "a,b",
+     "c"
+    ],
+    "collection_b": [
+     "a",
+     "b,c"
+    ],
+    "template": {
+     "principal": "alice@corp",
+     "agent": "procurement-bot",
+     "mandate_id": "m-root",
+     "issued_at": 1700000000.0,
+     "bounds": {
+      "max_amount": 50000,
+      "currency": "GBP",
+      "allowed_payees": [
+       "tesco.com",
+       "amazon.co.uk"
+      ],
+      "expires_in_days": 30,
+      "velocity_limit": 10,
+      "total_budget": 200000,
+      "budget_window_days": 30
+     }
+    }
+   },
+   "expected": {
+    "hex_a": "393a7072696e636970616c313a7331303a616c69636540636f7270353a6167656e74313a7331353a70726f637572656d656e742d626f7431303a6d616e646174655f6964313a73363a6d2d726f6f74393a6973737565645f6174313a6931333a3137303030303030303030303031373a706172656e745f6d616e646174655f6964313a6e303a31303a6d61785f616d6f756e74313a69353a3530303030383a63757272656e6379313a73333a47425031343a616c6c6f7765645f706179656573313a6c31363a323a313a73313a63313a73333a612c6231353a657870697265735f696e5f64617973313a69323a333031343a76656c6f636974795f6c696d6974313a69323a313031323a746f74616c5f627564676574313a69363a32303030303031383a6275646765745f77696e646f775f64617973313a69323a3330353a636c616d70313a62313a3031393a6d65726368616e745f63617465676f72696573313a6c323a303a393a67656f5f73636f7065313a6c323a303a31323a616374696f6e5f6b696e6473313a6c323a303a32303a616c6c6f7765645f64657374696e6174696f6e73313a6c323a303a31333a636f6e6669726d5f61626f7665313a6e303a31373a636f6e6669726d5f6e65775f7061796565313a62313a3031393a636f6e6669726d5f74746c5f7365636f6e6473313a69353a383634303031393a64656361795f68616c666c6966655f64617973313a6e303a32313a726576616c69646174655f61667465725f64617973313a6e303a",
+    "hex_b": "393a7072696e636970616c313a7331303a616c69636540636f7270353a6167656e74313a7331353a70726f637572656d656e742d626f7431303a6d616e646174655f6964313a73363a6d2d726f6f74393a6973737565645f6174313a6931333a3137303030303030303030303031373a706172656e745f6d616e646174655f6964313a6e303a31303a6d61785f616d6f756e74313a69353a3530303030383a63757272656e6379313a73333a47425031343a616c6c6f7765645f706179656573313a6c31363a323a313a73313a61313a73333a622c6331353a657870697265735f696e5f64617973313a69323a333031343a76656c6f636974795f6c696d6974313a69323a313031323a746f74616c5f627564676574313a69363a32303030303031383a6275646765745f77696e646f775f64617973313a69323a3330353a636c616d70313a62313a3031393a6d65726368616e745f63617465676f72696573313a6c323a303a393a67656f5f73636f7065313a6c323a303a31323a616374696f6e5f6b696e6473313a6c323a303a32303a616c6c6f7765645f64657374696e6174696f6e73313a6c323a303a31333a636f6e6669726d5f61626f7665313a6e303a31373a636f6e6669726d5f6e65775f7061796565313a62313a3031393a636f6e6669726d5f74746c5f7365636f6e6473313a69353a383634303031393a64656361795f68616c666c6966655f64617973313a6e303a32313a726576616c69646174655f61667465725f64617973313a6e303a",
+    "must_differ": true
+   }
+  }
+ ]
+}
