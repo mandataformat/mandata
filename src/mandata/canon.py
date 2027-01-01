@@ -61,6 +61,15 @@ def v_null() -> tuple[bytes, bytes]:
     return b"n", b""
 
 
+def v_bytes(data: bytes) -> tuple[bytes, bytes]:
+    """Opaque binary, tagged "y" ("b" is boolean). Keys, signatures and
+    blinding factors are bytes, not text: encoding them as strings would
+    invite encoding-layer confusion, and byte-exactness is the whole point."""
+    if not isinstance(data, bytes):
+        raise TypeError(f"canonical bytes expected bytes, got {type(data).__name__}")
+    return b"y", data
+
+
 def v_collection(
     items: list[tuple[bytes, bytes]], *, order_significant: bool = False
 ) -> tuple[bytes, bytes]:
@@ -165,12 +174,12 @@ def canonical_bytes(entries: list[bytes]) -> bytes:
 
 import dataclasses
 
-IDENTITY = "identity"      # binds the credential to this mandate instance
-AUTHORITY = "authority"    # widens or redirects what may be done
-POLICY = "policy"          # shapes evaluation without widening authority
-LIFECYCLE = "lifecycle"    # mutable state transitions; never signed
-RUNTIME = "runtime"        # operational state; never signed
-CONTAINER = "container"    # recurses into the nested registry
+IDENTITY = "identity"  # binds the credential to this mandate instance
+AUTHORITY = "authority"  # widens or redirects what may be done
+POLICY = "policy"  # shapes evaluation without widening authority
+LIFECYCLE = "lifecycle"  # mutable state transitions; never signed
+RUNTIME = "runtime"  # operational state; never signed
+CONTAINER = "container"  # recurses into the nested registry
 
 SIGNED_CLASSES = (IDENTITY, AUTHORITY, POLICY)
 
@@ -271,11 +280,13 @@ def _encode_field(name: str, kind: str, value) -> bytes:
         return entry(name, *v_collection([v_string(v) for v in value]))
     if kind == "destinations":
         triples = [
-            v_tuple([
-                ("payee", *v_string(payee)),
-                ("namespace", *v_string(namespace)),
-                ("account", *v_string(account)),
-            ])
+            v_tuple(
+                [
+                    ("payee", *v_string(payee)),
+                    ("namespace", *v_string(namespace)),
+                    ("account", *v_string(account)),
+                ]
+            )
             for payee, namespace, account in value
         ]
         return entry(name, *v_collection(triples))

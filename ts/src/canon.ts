@@ -59,6 +59,15 @@ export function vNull(): [Buffer, Buffer] {
   return [Buffer.from("n"), Buffer.alloc(0)];
 }
 
+/** Opaque binary (tag "y"; "b" is boolean). Keys, signatures and blinding
+ * factors are bytes, not text: byte-exactness is the whole point. */
+export function vBytes(data: unknown): [Buffer, Buffer] {
+  if (!Buffer.isBuffer(data)) {
+    throw new TypeError(`canonical bytes expected Buffer, got ${typeof data}`);
+  }
+  return [Buffer.from("y"), data];
+}
+
 /**
  * Count-prefixed concatenation of tagged entries (tag "l"). Set-like
  * collections (the default) sort byte-wise over the encoded items, so
