@@ -192,11 +192,11 @@ class CommitmentOpening:
     long-lived structures, evidence exports, exception messages or logs."""
 
     commitment: bytes
-    context: bytes
-    content: bytes
     purpose: str
     slot: str
     profile: str
+    _context: bytes = dataclasses.field(repr=False)
+    _content: bytes = dataclasses.field(repr=False)
     _factor: bytes = dataclasses.field(repr=False)
 
     @property
@@ -206,11 +206,26 @@ class CommitmentOpening:
         while authorized confidential storage can retrieve it explicitly."""
         return self._factor
 
+    @property
+    def content(self) -> bytes:
+        """Internal access to the protected content, for authorized
+        confidential storage and recomputation. The content is confidential
+        material exactly as the factor is: concealing the factor while
+        leaking the destination would defeat the objective, so content is
+        redacted from every representation with the same discipline."""
+        return self._content
+
+    @property
+    def context(self) -> bytes:
+        """Internal access to the canonical context bytes, for authorized
+        storage and recomputation."""
+        return self._context
+
     def __repr__(self) -> str:
         return (
             f"CommitmentOpening(commitment={self.commitment.hex()[:16]}..., "
             f"purpose={self.purpose!r}, slot={self.slot!r}, profile={self.profile!r}, "
-            "factor=<redacted>)"
+            "content=<redacted>, factor=<redacted>)"
         )
 
 
@@ -251,8 +266,8 @@ def _create(
     digest = _PROFILE_HASHES[profile](preimage).digest()
     return CommitmentOpening(
         commitment=digest,
-        context=bytes(context_bytes),
-        content=bytes(content_bytes),
+        _context=bytes(context_bytes),
+        _content=bytes(content_bytes),
         purpose=purpose,
         slot=slot,
         profile=profile,
@@ -295,7 +310,14 @@ def recompute_commitment(
     Authority comes only from comparison against the commitment the
     principal actually authorized, which is what
     verify_dispatch_commitment performs. expected_profile is mandatory so
-    the presented material never selects the security requirement."""
+    the presented material never selects the security requirement.
+
+    Profile migration is not a downgrade path: verifying historical evidence
+    under its original SHA-256 profile is an evidence-review decision, and
+    authorizing new commitments under SHA-256 where current policy requires
+    SHA-384 is a policy violation this interface cannot prevent but also
+    never performs implicitly — the caller must name the expectation every
+    time, so the two decisions can never blur into one another."""
     if expected_profile not in _PROFILE_HASHES:
         raise CommitmentError(
             f"unknown commitment profile {expected_profile!r}: verification fails closed"
@@ -342,6 +364,19 @@ def verify_dispatch_commitment(
     Copying a commitment for genuinely unchanged content and the correct
     context is not inherently invalid; the failure condition is copied
     commitment plus substitution. Comparison is constant-time."""
+    if expected_profile not in _PROFILE_HASHES:
+        raise CommitmentError(
+            f"unknown commitment profile {expected_profile!r}: verification fails closed"
+        )
+    expected_len = _PROFILE_HASHES[expected_profile]().digest_size
+    if not isinstance(trusted_commitment, bytes) or len(trusted_commitment) != expected_len:
+        raise CommitmentError(
+            f"trusted commitment malformed: expected exactly {expected_len} bytes for "
+            f"{expected_profile!r}, got "
+            f"{len(trusted_commitment) if isinstance(trusted_commitment, bytes) else type(trusted_commitment).__name__}. "
+            "A malformed trusted commitment indicates a corrupted authorization "
+            "record and fails loudly rather than silently mismatching"
+        )
     recomputed = recompute_commitment(
         purpose,
         slot,

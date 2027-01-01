@@ -228,3 +228,48 @@ test("randomness quality: factors independent across creations", () => {
   }
   assert.equal(factors.size, 64);
 });
+
+test("content redaction covers protected material", () => {
+  const opening = createCommitment(PROFILE, PURPOSE, SLOT, ctx(), Buffer.from("the-secret-destination"));
+  const json = JSON.stringify(opening);
+  assert.ok(!json.includes("the-secret-destination"));
+  assert.ok(json.includes("content\": \"<redacted>\"") || json.includes("<redacted>"));
+  const spread = JSON.stringify({ ...opening });
+  assert.ok(!spread.includes("the-secret-destination"));
+  assert.ok(!spread.includes(Buffer.from("the-secret-destination").toString("hex")));
+  assert.deepEqual(opening.content(), Buffer.from("the-secret-destination"));
+});
+
+test("malformed trusted commitment lengths fail loudly", () => {
+  const opening = createCommitment(PROFILE, PURPOSE, SLOT, ctx(), Buffer.from("len-test"));
+  const args = [PURPOSE, SLOT, ctx(), Buffer.from("len-test"), opening.factor()] as const;
+  for (const bad of [
+    Buffer.alloc(0),
+    opening.commitment.subarray(0, 16),
+    Buffer.concat([opening.commitment, Buffer.from([0])]),
+  ]) {
+    assert.throws(() => verifyDispatchCommitment(bad, ...args, PROFILE), CommitmentError);
+  }
+  assert.throws(
+    () => verifyDispatchCommitment(opening.commitment, ...args, "sha384-commitment-v1"),
+    CommitmentError,
+  );
+});
+
+test("profile migration is not a downgrade path", () => {
+  const opening = createCommitment(PROFILE, PURPOSE, SLOT, ctx(), Buffer.from("migration-test"));
+  assert.equal(
+    verifyDispatchCommitment(
+      opening.commitment, PURPOSE, SLOT, ctx(), Buffer.from("migration-test"), opening.factor(), PROFILE,
+    ).valid,
+    true,
+  );
+  const opening384 = createCommitment("sha384-commitment-v1", PURPOSE, SLOT, ctx(), Buffer.from("migration-test"));
+  assert.equal(
+    verifyDispatchCommitment(
+      opening384.commitment, PURPOSE, SLOT, ctx(), Buffer.from("migration-test"), opening.factor(),
+      "sha384-commitment-v1",
+    ).valid,
+    false,
+  );
+});

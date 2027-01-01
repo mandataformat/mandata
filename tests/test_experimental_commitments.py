@@ -256,3 +256,46 @@ def test_randomness_quality_factors_independent_across_creations():
     factors = {create_commitment(PROFILE, PURPOSE, SLOT, ctx(), b"q").factor for _ in range(64)}
     assert len(factors) == 64  # collision would be a CSPRNG defect signal
     assert all(len(f) == FACTOR_BYTES for f in factors)
+
+
+def test_content_redaction_covers_protected_material():
+    opening = create_commitment(PROFILE, PURPOSE, SLOT, ctx(), b"the-secret-destination")
+    text = repr(opening) + str(opening)
+    assert b"the-secret-destination".hex() not in text
+    assert "the-secret-destination" not in text
+    assert "content=<redacted>" in repr(opening)
+    # authorized access remains possible explicitly
+    assert opening.content == b"the-secret-destination"
+
+
+def test_malformed_trusted_commitment_lengths_fail_loudly():
+    opening = create_commitment(PROFILE, PURPOSE, SLOT, ctx(), b"len-test")
+    args = (PURPOSE, SLOT, ctx(), b"len-test", opening.factor)
+    for bad in (b"", opening.commitment[:16], opening.commitment + b"\x00"):
+        with pytest.raises(CommitmentError):
+            verify_dispatch_commitment(bad, *args, expected_profile=PROFILE)
+    # sha384 expectations against a sha256-length commitment also fail loudly
+    with pytest.raises(CommitmentError):
+        verify_dispatch_commitment(opening.commitment, *args, expected_profile="sha384-commitment-v1")
+
+
+def test_profile_migration_is_not_a_downgrade_path():
+    # correct opening material verified under the WRONG expected profile
+    # mismatches: sha256 material cannot satisfy a sha384 expectation even
+    # though it is perfectly consistent under sha256
+    opening = create_commitment(PROFILE, PURPOSE, SLOT, ctx(), b"migration-test")
+    decision = verify_dispatch_commitment(
+        opening.commitment, PURPOSE, SLOT, ctx(), b"migration-test", opening.factor,
+        expected_profile=PROFILE,
+    )
+    assert decision.valid
+    # a sha384 commitment of identical material is a different digest, so
+    # presenting sha256 material where sha384 is expected cannot match any
+    # commitment correctly created under sha384
+    opening384 = create_commitment("sha384-commitment-v1", PURPOSE, SLOT, ctx(), b"migration-test")
+    downgraded = verify_dispatch_commitment(
+        opening384.commitment, PURPOSE, SLOT, ctx(), b"migration-test", opening.factor,
+        expected_profile="sha384-commitment-v1",
+    )
+    assert not downgraded.valid  # sha256 factor + content do not open the sha384 commitment
+

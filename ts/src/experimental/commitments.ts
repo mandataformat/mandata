@@ -127,12 +127,12 @@ function preimageBytes(
  */
 export class CommitmentOpening {
   readonly commitment: Buffer;
-  readonly context: Buffer;
-  readonly content: Buffer;
   readonly purpose: string;
   readonly slot: string;
   readonly profile: string;
   readonly #factor: Buffer;
+  readonly #content: Buffer;
+  readonly #context: Buffer;
 
   constructor(init: {
     commitment: Buffer;
@@ -144,12 +144,12 @@ export class CommitmentOpening {
     factor: Buffer;
   }) {
     this.commitment = init.commitment;
-    this.context = init.context;
-    this.content = init.content;
     this.purpose = init.purpose;
     this.slot = init.slot;
     this.profile = init.profile;
     this.#factor = init.factor;
+    this.#content = init.content;
+    this.#context = init.context;
   }
 
   /** Internal cryptographic access to the opening factor, for authorized
@@ -158,12 +158,29 @@ export class CommitmentOpening {
     return Buffer.from(this.#factor);
   }
 
+  /** Internal access to the protected content, for authorized confidential
+   * storage and recomputation. The content is confidential material exactly
+   * as the factor is: concealing the factor while leaking the destination
+   * would defeat the objective, so content lives behind an explicit
+   * accessor with the same discipline — invisible to spread and
+   * serialization, never in logs. */
+  content(): Buffer {
+    return Buffer.from(this.#content);
+  }
+
+  /** Internal access to the canonical context bytes, for authorized
+   * storage and recomputation. */
+  context(): Buffer {
+    return Buffer.from(this.#context);
+  }
+
   toJSON(): Record<string, unknown> {
     return {
       commitment: this.commitment.toString("hex").slice(0, 16) + "...",
       purpose: this.purpose,
       slot: this.slot,
       profile: this.profile,
+      content: "<redacted>",
       factor: "<redacted>",
     };
   }
@@ -289,6 +306,17 @@ export function verifyDispatchCommitment(
   factor: Buffer,
   expectedProfile: string,
 ): VerifyDecision {
+  if (!(expectedProfile in PROFILE_HASHES)) {
+    throw new CommitmentError(`unknown commitment profile ${expectedProfile}: verification fails closed`);
+  }
+  const expectedLen = createHash(PROFILE_HASHES[expectedProfile]).digest().length;
+  if (!Buffer.isBuffer(trustedCommitment) || trustedCommitment.length !== expectedLen) {
+    throw new CommitmentError(
+      `trusted commitment malformed: expected exactly ${expectedLen} bytes for ` +
+        `${expectedProfile}. A malformed trusted commitment indicates a corrupted ` +
+        "authorization record and fails loudly rather than silently mismatching",
+    );
+  }
   const recomputed = recomputeCommitment(
     purpose,
     slot,
@@ -297,7 +325,7 @@ export function verifyDispatchCommitment(
     factor,
     expectedProfile,
   );
-  if (recomputed.length === trustedCommitment.length && timingSafeEqual(recomputed, trustedCommitment)) {
+  if (timingSafeEqual(recomputed, trustedCommitment)) {
     return { valid: true, reason: "match" };
   }
   return { valid: false, reason: "commitment_mismatch" };
