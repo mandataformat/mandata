@@ -9,6 +9,7 @@ tests exercise the two primitives together because neither accepts alone.
 from hashlib import sha256
 
 import pytest
+from typing import ClassVar
 from nacl.signing import SigningKey
 
 from mandata.experimental.registry import (
@@ -647,7 +648,7 @@ class TestCorrectionCTrustedFreshnessPolicy:
     """Freshness limits come from trusted deployment policy keyed by
     requirement class. No caller input can widen them."""
 
-    POLICY = {"presentation": 1000, "approval": 500, "dispatch": 250, "attestation": 5000}
+    POLICY: ClassVar[dict] = {"presentation": 1000, "approval": 500, "dispatch": 250, "attestation": 5000}
 
     def test_enforcement_uses_policy_not_caller_input(self, h):
         h.setup_agent()
