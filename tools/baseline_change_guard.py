@@ -37,7 +37,7 @@ def main() -> int:
         event = json.load(fh)
     base = event["pull_request"]["base"]["sha"]
     head = event["pull_request"]["head"]["sha"]
-    proc = subprocess.run(
+    proc = subprocess.run(  # noqa: PLW1510 - returncode is checked immediately below
         ["git", "diff", "--name-only", f"{base}...{head}"],
         capture_output=True, text=True,
     )
