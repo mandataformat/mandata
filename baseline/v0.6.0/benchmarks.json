@@ -1,0 +1,7 @@
+{
+ "enforce_latency": {
+  "note": "machine-dependent timings; reference snapshot, never gated",
+  "returncode": 0,
+  "stdout": "# macOS-27.2.1-arm64-arm-64bit-Mach-O | arm | Python 3.14.7 | SQLite 3.55.0 | PyNaCl 1.6.2 | mandata 0.6.0\nin-memory            N= 10000 p50=  109.2 p95=  158.5 p99=  303.9 mean=  113.3\u00b1  2.2us thr=    8820/s\nsqlite               N= 10000 p50=  231.4 p95=  395.9 p99=  661.4 mean=  244.8\u00b1  4.6us thr=    4084/s\nhttp-registry(lo)    N= 10000 p50=  412.0 p95= 1122.5 p99= 1927.3 mean=  510.8\u00b1 56.7us thr=    1979/s\n"
+ }
+}
