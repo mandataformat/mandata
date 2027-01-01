@@ -22,6 +22,7 @@ import {
   encodeEvent,
   encodeRegistration,
   initializeGenesis,
+  makeGenesisConfiguration,
 } from "../src/experimental/registry";
 import { applyAct, effectivenessAt, encodeAct } from "../src/experimental/revocation";
 import { PROFILE_ED25519, signPayload } from "../src/experimental/signatures";
@@ -91,6 +92,7 @@ test("scenario replays byte-exact with identical outcomes", () => {
         "ev-001-genesis",
         reg,
         false,
+        0,
         createHash("sha256").update(Buffer.from("conformance-config")).digest(),
       );
       assert.equal(ev.toString("hex"), step.event_hex, "genesis event bytes diverge across languages");
@@ -98,15 +100,12 @@ test("scenario replays byte-exact with identical outcomes", () => {
       const genproof = sign(key("genesis"), PURPOSE_AUTHORIZATION, ev, "genesis", 1);
       assert.equal(control.toString("hex"), step.control_proof_hex, "control proof bytes diverge");
       assert.equal(genproof.toString("hex"), step.genesis_proof_hex, "genesis proof bytes diverge");
-      const r = initializeGenesis(
-        store,
+      const genesisConfig = makeGenesisConfiguration(
         Buffer.from("conformance-config"),
-        ev,
-        control,
-        genproof,
-        publicKeyHex(key("genesis")),
-        NOW,
+        Buffer.from(publicKeyHex(key("genesis")), "hex"),
+        PROFILE_ED25519,
       );
+      const r = initializeGenesis(store, genesisConfig, ev, control, genproof, NOW);
       assert.equal(r.committed, step.committed);
       assert.equal(r.reason, step.outcome);
     } else if (step.step === "register") {
@@ -114,15 +113,35 @@ test("scenario replays byte-exact with identical outcomes", () => {
       const control = Buffer.from(step.control_proof_hex, "hex");
       const regproof = Buffer.from(step.registrar_proof_hex, "hex");
       const continuity = step.continuity_proof_hex ? Buffer.from(step.continuity_proof_hex, "hex") : null;
-      const r = applyRegistrationEvent(store, ev, control, regproof, continuity, step.at_ms);
-      assert.equal(r.committed, step.committed, `commit mismatch at ${step.event_hex.slice(0, 24)}: ${r.reason}`);
-      assert.equal(r.reason, step.outcome, `outcome mismatch: ${r.reason} != ${step.outcome}`);
+      let outcome: string;
+      let committed: boolean;
+      try {
+        const r = applyRegistrationEvent(store, ev, control, regproof, continuity, step.at_ms);
+        outcome = r.reason;
+        committed = r.committed;
+      } catch (exc) {
+        // the exception class is the conformance outcome: validation refusals
+        // must be identical across languages
+        outcome = `exception:${(exc as Error).constructor.name}`;
+        committed = false;
+      }
+      assert.equal(outcome, step.outcome, `outcome mismatch: ${outcome} != ${step.outcome}`);
+      assert.equal(committed, step.committed, `commit mismatch at ${step.event_hex.slice(0, 24)}: ${outcome}`);
     } else if (step.step === "act") {
       const act = Buffer.from(step.act_hex, "hex");
       const proof = Buffer.from(step.proof_hex, "hex");
-      const r = applyAct(store, act, proof, step.at_ms);
-      assert.equal(r.committed, step.committed);
-      assert.equal(r.reason, step.outcome, `outcome mismatch: ${r.reason} != ${step.outcome}`);
+      let outcome: string;
+      let committed: boolean;
+      try {
+        const r = applyAct(store, act, proof, step.at_ms);
+        outcome = r.reason;
+        committed = r.committed;
+      } catch (exc) {
+        outcome = `exception:${(exc as Error).constructor.name}`;
+        committed = false;
+      }
+      assert.equal(outcome, step.outcome, `outcome mismatch: ${outcome} != ${step.outcome}`);
+      assert.equal(committed, step.committed);
     }
     for (const ps of step.post_states ?? []) {
       const actual = effectivenessAt(store, ps.identity, ps.key_version, ps.position, ps.eval_ms);
@@ -139,7 +158,7 @@ test("positive artifacts regenerate byte-exactly in typescript", () => {
   // agent registration
   let step = SCENARIO.steps[2];
   let reg = registration("agent-1", "agent-presentation", "agent-class", key("agent"));
-  let ev = encodeEvent(DOMAIN, "first-registration", "ev-003-agent", reg, false);
+  let ev = encodeEvent(DOMAIN, "first-registration", "ev-003-agent", reg, false, 2);
   assert.equal(ev.toString("hex"), step.event_hex);
   assert.equal(sign(key("agent"), PURPOSE_CONTROL, ev, "agent-1", 1).toString("hex"), step.control_proof_hex);
   assert.equal(
@@ -154,7 +173,7 @@ test("positive artifacts regenerate byte-exactly in typescript", () => {
     pred: "agent-1:1",
     rel: "rotation",
   });
-  ev = encodeEvent(DOMAIN, "rotation", "ev-004-rotation", reg, true);
+  ev = encodeEvent(DOMAIN, "rotation", "ev-004-rotation", reg, true, 3);
   assert.equal(ev.toString("hex"), step.event_hex);
   assert.equal(
     sign(key("agent"), PURPOSE_CONTINUITY, ev, "agent-1", 1).toString("hex"),
@@ -163,7 +182,7 @@ test("positive artifacts regenerate byte-exactly in typescript", () => {
 
   // act and proof
   step = SCENARIO.steps[4];
-  const act = encodeAct(DOMAIN, "identity-suspension", "act-001-suspend", "agent-1", null);
+  const act = encodeAct(DOMAIN, "identity-suspension", "act-001-suspend", "agent-1", null, 4);
   assert.equal(act.toString("hex"), step.act_hex);
   assert.equal(sign(key("revoker"), "revocation-act", act, "revoker-1", 1).toString("hex"), step.proof_hex);
 });

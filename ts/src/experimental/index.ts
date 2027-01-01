@@ -32,7 +32,7 @@ export {
   verifyPayload,
 } from "./signatures";
 export type { SignParams, VerifyParams, VerifyDecision as SignatureVerifyDecision } from "./signatures";
-export { AuthoritativeStore, StoreError, eventIdFor } from "./store";
+export { AuthoritativeStore, StoreError, eventIdFor, validateTimeMs, MAX_TIME_MS } from "./store";
 export type { AppliedEvent, TransactResult } from "./store";
 export {
   REGISTRATION_SCHEMA,
@@ -54,8 +54,10 @@ export {
   verifyRegisteredSignature,
   applyRegistrationEvent,
   initializeGenesis,
+  makeGenesisConfiguration,
+  validateEventSemantics,
 } from "./registry";
-export type { VerifiedBinding } from "./registry";
+export type { VerifiedBinding, TrustedGenesisConfiguration } from "./registry";
 export {
   RevocationError,
   PURPOSE_REVOCATION,
@@ -64,9 +66,12 @@ export {
   applyAct,
   observeEffectiveness,
   assessFreshness,
+  validateActSemantics,
+  TrustedFreshnessPolicy,
+  REQUIREMENT_CLASSES,
   eventStateAt,
   effectivenessAt,
   evaluateInTransaction,
 } from "./revocation";
 export type { Observation } from "./revocation";
-export { foldEvents, effectiveness } from "./trustfold";
+export { foldEvents, effectiveness, bindingKey } from "./trustfold";

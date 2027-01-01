@@ -12,7 +12,7 @@ The contract, not the storage technology, is the security boundary:
 deployments may back the same interface with real infrastructure, and the
 conformance suite pins the semantics any backing must provide.
 
-The contract in five parts.
+The contract in six parts.
 
 Positions. Events append at strictly monotonic positions, 1-based, one
 sequence across all event kinds. The head position is the store's commitment
@@ -36,10 +36,18 @@ fold over the event sequence to a declared position. Corrections are new
 events, never edits.
 
 Time. The store never reads wall-clock time itself. Callers supply trusted
-evaluation time explicitly, and the store records the maximum observation
+evaluation time explicitly, and every entry point validates it strictly:
+integer milliseconds within the representable range, never boolean, never
+fractional, never NaN or infinite. The store records the maximum observation
 time it has seen: supplying a time earlier than a prior observation is
 detected clock rollback and fails closed, because revocation-state time
 confusion is authority confusion.
+
+Evidence. Every committed event retains the detached cryptographic proofs
+that authorized it, copied defensively at commit time, together with the
+application time. Historical reconstruction of authorization, not merely of
+state, must remain possible within retention: an anchor (P6) can commit to
+what exists, but nothing can recover proofs that were never retained.
 """
 
 from __future__ import annotations
@@ -47,6 +55,9 @@ from __future__ import annotations
 import dataclasses
 import hashlib
 import threading
+from types import MappingProxyType
+
+MAX_TIME_MS = 2**63 - 1
 
 
 class StoreError(ValueError):
@@ -55,14 +66,30 @@ class StoreError(ValueError):
     corrections."""
 
 
+def validate_time_ms(now_ms: int) -> None:
+    """The single strict time validation every store entry point shares.
+    Booleans are integers in Python and are rejected explicitly; floats,
+    including NaN and infinity, fail the type check; the range bound keeps
+    arithmetic total in both languages."""
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int):
+        raise StoreError("evaluation time must be an integer millisecond value")
+    if now_ms < 0 or now_ms > MAX_TIME_MS:
+        raise StoreError("evaluation time outside the representable integer millisecond range")
+
+
 @dataclasses.dataclass(frozen=True)
 class AppliedEvent:
-    """One committed event in the authoritative sequence."""
+    """One committed event in the authoritative sequence. proofs is an
+    immutable mapping of proof role to detached signature artifact bytes:
+    the cryptographic authorization of the event, retained for independent
+    reconstruction. applied_at_ms is the trusted time the mutation committed."""
 
     position: int
     event_id: str
     event_bytes: bytes
     kind: str  # "registration-event" or "effectiveness-act"; content stays opaque to the store
+    proofs: object  # MappingProxyType[str, bytes]
+    applied_at_ms: int
 
 
 @dataclasses.dataclass(frozen=True)
@@ -94,12 +121,9 @@ class AuthoritativeStore:
             return len(self._events)
 
     def check_clock(self, now_ms: int) -> None:
-        """Trusted-time discipline. now_ms must be a non-negative integer
-        millisecond value not earlier than any prior observation the store
-        has recorded. Rollback is unavailability, and unavailability fails
-        closed."""
-        if not isinstance(now_ms, int) or isinstance(now_ms, bool) or now_ms < 0:
-            raise StoreError("evaluation time must be a non-negative integer millisecond value")
+        """Trusted-time discipline. Rollback is unavailability, and
+        unavailability fails closed."""
+        validate_time_ms(now_ms)
         with self._lock:
             if now_ms < self._max_observed_ms:
                 raise StoreError(
@@ -107,6 +131,23 @@ class AuthoritativeStore:
                     "clock rollback fails closed"
                 )
             self._max_observed_ms = now_ms
+
+    def observe_history(self, now_ms: int) -> tuple:
+        """Atomic authoritative capture: time validation, ceiling update and
+        the event history snapshot under ONE lock acquisition. Consumers
+        binding observations to a head position and observation time must
+        capture through this path: a clock read and a history read under
+        separate acquisitions can interleave a mutation between the two
+        halves of what is supposed to be one observation."""
+        validate_time_ms(now_ms)
+        with self._lock:
+            if now_ms < self._max_observed_ms:
+                raise StoreError(
+                    "evaluation time precedes a prior authoritative observation: detected "
+                    "clock rollback fails closed"
+                )
+            self._max_observed_ms = now_ms
+            return tuple(self._events)
 
     def transact(
         self,
@@ -116,24 +157,38 @@ class AuthoritativeStore:
         kind: str,
         now_ms: int,
         authorize,
+        proofs: dict | None = None,
     ) -> TransactResult:
         """The single mutation path. The caller claims the head position the
-        mutation applies against. authorize receives a read-only snapshot of
-        the event history up to that head and returns either a refusal
-        reason string or None for acceptance. Evaluation and append commit
-        atomically under the store lock: no interleaving exists in which
-        another mutation commits between evaluation and append.
+        mutation applies against, authenticated inside the signed artifact
+        content (P4/P5 bind the expected predecessor position by signature;
+        this parameter is that signed value, never a caller convenience).
+        authorize receives a read-only snapshot of the event history up to
+        that head and returns either a refusal reason string or None for
+        acceptance. Evaluation and append commit atomically under the store
+        lock: no interleaving exists in which another mutation commits
+        between evaluation and append.
 
         Idempotent re-delivery: if event_id is already applied with
         byte-identical content, the transaction reports idempotent success
         without re-evaluation. Conflicting content under the same identity
         refuses regardless of positions."""
+        validate_time_ms(now_ms)
+        if isinstance(expected_position, bool) or not isinstance(expected_position, int) or expected_position < 0:
+            raise StoreError("expected position must be a non-negative integer")
         if not isinstance(event_id, str) or not event_id:
             raise StoreError("events require a non-empty unique event identity")
         if kind not in ("registration-event", "effectiveness-act"):
             raise StoreError("unknown event kind: the store admits registry and effectiveness events only")
         if not isinstance(event_bytes, bytes):
             raise TypeError("event bytes must be bytes")
+        proof_copy = {}
+        for role, proof in (proofs or {}).items():
+            if not isinstance(role, str) or not role:
+                raise StoreError("proof roles must be non-empty strings")
+            if proof is not None and not isinstance(proof, bytes):
+                raise TypeError("proofs must be bytes or None")
+            proof_copy[role] = bytes(proof) if proof is not None else None
         with self._lock:
             if now_ms < self._max_observed_ms:
                 return TransactResult(False, len(self._events), "clock_rollback")
@@ -155,17 +210,27 @@ class AuthoritativeStore:
                     event_id=event_id,
                     event_bytes=bytes(event_bytes),
                     kind=kind,
+                    proofs=MappingProxyType(proof_copy),
+                    applied_at_ms=now_ms,
                 )
             )
             self._by_id[event_id] = bytes(event_bytes)
             return TransactResult(True, head + 1, "committed")
 
     def events_to(self, position: int | None = None) -> tuple[AppliedEvent, ...]:
-        """Immutable event history to a position (default: head). The basis
-        of every historical reconstruction: consumers fold, never mutate."""
+        """Immutable event history to a position (default: head). Positions
+        are exact: negative values, non-integers and positions beyond the
+        head are contract violations, never silent clamping, because a
+        historical query answered for the wrong position is a wrong answer
+        delivered with confidence."""
         with self._lock:
-            end = len(self._events) if position is None else min(position, len(self._events))
-            return tuple(self._events[:end])
+            if position is None:
+                return tuple(self._events)
+            if isinstance(position, bool) or not isinstance(position, int):
+                raise StoreError("positions must be integers")
+            if position < 0 or position > len(self._events):
+                raise StoreError("position outside the authoritative history")
+            return tuple(self._events[:position])
 
     def event_exists(self, event_id: str) -> bool:
         with self._lock:

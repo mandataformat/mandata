@@ -16,6 +16,7 @@ from mandata.experimental.registry import (
     PURPOSE_AUTHORIZATION,
     PURPOSE_CONTINUITY,
     PURPOSE_CONTROL,
+    TrustedGenesisConfiguration,
     apply_registration_event,
     encode_event,
     encode_registration,
@@ -66,7 +67,7 @@ def test_scenario_replays_byte_exact():
         if step["step"] == "genesis":
             reg = registration("registrar-1", "registrar", "principal-class", KEYS["registrar"])
             ev = encode_event(
-                DOMAIN, "first-registration", "ev-001-genesis", reg, False,
+                DOMAIN, "first-registration", "ev-001-genesis", reg, False, 0,
                 genesis_config_hash=sha256(b"conformance-config").digest(),
             )
             assert ev.hex() == step["event_hex"], "genesis event bytes diverge"
@@ -74,18 +75,29 @@ def test_scenario_replays_byte_exact():
             genproof = sign(KEYS["genesis"], PURPOSE_AUTHORIZATION, ev, "genesis", 1)
             assert control.hex() == step["control_proof_hex"]
             assert genproof.hex() == step["genesis_proof_hex"]
-            r = initialize_genesis(
-                store, b"conformance-config", ev, control, genproof, bytes(KEYS["genesis"].verify_key), NOW
+            genesis_config = TrustedGenesisConfiguration(
+                config_bytes=b"conformance-config",
+                genesis_verify_key=bytes(KEYS["genesis"].verify_key),
+                bootstrap_profile=PROFILE_ED25519,
             )
+            r = initialize_genesis(store, genesis_config, ev, control, genproof, NOW)
             assert r.committed == step["committed"] and r.reason == step["outcome"]
         elif step["step"] == "register":
-            r = replay_registration(store, step)
-            assert r.committed == step["committed"], f"commit mismatch: {r.reason} vs {step['outcome']}"
-            assert r.reason == step["outcome"]
+            try:
+                r = replay_registration(store, step)
+                outcome, committed = r.reason, r.committed
+            except Exception as exc:  # noqa: BLE001 - exception class is the conformance outcome
+                outcome, committed = f"exception:{type(exc).__name__}", False
+            assert outcome == step["outcome"], f"outcome mismatch: {outcome} vs {step['outcome']}"
+            assert committed == step["committed"], f"commit mismatch: {outcome} vs {step['outcome']}"
         elif step["step"] == "act":
-            r = replay_act(store, step)
-            assert r.committed == step["committed"]
-            assert r.reason == step["outcome"]
+            try:
+                r = replay_act(store, step)
+                outcome, committed = r.reason, r.committed
+            except Exception as exc:  # noqa: BLE001 - exception class is the conformance outcome
+                outcome, committed = f"exception:{type(exc).__name__}", False
+            assert outcome == step["outcome"]
+            assert committed == step["committed"]
         for ps in step.get("post_states", []):
             actual = effectiveness_at(store, ps["identity"], ps["key_version"], ps["position"], ps["eval_ms"])
             assert actual == ps["effectiveness"], (
@@ -119,7 +131,7 @@ def test_recorded_artifacts_are_canonical_regenerations():
     # agent registration (step index 2) regenerates byte-exactly
     step = SCENARIO["steps"][2]
     reg = registration("agent-1", "agent-presentation", "agent-class", KEYS["agent"])
-    ev = encode_event(DOMAIN, "first-registration", "ev-003-agent", reg, False)
+    ev = encode_event(DOMAIN, "first-registration", "ev-003-agent", reg, False, 2)
     assert ev.hex() == step["event_hex"]
     control = sign(KEYS["agent"], PURPOSE_CONTROL, ev, "agent-1", 1)
     assert control.hex() == step["control_proof_hex"]
@@ -131,14 +143,14 @@ def test_recorded_artifacts_are_canonical_regenerations():
     reg = registration(
         "agent-1", "agent-presentation", "agent-class", KEYS["agent_rotated"], kv=2, pred="agent-1:1", rel="rotation"
     )
-    ev = encode_event(DOMAIN, "rotation", "ev-004-rotation", reg, True)
+    ev = encode_event(DOMAIN, "rotation", "ev-004-rotation", reg, True, 3)
     assert ev.hex() == step["event_hex"]
     continuity = sign(KEYS["agent"], PURPOSE_CONTINUITY, ev, "agent-1", 1)
     assert continuity.hex() == step["continuity_proof_hex"]
 
     # acts regenerate byte-exactly (act content is deterministic)
     step = SCENARIO["steps"][4]
-    act = encode_act(DOMAIN, "identity-suspension", "act-001-suspend", "agent-1", None)
+    act = encode_act(DOMAIN, "identity-suspension", "act-001-suspend", "agent-1", None, 4)
     assert act.hex() == step["act_hex"]
     proof = sign(KEYS["revoker"], "revocation-act", act, "revoker-1", 1)
     assert proof.hex() == step["proof_hex"]

@@ -17,6 +17,7 @@ from mandata.experimental.registry import (
     PURPOSE_CONTINUITY,
     PURPOSE_CONTROL,
     RegistryError,
+    TrustedGenesisConfiguration,
     apply_registration_event,
     encode_event,
     encode_registration,
@@ -25,9 +26,10 @@ from mandata.experimental.registry import (
     verify_registered_signature,
 )
 from mandata.experimental.revocation import (
+    RevocationError,
+    TrustedFreshnessPolicy,
     apply_act,
     assess_freshness,
-    assess_requirement,
     effectiveness_at,
     encode_act,
     event_state_at,
@@ -72,27 +74,36 @@ class Harness:
             predecessor=pred, predecessor_relationship=rel,
         )
 
-    def event(self, etype, eid, reg_bytes, retires=False):
-        return encode_event(DOMAIN, etype, eid, reg_bytes, retires)
+    def event(self, etype, eid, reg_bytes, retires=False, position=None, config_hash=None):
+        pos = position if position is not None else self.store.head_position()
+        return encode_event(DOMAIN, etype, eid, reg_bytes, retires, pos, genesis_config_hash=config_hash)
 
     def _genesis(self):
         reg = self.registration("registrar-1", "registrar", "principal-class", self.registrar_sk)
-        ev = encode_event(DOMAIN, "first-registration", "ev-genesis", reg, False, genesis_config_hash=sha256(b"config").digest())
+        ev = self.event("first-registration", "ev-genesis", reg, False, position=0, config_hash=sha256(b"config").digest())
         control = self.sign(self.registrar_sk, PURPOSE_CONTROL, ev, "registrar-1", 1)
         genproof = sign_payload(self.genesis_sk, PROFILE_ED25519, PURPOSE_AUTHORIZATION, "genesis", 1, ev)
         r = initialize_genesis(
-            self.store, b"config", ev, control, genproof, bytes(self.genesis_sk.verify_key), self.clock
+            self.store, self.genesis_config(), ev, control, genproof, self.clock
         )
         assert r.committed, f"genesis failed: {r.reason}"
         self.keys["registrar-1"] = self.registrar_sk
 
+    def genesis_config(self):
+        return TrustedGenesisConfiguration(
+            config_bytes=b"config",
+            genesis_verify_key=bytes(self.genesis_sk.verify_key),
+            bootstrap_profile=PROFILE_ED25519,
+        )
+
     def register(self, identity, role, klass, sk=None, kv=1, pred="", rel="none",
                  etype="first-registration", continuity_key=None, retires=None, vf=None, vu=None,
-                 registrar_key=None, control_key=None, registrar_kv=1, registrar_identity="registrar-1"):
+                 registrar_key=None, control_key=None, registrar_kv=1, registrar_identity="registrar-1",
+                 eid=None):
         sk = sk or SigningKey.generate()
         self.keys[identity] = sk
         reg = self.registration(identity, role, klass, sk, kv=kv, pred=pred, rel=rel, vf=vf, vu=vu)
-        eid = f"ev-{identity}-{kv}"
+        eid = eid or f"ev-{identity}-{kv}"
         if retires is None:
             retires = etype in ("rotation", "replacement")
         ev = self.event(etype, eid, reg, retires)
@@ -105,8 +116,9 @@ class Harness:
         r = apply_registration_event(self.store, ev, control, regproof, cont, self.clock)
         return r, sk, ev
 
-    def act(self, act_type, target, signer_sk, signer_identity, signer_kv, kv=None, act_id=None):
-        act_bytes = encode_act(DOMAIN, act_type, act_id or f"act-{act_type}-{target}-{self.clock}", target, kv)
+    def act(self, act_type, target, signer_sk, signer_identity, signer_kv, kv=None, act_id=None, position=None):
+        pos = position if position is not None else self.store.head_position()
+        act_bytes = encode_act(DOMAIN, act_type, act_id or f"act-{act_type}-{target}-{self.clock}", target, kv, pos)
         purpose = "self-revocation" if (act_type == "key-revocation" and signer_identity == target and signer_kv == kv) else "revocation-act"
         proof = self.sign(signer_sk, purpose, act_bytes, signer_identity, signer_kv)
         self.tick(1)
@@ -306,17 +318,17 @@ class TestEffectivenessActs:
         h.setup_agent()
         r, _ = h.act("identity-suspension", "agent-7", h.revoker_sk, "revoker-1", 1)
         assert r.committed, r.reason
-        assert observe_effectiveness(h.store, "agent-7", 1, h.clock).state == "suspended"
+        assert observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock).state == "suspended"
         r2, _ = h.act("reinstatement", "agent-7", h.revoker_sk, "revoker-1", 1)
         assert r2.committed, r2.reason
-        assert observe_effectiveness(h.store, "agent-7", 1, h.clock).state == "active"
+        assert observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock).state == "active"
 
     def test_revocation_terminal(self, h):
         h.setup_revoker()
         h.setup_agent()
         r, _ = h.act("identity-revocation", "agent-7", h.revoker_sk, "revoker-1", 1)
         assert r.committed
-        assert observe_effectiveness(h.store, "agent-7", 1, h.clock).state == "revoked"
+        assert observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock).state == "revoked"
         # no reinstatement of a revoked identity, ever
         r2, _ = h.act("reinstatement", "agent-7", h.revoker_sk, "revoker-1", 1)
         assert not r2.committed and r2.reason == "terminal_state_revoked"
@@ -360,7 +372,7 @@ class TestEffectivenessActs:
         agent_sk = h.setup_agent()
         r, _ = h.act("key-revocation", "agent-7", agent_sk, "agent-7", 1, kv=1)
         assert r.committed, r.reason
-        assert observe_effectiveness(h.store, "agent-7", 1, h.clock).state == "revoked"
+        assert observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock).state == "revoked"
 
     def test_self_revocation_wrong_key_refuses(self, h):
         h.setup_agent()
@@ -387,7 +399,7 @@ class TestTemporalSemantics:
         r, _, _ = h.register("agent-future", "agent-presentation", "agent-class", sk=future_sk,
                              vf=NOW + 5000, vu=NOW + WINDOW)
         assert r.committed
-        state = observe_effectiveness(h.store, "agent-future", 1, h.clock).state
+        state = observe_effectiveness(h.store, DOMAIN, "agent-future", 1, h.clock).state
         assert state == "not_yet_valid"
 
     def test_exact_window_boundaries(self, h):
@@ -479,20 +491,20 @@ class TestHistoricalQueries:
         time_before = h.clock
         h.act("identity-revocation", "agent-7", h.revoker_sk, "revoker-1", 1)
         # current state revoked; historical state at earlier position+time still active
-        assert observe_effectiveness(h.store, "agent-7", 1, h.clock).state == "revoked"
+        assert observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock).state == "revoked"
         assert effectiveness_at(h.store, "agent-7", 1, pos_before, time_before) == "active"
 
 
 class TestFreshness:
     def test_observation_binds_state_position_time(self, h):
         h.setup_agent()
-        obs = observe_effectiveness(h.store, "agent-7", 1, h.clock)
+        obs = observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock)
         assert obs.state == "active" and obs.observed_at_ms == h.clock
         assert obs.head_position == h.store.head_position()
 
     def test_stale_observation_detected(self, h):
         h.setup_agent()
-        obs = observe_effectiveness(h.store, "agent-7", 1, h.clock)
+        obs = observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock)
         assert assess_freshness(obs, h.clock + 500, 1000)
         assert not assess_freshness(obs, h.clock + 1500, 1000)
 
@@ -500,17 +512,14 @@ class TestFreshness:
         # weeks since last event but read now: fresh, per the corrected contract
         h.setup_agent()
         h.tick(10**8)
-        obs = observe_effectiveness(h.store, "agent-7", 1, h.clock)
+        obs = observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock)
         assert assess_freshness(obs, h.clock, 1000)
 
 
 class TestGenesisConfigCommitment:
     def test_genesis_event_must_commit_to_deployment_config(self):
         """A genesis event whose config commitment does not match the
-        deployment's actual configuration refuses before any state change:
-        evidence consumers must be able to verify what was authorized."""
-        from hashlib import sha256
-
+        deployment's actual configuration refuses before any state change."""
         env = Harness.__new__(Harness)
         env.store = AuthoritativeStore()
         env.clock = NOW
@@ -519,13 +528,54 @@ class TestGenesisConfigCommitment:
         env.keys = {}
         reg = env.registration("registrar-1", "registrar", "principal-class", env.registrar_sk)
         ev = encode_event(
-            DOMAIN, "first-registration", "ev-genesis", reg, False,
+            DOMAIN, "first-registration", "ev-genesis", reg, False, 0,
             genesis_config_hash=sha256(b"some-other-config").digest(),
         )
         control = env.sign(env.registrar_sk, PURPOSE_CONTROL, ev, "registrar-1", 1)
         genproof = sign_payload(env.genesis_sk, PROFILE_ED25519, PURPOSE_AUTHORIZATION, "genesis", 1, ev)
         with pytest.raises(RegistryError):
-            initialize_genesis(env.store, b"config", ev, control, genproof, bytes(env.genesis_sk.verify_key), env.clock)
+            initialize_genesis(env.store, env.genesis_config(), ev, control, genproof, env.clock)
+        assert env.store.head_position() == 0
+
+    def test_hybrid_bootstrap_requirement_refuses_explicitly(self):
+        """A deployment requiring hybrid bootstrap gets an explicit refusal,
+        never a silent classical fallback."""
+        env = Harness.__new__(Harness)
+        env.store = AuthoritativeStore()
+        env.clock = NOW
+        env.genesis_sk = SigningKey.generate()
+        env.registrar_sk = SigningKey.generate()
+        env.keys = {}
+        reg = env.registration("registrar-1", "registrar", "principal-class", env.registrar_sk)
+        ev = env.event("first-registration", "ev-genesis", reg, False, position=0,
+                       config_hash=sha256(b"config").digest())
+        control = env.sign(env.registrar_sk, PURPOSE_CONTROL, ev, "registrar-1", 1)
+        genproof = sign_payload(env.genesis_sk, PROFILE_ED25519, PURPOSE_AUTHORIZATION, "genesis", 1, ev)
+        hybrid_config = TrustedGenesisConfiguration(
+            config_bytes=b"config",
+            genesis_verify_key=bytes(env.genesis_sk.verify_key),
+            bootstrap_profile="ed25519+mldsa87-hybrid-v1",
+        )
+        with pytest.raises(RegistryError):
+            initialize_genesis(env.store, hybrid_config, ev, control, genproof, env.clock)
+        assert env.store.head_position() == 0
+
+    def test_genesis_position_must_be_zero(self):
+        env = Harness.__new__(Harness)
+        env.store = AuthoritativeStore()
+        env.clock = NOW
+        env.genesis_sk = SigningKey.generate()
+        env.registrar_sk = SigningKey.generate()
+        env.keys = {}
+        reg = env.registration("registrar-1", "registrar", "principal-class", env.registrar_sk)
+        ev = encode_event(
+            DOMAIN, "first-registration", "ev-genesis", reg, False, 5,
+            genesis_config_hash=sha256(b"config").digest(),
+        )
+        control = env.sign(env.registrar_sk, PURPOSE_CONTROL, ev, "registrar-1", 1)
+        genproof = sign_payload(env.genesis_sk, PROFILE_ED25519, PURPOSE_AUTHORIZATION, "genesis", 1, ev)
+        with pytest.raises(RegistryError):
+            initialize_genesis(env.store, env.genesis_config(), ev, control, genproof, env.clock)
         assert env.store.head_position() == 0
 
     def test_non_genesis_event_carrying_config_commitment_refuses(self):
@@ -534,7 +584,7 @@ class TestGenesisConfigCommitment:
         reg = env.registration("agent-x", "agent-presentation", "agent-class", sk)
         ev = encode_event(
             DOMAIN, "first-registration", "ev-bad-commit", reg, False,
-            genesis_config_hash=b"\x00" * 32,
+            env.store.head_position(), genesis_config_hash=b"\x00" * 32,
         )
         control = env.sign(sk, PURPOSE_CONTROL, ev, "agent-x", 1)
         regproof = env.sign(env.registrar_sk, PURPOSE_AUTHORIZATION, ev, "registrar-1", 1)
@@ -604,7 +654,7 @@ class TestCorrectionBAtomicRetirement:
         reg = h.registration("agent-7", "agent-presentation", "agent-class", sk2, kv=2,
                              pred="agent-7:1", rel="rotation")
         with pytest.raises(RegistryError):
-            encode_event(DOMAIN, "rotation", "ev-x", reg, False)
+            encode_event(DOMAIN, "rotation", "ev-x", reg, False, h.store.head_position())
 
     def test_raw_rotation_without_retirement_refused_at_application(self, h):
         """Defense in depth: even if another implementation encodes it, the
@@ -620,6 +670,7 @@ class TestCorrectionBAtomicRetirement:
         ev = encode_artifact(EVENT_SCHEMA, {
             "trust_domain": DOMAIN, "event_type": "rotation", "event_id": "ev-raw-overlap",
             "registration": reg, "retires_predecessor": False, "genesis_config_hash": None,
+            "expected_position": h.store.head_position(),
         })
         control = h.sign(sk2, PURPOSE_CONTROL, ev, "agent-7", 2)
         regproof = h.sign(h.registrar_sk, PURPOSE_AUTHORIZATION, ev, "registrar-1", 1)
@@ -632,7 +683,7 @@ class TestCorrectionBAtomicRetirement:
         sk = SigningKey.generate()
         reg = h.registration("agent-fr", "agent-presentation", "agent-class", sk)
         with pytest.raises(RegistryError):
-            encode_event(DOMAIN, "first-registration", "ev-x2", reg, True)
+            encode_event(DOMAIN, "first-registration", "ev-x2", reg, True, h.store.head_position())
 
     def test_rotation_with_atomic_retirement_commits(self, h):
         h.setup_agent()
@@ -645,44 +696,75 @@ class TestCorrectionBAtomicRetirement:
 
 
 class TestCorrectionCTrustedFreshnessPolicy:
-    """Freshness limits come from trusted deployment policy keyed by
-    requirement class. No caller input can widen them."""
+    """Freshness enforcement owns its limits inside an immutable trusted
+    policy object. No caller input can supply, widen or substitute them."""
 
-    POLICY: ClassVar[dict] = {"presentation": 1000, "approval": 500, "dispatch": 250, "attestation": 5000}
+    POLICY_LIMITS: ClassVar[dict] = {"presentation": 1000, "approval": 500, "dispatch": 250, "attestation": 5000}
 
-    def test_enforcement_uses_policy_not_caller_input(self, h):
+    def policy(self):
+        return TrustedFreshnessPolicy(DOMAIN, dict(self.POLICY_LIMITS))
+
+    def test_enforcement_uses_trusted_policy_only(self, h):
         h.setup_agent()
-        obs = observe_effectiveness(h.store, "agent-7", 1, h.clock)
-        # 800ms later: fresh for presentation (limit 1000), stale for dispatch (limit 250)
+        obs = observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock)
         t = h.clock + 800
-        assert assess_requirement(obs, t, "presentation", self.POLICY)
-        assert not assess_requirement(obs, t, "dispatch", self.POLICY)
+        assert self.policy().assess(obs, t, "presentation", "agent-7", 1)
+        assert not self.policy().assess(obs, t, "dispatch", "agent-7", 1)
 
-    def test_stale_state_cannot_be_laundered_through_caller_generosity(self, h):
-        """The regression pin: a caller holding a stale observation has no
-        parameter through which a more generous limit can be supplied. The
-        only inputs are the observation, the time, the class and trusted
-        policy; 4000ms age is stale for approval regardless of caller
-        preference."""
+    def test_stale_state_cannot_be_laundered_through_any_caller_input(self, h):
+        """The regression pin: there is no parameter through which a limit or
+        mapping can be supplied to the enforcement method at all. 4000ms age
+        refuses under approval whatever the caller prefers."""
         h.setup_agent()
-        obs = observe_effectiveness(h.store, "agent-7", 1, h.clock)
-        assert not assess_requirement(obs, h.clock + 4000, "approval", self.POLICY)
-        # and even the most generous class in policy bounds it: 6000ms exceeds attestation
-        assert not assess_requirement(obs, h.clock + 6000, "attestation", self.POLICY)
+        obs = observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock)
+        assert not self.policy().assess(obs, h.clock + 4000, "approval", "agent-7", 1)
+        assert not self.policy().assess(obs, h.clock + 6000, "attestation", "agent-7", 1)
 
     def test_unknown_or_uncovered_requirement_class_fails_closed(self, h):
         h.setup_agent()
-        obs = observe_effectiveness(h.store, "agent-7", 1, h.clock)
-        assert not assess_requirement(obs, h.clock, "executive-override", self.POLICY)
-        assert not assess_requirement(obs, h.clock, "presentation", {})
+        obs = observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock)
+        pol = self.policy()
+        assert not pol.assess(obs, h.clock, "executive-override", "agent-7", 1)
+        assert pol.assess(obs, h.clock, "presentation", "agent-7", 1)  # positive control: valid input accepted
+        sparse = TrustedFreshnessPolicy(DOMAIN, {"dispatch": 100})
+        assert not sparse.assess(obs, h.clock, "presentation", "agent-7", 1)
+
+    def test_policy_construction_rejects_unknown_classes(self):
+        with pytest.raises(RevocationError):
+            TrustedFreshnessPolicy(DOMAIN, {"executive-override": 10})
+
+    def test_policy_is_immutable_after_construction(self):
+        limits = {"presentation": 1000}
+        pol = TrustedFreshnessPolicy(DOMAIN, limits)
+        limits["presentation"] = 10**9  # mutating the constructor input must not alter enforcement
+        h = Harness()
+        h.setup_agent()
+        obs = observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock)
+        assert pol.assess(obs, h.clock + 1500, "presentation", "agent-7", 1) is False
+        with pytest.raises(TypeError):
+            pol._limits["presentation"] = 10**9
+
+    def test_observation_entity_binding_enforced(self, h):
+        """An observation of one entity is not evidence about another."""
+        h.setup_agent()
+        obs = observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock)
+        pol = self.policy()
+        assert pol.assess(obs, h.clock, "presentation", "agent-7", 1)
+        assert not pol.assess(obs, h.clock, "presentation", "agent-7", 2)  # wrong key version
+        assert not pol.assess(obs, h.clock, "presentation", "agent-other", 1)  # wrong identity
+
+    def test_observation_domain_binding_enforced(self, h):
+        h.setup_agent()
+        obs = observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock)
+        foreign = TrustedFreshnessPolicy("other-domain", {"presentation": 1000})
+        assert not foreign.assess(obs, h.clock, "presentation", "agent-7", 1)
 
     def test_week_old_events_still_fresh_when_read_now(self, h):
         """Freshness measures authoritative observation, not event recency."""
         h.setup_agent()
         h.clock += 7 * 24 * 3600 * 1000  # a week passes with no events
-        obs = observe_effectiveness(h.store, "agent-7", 1, h.clock)
-        assert obs.state == "active" or obs.state == "expired"  # depends on window; observation itself is current
-        assert assess_requirement(obs, h.clock, "presentation", self.POLICY)
+        obs = observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock)
+        assert self.policy().assess(obs, h.clock, "presentation", "agent-7", 1)
 
 
 class TestIdempotentActRedelivery:
@@ -703,3 +785,351 @@ class TestIdempotentActRedelivery:
         h.tick(1)
         r3 = apply_act(h.store, act_bytes, proof, h.clock)
         assert r3.committed and r3.reason == "idempotent_redelivery"
+
+
+class TestSuccessionIntegrity:
+    """Finding 1: succession establishes a NEW identity; it can never write
+    to an existing identity's history, and a revoked identity admits no
+    further continuity ceremonies of any kind."""
+
+    def test_succession_targeting_existing_identity_refuses(self, h):
+        h.setup_agent()
+        predator = SigningKey.generate()
+        # a correctly signed succession ceremony that targets the EXISTING identity
+        head_before = h.store.head_position()
+        r, _, _ = h.register("agent-7", "agent-presentation", "agent-class", sk=predator, kv=1,
+                             pred="revoked-old-identity", rel="succession", etype="succession-registration",
+                             eid="ev-predator-succession")
+        assert not r.committed and r.reason == "identity_already_registered"
+        assert h.store.head_position() == head_before
+        # the original registration is untouched: same key, same state
+        assert effectiveness_at(h.store, "agent-7", 1, h.store.head_position(), h.clock) == "active"
+        resolution = resolve_keyset(h.store, DOMAIN, "agent-7", 1)
+        assert resolution.found
+        assert bytes(resolution.registration.ed25519_public_key) != bytes(predator.verify_key)
+
+    def test_succession_of_revoked_identity_creates_new_identity(self, h):
+        """The positive control: succession of a genuinely revoked identity
+        under a NEW identity commits and transfers nothing."""
+        h.setup_agent()
+        h.setup_revoker()
+        r, _ = h.act("identity-revocation", "agent-7", h.revoker_sk, "revoker-1", 1)
+        assert r.committed
+        successor = SigningKey.generate()
+        r, _, _ = h.register("agent-8", "agent-presentation", "agent-class", sk=successor, kv=1,
+                             pred="agent-7", rel="succession", etype="succession-registration")
+        assert r.committed, f"legitimate succession must remain possible: {r.reason}"
+
+    def test_rotation_of_revoked_identity_refuses(self, h):
+        h.setup_agent()
+        h.setup_revoker()
+        h.act("identity-revocation", "agent-7", h.revoker_sk, "revoker-1", 1)
+        head_before = h.store.head_position()
+        r, _, _ = h.register("agent-7", "agent-presentation", "agent-class", sk=SigningKey.generate(), kv=2,
+                             pred="agent-7:1", rel="rotation", etype="rotation", continuity_key=h.keys["agent-7"])
+        assert not r.committed and r.reason == "terminal_state_revoked"
+        assert h.store.head_position() == head_before
+
+    def test_replacement_of_revoked_identity_refuses(self, h):
+        h.setup_agent()
+        h.setup_revoker()
+        h.act("identity-revocation", "agent-7", h.revoker_sk, "revoker-1", 1)
+        r, _, _ = h.register("agent-7", "agent-presentation", "agent-class", sk=SigningKey.generate(), kv=2,
+                             pred="agent-7:1", rel="replacement", etype="replacement", continuity_key=None)
+        assert not r.committed and r.reason == "terminal_state_revoked"
+
+
+class TestApplicationBoundaryValidation:
+    """Finding 2: the receiving implementation is the security boundary.
+    Malformed canonical artifacts, constructed directly with the low-level
+    encoder to bypass convenience validation, must refuse without touching
+    authoritative state."""
+
+    def raw_event(self, h, overrides):
+        from mandata.experimental.artifacts import encode_artifact
+        from mandata.experimental.registryschemas import EVENT_SCHEMA
+
+        sk = SigningKey.generate()
+        reg = h.registration("agent-raw", "agent-presentation", "agent-class", sk)
+        base = {
+            "trust_domain": DOMAIN, "event_type": "first-registration", "event_id": "ev-raw",
+            "registration": reg, "retires_predecessor": False, "genesis_config_hash": None,
+            "expected_position": h.store.head_position(),
+        }
+        base.update(overrides)
+        return encode_artifact(EVENT_SCHEMA, base), reg, sk
+
+    def test_unknown_event_type_refused_at_application(self, h):
+        ev, _, sk = self.raw_event(h, {"event_type": "coup"})
+        control = h.sign(sk, PURPOSE_CONTROL, ev, "agent-raw", 1)
+        regproof = h.sign(h.registrar_sk, PURPOSE_AUTHORIZATION, ev, "registrar-1", 1)
+        head_before = h.store.head_position()
+        h.tick(1)
+        with pytest.raises(RegistryError):
+            apply_registration_event(h.store, ev, control, regproof, None, h.clock)
+        assert h.store.head_position() == head_before
+
+    def test_inconsistent_predecessor_relationship_refused(self, h):
+        # registration claims rotation continuity but the event says first-registration
+        sk = SigningKey.generate()
+        reg = h.registration("agent-raw", "agent-presentation", "agent-class", sk, kv=1,
+                             pred="agent-raw:0", rel="rotation")
+        from mandata.experimental.artifacts import encode_artifact
+        from mandata.experimental.registryschemas import EVENT_SCHEMA
+        ev = encode_artifact(EVENT_SCHEMA, {
+            "trust_domain": DOMAIN, "event_type": "first-registration", "event_id": "ev-raw2",
+            "registration": reg, "retires_predecessor": False, "genesis_config_hash": None,
+            "expected_position": h.store.head_position(),
+        })
+        head_before = h.store.head_position()
+        h.tick(1)
+        with pytest.raises(RegistryError):
+            apply_registration_event(h.store, ev, b"\x00" * 100, b"\x00" * 100, None, h.clock)
+        assert h.store.head_position() == head_before
+
+    def test_unknown_act_type_refused_at_application(self, h):
+        from mandata.experimental.artifacts import encode_artifact
+        from mandata.experimental.registryschemas import ACT_SCHEMA
+
+        h.setup_agent()
+        act_bytes = encode_artifact(ACT_SCHEMA, {
+            "trust_domain": DOMAIN, "act": "excommunicate", "act_id": "act-bogus",
+            "identity": "agent-7", "key_version": None, "expected_position": h.store.head_position(),
+        })
+        proof = h.sign(h.revoker_sk, "revocation-act", act_bytes, "revoker-1", 1)
+        head_before = h.store.head_position()
+        h.tick(1)
+        with pytest.raises(RevocationError):
+            apply_act(h.store, act_bytes, proof, h.clock)
+        assert h.store.head_position() == head_before
+
+    def test_act_with_wrong_target_shape_refused(self, h):
+        from mandata.experimental.artifacts import encode_artifact
+        from mandata.experimental.registryschemas import ACT_SCHEMA
+
+        h.setup_agent()
+        # identity-suspension carrying a key version: shape violation
+        act_bytes = encode_artifact(ACT_SCHEMA, {
+            "trust_domain": DOMAIN, "act": "identity-suspension", "act_id": "act-shape",
+            "identity": "agent-7", "key_version": 1, "expected_position": h.store.head_position(),
+        })
+        head_before = h.store.head_position()
+        h.tick(1)
+        with pytest.raises(RevocationError):
+            apply_act(h.store, act_bytes, b"\x00" * 100, h.clock)
+        assert h.store.head_position() == head_before
+
+    def test_negative_or_missing_signed_position_refused(self, h):
+        ev, _, _ = self.raw_event(h, {"expected_position": -1})
+        head_before = h.store.head_position()
+        with pytest.raises(RegistryError):
+            apply_registration_event(h.store, ev, b"\x00" * 100, b"\x00" * 100, None, h.clock)
+        assert h.store.head_position() == head_before
+
+
+class TestSignedPredecessorBinding:
+    """Finding 3, the central architectural correction: authority-changing
+    artifacts are cryptographically bound to their intended predecessor
+    state. A stale artifact requires fresh authorization."""
+
+    def test_stale_reinstatement_cannot_clear_later_suspension(self, h):
+        """The exact scenario from the review: reinstatement signed against
+        position 10 must not apply against position 13."""
+        h.setup_agent()
+        h.setup_revoker()
+        # position N: identity suspended
+        r, _ = h.act("identity-suspension", "agent-7", h.revoker_sk, "revoker-1", 1)
+        assert r.committed
+        # reinstatement artifact signed against the CURRENT head but never submitted
+        stale_pos = h.store.head_position()
+        stale_act = encode_act(DOMAIN, "reinstatement", "act-stale-reinstate", "agent-7", None, stale_pos)
+        stale_proof = h.sign(h.revoker_sk, "revocation-act", stale_act, "revoker-1", 1)
+        # the identity is reinstated through another authorized act
+        r, _ = h.act("reinstatement", "agent-7", h.revoker_sk, "revoker-1", 1)
+        assert r.committed
+        # and suspended again
+        r, _ = h.act("identity-suspension", "agent-7", h.revoker_sk, "revoker-1", 1)
+        assert r.committed
+        # the original unused artifact arrives now: it must refuse, because the
+        # state it was authorized against no longer exists
+        head_before = h.store.head_position()
+        h.tick(1)
+        r = apply_act(h.store, stale_act, stale_proof, h.clock)
+        assert not r.committed and r.reason == "position_conflict"
+        assert h.store.head_position() == head_before
+        # and the identity is still suspended: the stale artifact cleared nothing
+        assert observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock).state == "suspended"
+
+    def test_currently_signed_reinstatement_applies(self, h):
+        """Positive control: an act signed against the actual head commits."""
+        h.setup_agent()
+        h.setup_revoker()
+        h.act("identity-suspension", "agent-7", h.revoker_sk, "revoker-1", 1)
+        r, _ = h.act("reinstatement", "agent-7", h.revoker_sk, "revoker-1", 1)
+        assert r.committed
+        assert observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock).state == "active"
+
+    def test_stale_registration_event_refuses(self, h):
+        """The same binding applies to registration ceremonies: a rotation
+        authorized against one head cannot apply after anything else commits."""
+        h.setup_agent()
+        pos = h.store.head_position()
+        sk2 = SigningKey.generate()
+        reg = h.registration("agent-7", "agent-presentation", "agent-class", sk2, kv=2,
+                             pred="agent-7:1", rel="rotation")
+        ev = h.event("rotation", "ev-stale-rotation", reg, True, position=pos)
+        control = h.sign(sk2, PURPOSE_CONTROL, ev, "agent-7", 2)
+        regproof = h.sign(h.registrar_sk, PURPOSE_AUTHORIZATION, ev, "registrar-1", 1)
+        cont = h.sign(h.keys["agent-7"], PURPOSE_CONTINUITY, ev, "agent-7", 1)
+        # something unrelated commits first, moving the head
+        h.setup_revoker()
+        h.tick(1)
+        r = apply_registration_event(h.store, ev, control, regproof, cont, h.clock)
+        assert not r.committed and r.reason == "position_conflict"
+
+    def test_redelivery_remains_idempotent_despite_stale_position(self, h):
+        """The position binding never breaks legitimate redelivery: an act
+        already applied re-presented byte-identically is idempotent even
+        though its signed position is now in the past."""
+        h.setup_agent()
+        h.setup_revoker()
+        r1, act_bytes = h.act("identity-suspension", "agent-7", h.revoker_sk, "revoker-1", 1)
+        assert r1.committed
+        proof = h.sign(h.revoker_sk, "revocation-act", act_bytes, "revoker-1", 1)
+        h.tick(1)
+        r2 = apply_act(h.store, act_bytes, proof, h.clock)
+        assert r2.committed and r2.reason == "idempotent_redelivery"
+
+
+class TestTimeDiscipline:
+    """Finding 5: strict validation at every time-consuming boundary."""
+
+    @pytest.mark.parametrize("bad", [True, False, -1, 1.5, float("nan"), float("inf"), float("-inf"), "now", None, 2**63])
+    def test_transact_rejects_non_integer_times(self, bad):
+        store = AuthoritativeStore()
+        with pytest.raises((StoreError, TypeError)):
+            store.transact(0, "ev", b"x", "registration-event", bad, lambda h: None)
+
+    @pytest.mark.parametrize("bad", [True, -1, 1.5, float("nan"), float("inf")])
+    def test_check_clock_rejects_invalid_times(self, bad):
+        store = AuthoritativeStore()
+        with pytest.raises(StoreError):
+            store.check_clock(bad)
+
+    def test_events_to_rejects_negative_and_future_positions(self, h):
+        with pytest.raises(StoreError):
+            h.store.events_to(-1)
+        with pytest.raises(StoreError):
+            h.store.events_to(h.store.head_position() + 1)
+        with pytest.raises(StoreError):
+            h.store.events_to(1.5)
+        with pytest.raises(StoreError):
+            h.store.events_to(True)
+
+    def test_max_representable_time_accepted(self):
+        store = AuthoritativeStore()
+        store.check_clock(2**63 - 1)  # boundary value is valid
+
+    def test_atomic_observation_captures_consistent_head(self, h):
+        """observe_effectiveness binds time and history in one capture: the
+        head position in the observation is exactly the head of the history
+        the state was folded from."""
+        h.setup_agent()
+        obs = observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock)
+        assert obs.head_position == h.store.head_position()
+        assert obs.observed_at_ms == h.clock
+        assert obs.trust_domain == DOMAIN and obs.identity == "agent-7" and obs.key_version == 1
+
+    def test_concurrent_observations_never_interleave_half_captures(self, h):
+        import threading
+
+        h.setup_agent()
+        h.setup_revoker()
+        errors = []
+
+        def observer():
+            try:
+                for _ in range(50):
+                    obs = observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock)
+                    # invariant: the observed head never exceeds the store's actual head
+                    assert obs.head_position <= h.store.head_position()
+            except Exception as exc:  # noqa: BLE001 - collected for assertion
+                errors.append(exc)
+
+        threads = [threading.Thread(target=observer) for _ in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert not errors
+
+
+class TestDomainPinningAndEvidence:
+    """Finding 6: single-domain stores refuse foreign events, and every
+    committed event retains the cryptographic proofs that authorized it."""
+
+    def test_foreign_domain_registration_refused(self, h):
+        sk = SigningKey.generate()
+        reg = encode_registration(
+            identity="foreign-agent", trust_domain="other-domain", external_reference=None,
+            identity_class="agent-class", role="agent-presentation", signature_profile=PROFILE_ED25519,
+            ed25519_public_key=bytes(sk.verify_key), mldsa87_public_key=None,
+            custody_claim="c", key_version=1, valid_from_ms=NOW, valid_until_ms=NOW + WINDOW,
+            predecessor="", predecessor_relationship="none",
+        )
+        ev = encode_event("other-domain", "first-registration", "ev-foreign", reg, False, h.store.head_position())
+        control = h.sign(sk, PURPOSE_CONTROL, ev, "foreign-agent", 1)
+        regproof = h.sign(h.registrar_sk, PURPOSE_AUTHORIZATION, ev, "registrar-1", 1)
+        h.tick(1)
+        r = apply_registration_event(h.store, ev, control, regproof, None, h.clock)
+        assert not r.committed and r.reason == "domain_violation"
+
+    def test_foreign_domain_act_refused(self, h):
+        h.setup_agent()
+        h.setup_revoker()
+        act_bytes = encode_act("other-domain", "identity-suspension", "act-foreign", "agent-7", None,
+                               h.store.head_position())
+        proof = h.sign(h.revoker_sk, "revocation-act", act_bytes, "revoker-1", 1)
+        h.tick(1)
+        r = apply_act(h.store, act_bytes, proof, h.clock)
+        assert not r.committed and r.reason == "domain_violation"
+
+    def test_registration_proofs_retained_with_event(self, h):
+        h.setup_agent()
+        events = h.store.events_to()
+        agent_event = [e for e in events if b"agent-7" in e.event_bytes and e.kind == "registration-event"][-1]
+        assert "control" in agent_event.proofs
+        assert "registrar_authorization" in agent_event.proofs
+        assert agent_event.proofs["control"]  # non-empty retained bytes
+        assert agent_event.applied_at_ms >= NOW
+
+    def test_rotation_retains_continuity_proof(self, h):
+        h.setup_agent()
+        sk2 = SigningKey.generate()
+        r, _, _ = h.register("agent-7", "agent-presentation", "agent-class", sk=sk2, kv=2,
+                             pred="agent-7:1", rel="rotation", etype="rotation", continuity_key=h.keys["agent-7"])
+        assert r.committed
+        events = h.store.events_to()
+        rotation = [e for e in events if e.kind == "registration-event"][-1]
+        assert rotation.proofs["continuity"] is not None
+
+    def test_act_proofs_retained_with_event(self, h):
+        h.setup_agent()
+        h.setup_revoker()
+        r, _ = h.act("identity-suspension", "agent-7", h.revoker_sk, "revoker-1", 1)
+        assert r.committed
+        events = h.store.events_to()
+        act_event = [e for e in events if e.kind == "effectiveness-act"][-1]
+        assert act_event.proofs["act_authorization"]
+
+    def test_genesis_proofs_retained(self, h):
+        events = h.store.events_to()
+        genesis = events[0]
+        assert genesis.proofs["control"] and genesis.proofs["genesis_authorization"]
+
+    def test_retained_proofs_are_immutable_and_copied(self, h):
+        h.setup_agent()
+        events = h.store.events_to()
+        ev = events[-1]
+        with pytest.raises(TypeError):
+            ev.proofs["control"] = b"forged"

@@ -18,12 +18,17 @@ identity never has the attacker's key consulted: verification runs against
 the victim's registered key and fails. For hybrid profiles the keyset is
 the exact registered Ed25519 plus ML-DSA-87 pair.
 
-Registration events require proof of control AND independent registrar
-authorization, inside the store's atomic transaction: the registrar's own
-registration existence, role, effectiveness and non-self-grant are
-evaluated against the same authoritative position the mutation commits
-against. There is no path in which a registrar writes authority it does
-not currently hold.
+The encoder is not the security boundary. The receiving implementation is:
+every semantic invariant enforced at encode time is enforced again,
+independently, at the application boundary, because artifacts arrive from
+other implementations and other trust domains' tooling. Convenience
+encoders exist to produce well-formed artifacts, not to define what is
+admissible.
+
+Registration events bind their intended predecessor state by signature:
+expected_position is inside the signed canonical content, and application
+passes exactly that signed value to the store's compare-and-claim. An
+artifact authorized against one head cannot apply against another.
 """
 
 from __future__ import annotations
@@ -61,6 +66,10 @@ MLDSA87_PUBLIC_KEY_BYTES = 2592
 PURPOSE_CONTROL = "registration-control"
 PURPOSE_AUTHORIZATION = "registration-authorization"
 PURPOSE_CONTINUITY = "registration-continuity"
+
+# Proof roles under which detached signatures are retained in the store's
+# evidence record for each committed event.
+PROOF_ROLES = ("control", "registrar_authorization", "continuity", "genesis_authorization")
 
 
 class RegistryError(ValueError):
@@ -102,45 +111,74 @@ def _validate_registration_fields(fields: dict) -> None:
         raise RegistryError("unknown predecessor relationship")
 
 
+def _validate_event_semantics(efields: dict, rfields: dict) -> None:
+    """The complete semantic validation of a registration event, shared by
+    the encoder, the application boundary and the genesis path. Everything
+    here is a static property of the artifact pair, independent of state:
+    closed vocabularies, structural exactness, per-ceremony predecessor
+    relationship consistency, retirement policy and the signed predecessor
+    position. Anything state-dependent lives in the transaction authorize
+    callback, never here."""
+    event_type = efields.get("event_type")
+    if event_type not in EVENT_TYPES:
+        raise RegistryError("unknown registration event type")
+    if not isinstance(efields.get("event_id"), str) or not efields["event_id"]:
+        raise RegistryError("events require a non-empty unique event identity")
+    pos = efields.get("expected_position")
+    if isinstance(pos, bool) or not isinstance(pos, int) or pos < 0:
+        raise RegistryError("expected position must be a non-negative integer inside signed content")
+    if efields.get("trust_domain") != rfields.get("trust_domain"):
+        raise RegistryError("event and registration domains differ: domain binding must be unambiguous")
+    commitment = efields.get("genesis_config_hash")
+    if commitment is not None and len(commitment) != 32:
+        raise RegistryError("a genesis config commitment is exactly the sha256 of the configuration excerpt")
+    # Retirement policy, mandatory and atomic in both continuity ceremonies.
+    retires = efields.get("retires_predecessor")
+    if event_type in ("rotation", "replacement") and not retires:
+        raise RegistryError(
+            "continuity ceremonies must retire the predecessor atomically: overlapping key authority is not a stage 1 option"
+        )
+    if event_type in ("first-registration", "succession-registration") and retires:
+        raise RegistryError("first and succession registrations have no predecessor to retire")
+    # Predecessor relationship consistency with the ceremony type.
+    rel = rfields.get("predecessor_relationship")
+    expected_rel = {
+        "first-registration": "none",
+        "rotation": "rotation",
+        "replacement": "replacement",
+        "succession-registration": "succession",
+    }[event_type]
+    if rel != expected_rel:
+        raise RegistryError("predecessor relationship inconsistent with the ceremony type")
+    if event_type in ("first-registration",) and rfields.get("predecessor") != "":
+        raise RegistryError("first registrations have no predecessor")
+    if event_type in ("rotation", "replacement", "succession-registration") and not rfields.get("predecessor"):
+        raise RegistryError("continuity and succession ceremonies require an exact predecessor reference")
+
+
 def encode_event(
     trust_domain: str,
     event_type: str,
     event_id: str,
     registration_bytes: bytes,
     retires_predecessor: bool,
+    expected_position: int,
     genesis_config_hash: bytes | None = None,
 ) -> bytes:
-    if event_type not in EVENT_TYPES:
-        raise RegistryError("unknown registration event type")
-    if genesis_config_hash is not None and len(genesis_config_hash) != 32:
-        raise RegistryError("a genesis config commitment is exactly the sha256 of the configuration excerpt")
-    _validate_retirement_flag(event_type, retires_predecessor)
-    return encode_artifact(
-        EVENT_SCHEMA,
-        {
-            "trust_domain": trust_domain,
-            "event_type": event_type,
-            "event_id": event_id,
-            "registration": bytes(registration_bytes),
-            "retires_predecessor": bool(retires_predecessor),
-            "genesis_config_hash": genesis_config_hash,
-        },
-    )
-
-
-def _validate_retirement_flag(event_type: str, retires_predecessor: bool) -> None:
-    """Stage 1 key-overlap policy is deliberately narrow: one keyset
-    supersedes the previous keyset for the role. Rotation and replacement
-    therefore REQUIRE atomic explicit retirement of the predecessor, and
-    first or succession registrations must not carry retirement at all.
-    Overlapping validity may exist as a future independently authorized
-    policy; it is not an unrestricted ceremony option."""
-    if event_type in ("rotation", "replacement") and not retires_predecessor:
-        raise RegistryError(
-            "continuity ceremonies must retire the predecessor atomically: overlapping key authority is not a stage 1 option"
-        )
-    if event_type in ("first-registration", "succession-registration") and retires_predecessor:
-        raise RegistryError("first and succession registrations have no predecessor to retire")
+    if not isinstance(registration_bytes, bytes):
+        raise TypeError("registration must be canonical bytes")
+    _rschema, rfields = decode_artifact(registration_bytes, _REGISTRIES)
+    candidate = {
+        "trust_domain": trust_domain,
+        "event_type": event_type,
+        "event_id": event_id,
+        "registration": bytes(registration_bytes),
+        "retires_predecessor": bool(retires_predecessor),
+        "genesis_config_hash": genesis_config_hash,
+        "expected_position": expected_position,
+    }
+    _validate_event_semantics(candidate, rfields)
+    return encode_artifact(EVENT_SCHEMA, candidate)
 
 
 def inspect_hints(artifact_bytes: bytes) -> dict:
@@ -281,6 +319,24 @@ def _verify_proof_against_keyset(reg_fields: dict, artifact_bytes: bytes, payloa
     return decision.valid
 
 
+def _decode_event(event_bytes: bytes):
+    """Strict structural decode plus the complete static semantic validation.
+    This is the receiving boundary: artifacts arriving here may come from
+    any implementation, so nothing the convenience encoder checks is trusted
+    to have happened."""
+    if not isinstance(event_bytes, bytes):
+        raise TypeError("event bytes must be bytes")
+    eschema, efields = decode_artifact(event_bytes, _REGISTRIES)
+    if eschema != EVENT_SCHEMA:
+        raise RegistryError("not a registration-event of the supported version")
+    rschema, rfields = decode_artifact(bytes(efields["registration"]), _REGISTRIES)
+    if rschema != REGISTRATION_SCHEMA:
+        raise RegistryError("event carries no valid identity-registration")
+    _validate_registration_fields(rfields)
+    _validate_event_semantics(efields, rfields)
+    return efields, rfields
+
+
 def apply_registration_event(
     store: AuthoritativeStore,
     event_bytes: bytes,
@@ -293,28 +349,26 @@ def apply_registration_event(
     inside the store transaction against the same authoritative position
     the mutation commits against: authorization and mutation are one act.
 
+    The position the mutation claims is the artifact's own signed
+    expected_position, never a convenience read of the current head: the
+    registrar authorized this ceremony against a specific predecessor state,
+    and it applies against exactly that state or not at all.
+
     Returns the store's TransactResult, whose reason is machine-readable:
     committed, idempotent_redelivery, or the specific refusal."""
-    if not isinstance(event_bytes, bytes):
-        raise TypeError("event bytes must be bytes")
-    eschema, efields = decode_artifact(event_bytes, _REGISTRIES)
-    if eschema != EVENT_SCHEMA:
-        raise RegistryError("not a registration-event of the supported version")
-    rschema, rfields = decode_artifact(bytes(efields["registration"]), _REGISTRIES)
-    if rschema != REGISTRATION_SCHEMA:
-        raise RegistryError("event carries no valid identity-registration")
-    _validate_registration_fields(rfields)
-    if efields["trust_domain"] != rfields["trust_domain"]:
-        raise RegistryError("event and registration domains differ: domain binding must be unambiguous")
+    efields, rfields = _decode_event(event_bytes)
     if efields["genesis_config_hash"] is not None:
         raise RegistryError("config commitments belong to genesis events only: no other event may carry one")
-    _validate_retirement_flag(efields["event_type"], efields["retires_predecessor"])
 
     def authorize(history) -> str | None:
         fold = fold_events(history)
         identity = rfields["identity"]
         kv = rfields["key_version"]
         event_type = efields["event_type"]
+
+        # Single-domain store: the first committed event pins the domain.
+        if fold.domain is not None and efields["trust_domain"] != fold.domain:
+            return "domain_violation"
 
         # Eligibility matrix: an agent never acquires approval authority.
         if rfields["role"] not in CLASS_ROLE_MATRIX[rfields["identity_class"]]:
@@ -333,30 +387,34 @@ def apply_registration_event(
 
         # Version and predecessor exactness.
         latest = fold.latest_version(identity)
-        if event_type == "first-registration" or event_type == "succession-registration":
-            if latest is not None and event_type == "first-registration":
+        if event_type in ("first-registration", "succession-registration"):
+            # Both first registration and succession require a genuinely
+            # unused identity. Succession establishes a NEW identity with an
+            # auditable predecessor link; it never writes to an existing
+            # identity's history, because registrations are immutable and
+            # overwriting one would silently replace its class, role and
+            # reserved key material.
+            if latest is not None:
                 return "identity_already_registered"
             if kv != 1:
                 return "version_violation"
-            if rfields["predecessor_relationship"] == "none" and rfields["predecessor"] != "":
-                return "predecessor_violation"
             if event_type == "succession-registration":
-                if rfields["predecessor_relationship"] != "succession":
-                    return "predecessor_violation"
                 # The predecessor identity must exist and be revoked:
                 # succession never replaces a live identity.
                 pred_identity = rfields["predecessor"]
                 if pred_identity not in fold.identity_revoked:
                     return "succession_requires_revoked_predecessor"
         else:
-            # rotation and replacement continue existing history exactly.
+            # rotation and replacement continue existing history exactly,
+            # and a revoked identity admits neither: revocation is terminal,
+            # recovery is succession under a new identity, never continued
+            # ceremony under the revoked one.
+            if identity in fold.identity_revoked:
+                return "terminal_state_revoked"
             if latest is None or kv != latest + 1:
                 return "version_violation"
             expected_pred = f"{identity}:{latest}"
             if rfields["predecessor"] != expected_pred:
-                return "predecessor_violation"
-            expected_rel = "rotation" if event_type == "rotation" else "replacement"
-            if rfields["predecessor_relationship"] != expected_rel:
                 return "predecessor_violation"
             # The predecessor identity's class is immutable: continuity
             # events cannot change what the identity is.
@@ -370,10 +428,10 @@ def apply_registration_event(
         if not _verify_proof_against_keyset(rfields, control_proof, event_bytes, PURPOSE_CONTROL):
             return "control_proof_invalid"
 
-        # Continuity proof for rotation: prior key, not revoked, currently
-        # within its validity window. A failed rotation REJECTS here: it
-        # never downgrades to replacement, because replacement is a
-        # different authority-bearing ceremony.
+        # Continuity proof for rotation: the predecessor must be currently
+        # effective, not merely mathematically valid. A failed rotation
+        # REJECTS here: it never downgrades to replacement, because
+        # replacement is a different authority-bearing ceremony.
         if event_type == "rotation":
             if continuity_proof is None:
                 return "continuity_proof_required"
@@ -381,10 +439,6 @@ def apply_registration_event(
             pred_state = effectiveness(fold, identity, latest, now_ms)
             if pred_state == "revoked":
                 return "continuity_from_revoked_key"
-            # Continuity is an authority-bearing ceremony: the predecessor
-            # must be currently effective, not merely mathematically valid.
-            # Suspended, expired, retired and not-yet-valid predecessors all
-            # refuse; replacement is the recovery ceremony for those cases.
             if pred_state != "active":
                 return "continuity_predecessor_not_effective"
             pred_fields = {
@@ -410,12 +464,17 @@ def apply_registration_event(
         return None
 
     return store.transact(
-        store.head_position(),
+        efields["expected_position"],
         efields["event_id"],
         event_bytes,
         "registration-event",
         now_ms,
         authorize,
+        proofs={
+            "control": control_proof,
+            "registrar_authorization": registrar_proof,
+            "continuity": continuity_proof,
+        },
     )
 
 
@@ -459,32 +518,60 @@ def _verify_registrar(fold, registrar_proof, event_bytes, domain, now_ms, subjec
     return decision.valid
 
 
+@dataclasses.dataclass(frozen=True)
+class TrustedGenesisConfiguration:
+    """The independently trusted deployment configuration boundary for
+    bootstrap: the configuration excerpt bytes the genesis event must
+    commit to, the genesis verification key fixed by deployment, and the
+    bootstrap signature profile the deployment requires. The three form
+    one boundary because splitting them invites substitution of one
+    element under cover of another. Frozen at construction; the excerpt
+    and key are copied defensively."""
+
+    config_bytes: bytes
+    genesis_verify_key: bytes
+    bootstrap_profile: str
+
+    def __post_init__(self):
+        object.__setattr__(self, "config_bytes", bytes(self.config_bytes))
+        object.__setattr__(self, "genesis_verify_key", bytes(self.genesis_verify_key))
+        if len(self.genesis_verify_key) != ED25519_PUBLIC_KEY_BYTES:
+            raise RegistryError("the genesis verification key must be exactly 32 bytes")
+        if self.bootstrap_profile not in PROFILES:
+            raise RegistryError("bootstrap profile must be one of the closed profile vocabulary")
+
+
 def initialize_genesis(
     store: AuthoritativeStore,
-    genesis_config_bytes: bytes,
+    genesis_config: TrustedGenesisConfiguration,
     event_bytes: bytes,
     control_proof: bytes,
     genesis_proof: bytes,
-    genesis_verify_key: bytes,
     now_ms: int,
 ) -> object:
     """Establish the first registrar of a trust domain. The genesis event's
     authorization chain terminates outside the registry: it verifies
-    against the independently trusted genesis key fixed by deployment
-    configuration, and the deployment binds the configuration by making
-    genesis_config_bytes the attested excerpt. The event must be a
-    first-registration of a principal-class registrar at key version 1,
-    and it is the ONLY event the registry accepts without registrar-role
-    authorization. Everything about it is visible: evidence consumers can
-    recompute exactly what the deployment authorized."""
-    eschema, efields = decode_artifact(event_bytes, _REGISTRIES)
-    if eschema != EVENT_SCHEMA or efields["event_type"] != "first-registration":
+    against the independently trusted genesis configuration, and the event
+    must record the sha256 commitment of the exact configuration excerpt.
+    The deployment's required bootstrap profile is enforced explicitly: a
+    hybrid-required deployment receives an explicit refusal here rather
+    than a silent classical fallback, because this implementation's
+    genesis verification is classical-only."""
+    if not isinstance(genesis_config, TrustedGenesisConfiguration):
+        raise TypeError("genesis requires the trusted deployment configuration boundary")
+    if genesis_config.bootstrap_profile != PROFILE_ED25519:
+        raise RegistryError(
+            "this implementation supports classical-only genesis bootstrap; "
+            "a hybrid-required deployment must refuse explicitly rather than fall back silently"
+        )
+    efields, rfields = _decode_event(event_bytes)
+    if efields["event_type"] != "first-registration":
         raise RegistryError("genesis must be a first-registration event")
-    _, rfields = decode_artifact(bytes(efields["registration"]), _REGISTRIES)
-    _validate_registration_fields(rfields)
     if rfields["role"] != "registrar" or rfields["identity_class"] != "principal-class" or rfields["key_version"] != 1:
         raise RegistryError("genesis must register a principal-class registrar at key version 1")
-    commitment = hashlib.sha256(bytes(genesis_config_bytes)).digest()
+    if efields["expected_position"] != 0:
+        raise RegistryError("genesis commits against the empty store: expected position must be exactly 0")
+    commitment = hashlib.sha256(bytes(genesis_config.config_bytes)).digest()
     if efields["genesis_config_hash"] != commitment:
         raise RegistryError(
             "genesis event does not commit to this deployment's configuration: the event must "
@@ -497,7 +584,7 @@ def initialize_genesis(
         if not _verify_proof_against_keyset(rfields, control_proof, event_bytes, PURPOSE_CONTROL):
             return "control_proof_invalid"
         decision = verify_payload(
-            VerifyKey(genesis_verify_key),
+            VerifyKey(genesis_config.genesis_verify_key),
             genesis_proof,
             PROFILE_ED25519,
             PURPOSE_AUTHORIZATION,
@@ -507,4 +594,15 @@ def initialize_genesis(
             return "genesis_proof_invalid"
         return None
 
-    return store.transact(0, efields["event_id"], event_bytes, "registration-event", now_ms, authorize)
+    return store.transact(
+        efields["expected_position"],
+        efields["event_id"],
+        event_bytes,
+        "registration-event",
+        now_ms,
+        authorize,
+        proofs={
+            "control": control_proof,
+            "genesis_authorization": genesis_proof,
+        },
+    )

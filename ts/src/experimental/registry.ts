@@ -1,13 +1,15 @@
 /**
- * P4: trust and registration registry (EXPERIMENTAL). Mirrors the Python
- * module exactly; see it for the full contract narrative.
+ * P4: trust and registration registry (EXPERIMENTAL).
+ * Mirrors the Python module exactly; see it for the contract narrative.
  *
- * The corrected pipeline: inspect untrusted hints, resolve the registered
- * keyset, verify against ONLY that keyset. Presenter-supplied key material
- * is never consulted.
+ * The encoder is not the security boundary. The receiving implementation
+ * is: every semantic invariant enforced at encode time is enforced again,
+ * independently, at the application boundary. Registration events bind
+ * their intended predecessor state by signature through expected_position.
  */
 
 import { createHash } from "node:crypto";
+
 import { ArtifactError, decodeArtifact, encodeArtifact } from "./artifacts";
 import {
   CLASS_ROLE_MATRIX,
@@ -17,9 +19,11 @@ import {
   REGISTRATION_SCHEMA,
   registryArtifactRegistry,
 } from "./registryschemas";
-import { ARTIFACT_SCHEMA, PROFILE_ED25519, PROFILE_HYBRID, verifyPayload } from "./signatures";
-import type { AuthoritativeStore } from "./store";
-import { effectiveness, foldEvents, foldRegistration, latestVersion, type RegistrationFacts } from "./trustfold";
+import { PROFILE_ED25519, PROFILE_HYBRID, verifyPayload } from "./signatures";
+import type { AuthoritativeStore, TransactResult } from "./store";
+import { effectiveness, foldEvents, foldRegistration, latestVersion } from "./trustfold";
+import type { RegistrationFacts } from "./trustfold";
+import { publicKeyHex, privateKeyFromSeedHex } from "../ed25519";
 
 const REGISTRIES = registryArtifactRegistry();
 
@@ -37,9 +41,29 @@ export class RegistryError extends Error {
   }
 }
 
-function validateRegistrationFields(fields: Record<string, unknown>): void {
-  const profile = fields.signature_profile as string;
-  if (!PROFILES.includes(profile)) {
+export interface RegFields {
+  identity: string;
+  trust_domain: string;
+  identity_class: string;
+  role: string;
+  signature_profile: string;
+  ed25519_public_key: Buffer;
+  mldsa87_public_key: Buffer | null;
+  key_version: number;
+  valid_from_ms: number;
+  valid_until_ms: number;
+  predecessor: string;
+  predecessor_relationship: string;
+}
+
+export function encodeRegistration(fields: Record<string, unknown>): Buffer {
+  validateRegistrationFields(fields);
+  return encodeArtifact(REGISTRATION_SCHEMA, fields as never);
+}
+
+export function validateRegistrationFields(fields: Record<string, unknown>): void {
+  const profile = fields.signature_profile;
+  if (!PROFILES.includes(profile as string)) {
     throw new RegistryError("registration signature profile must be one of the closed profile vocabulary");
   }
   const ed = fields.ed25519_public_key;
@@ -48,13 +72,13 @@ function validateRegistrationFields(fields: Record<string, unknown>): void {
     throw new RegistryError("ed25519 public key must be exactly 32 bytes");
   }
   if (profile === PROFILE_HYBRID) {
-    if (!Buffer.isBuffer(pq) || (pq as Buffer).length !== MLDSA87_PUBLIC_KEY_BYTES) {
+    if (!Buffer.isBuffer(pq) || pq.length !== MLDSA87_PUBLIC_KEY_BYTES) {
       throw new RegistryError("hybrid registrations require exactly 2592 bytes of ML-DSA-87 public key");
     }
   } else if (pq !== null) {
     throw new RegistryError("classical registrations forbid pq key material: composition is exact");
   }
-  if (!(fields.identity_class as string in CLASS_ROLE_MATRIX)) {
+  if (CLASS_ROLE_MATRIX[fields.identity_class as string] === undefined) {
     throw new RegistryError("identity class must be principal-class or agent-class");
   }
   const vf = fields.valid_from_ms as number;
@@ -66,30 +90,61 @@ function validateRegistrationFields(fields: Record<string, unknown>): void {
   if (!Number.isInteger(kv) || kv < 1) {
     throw new RegistryError("key version must be a positive integer");
   }
-  if (!["none", "rotation", "replacement", "succession"].includes(fields.predecessor_relationship as string)) {
+  const rel = fields.predecessor_relationship;
+  if (!["none", "rotation", "replacement", "succession"].includes(rel as string)) {
     throw new RegistryError("unknown predecessor relationship");
   }
 }
 
-export function encodeRegistration(fields: Record<string, unknown>): Buffer {
-  validateRegistrationFields(fields);
-  return encodeArtifact(REGISTRATION_SCHEMA, fields as never);
-}
-
-export function validateRetirementFlag(eventType: string, retiresPredecessor: boolean): void {
-  // Stage 1 key-overlap policy is deliberately narrow: one keyset supersedes
-  // the previous keyset for the role. Rotation and replacement therefore
-  // REQUIRE atomic explicit retirement of the predecessor, and first or
-  // succession registrations must not carry retirement at all. Overlapping
-  // validity may exist as a future independently authorized policy; it is
-  // not an unrestricted ceremony option.
-  if ((eventType === "rotation" || eventType === "replacement") && !retiresPredecessor) {
+export function validateEventSemantics(efields: Record<string, unknown>, rfields: Record<string, unknown>): void {
+  // The complete semantic validation of a registration event, shared by the
+  // encoder, the application boundary and the genesis path. Static
+  // properties only; anything state-dependent lives in the transaction.
+  const eventType = efields.event_type as string;
+  if (!EVENT_TYPES.includes(eventType)) {
+    throw new RegistryError("unknown registration event type");
+  }
+  if (typeof efields.event_id !== "string" || (efields.event_id as string).length === 0) {
+    throw new RegistryError("events require a non-empty unique event identity");
+  }
+  const pos = efields.expected_position;
+  if (!Number.isInteger(pos) || (pos as number) < 0) {
+    throw new RegistryError("expected position must be a non-negative integer inside signed content");
+  }
+  if (efields.trust_domain !== rfields.trust_domain) {
+    throw new RegistryError("event and registration domains differ: domain binding must be unambiguous");
+  }
+  const commitment = efields.genesis_config_hash;
+  if (commitment !== null && (commitment as Buffer).length !== 32) {
+    throw new RegistryError("a genesis config commitment is exactly the sha256 of the configuration excerpt");
+  }
+  const retires = efields.retires_predecessor === true;
+  if ((eventType === "rotation" || eventType === "replacement") && !retires) {
     throw new RegistryError(
       "continuity ceremonies must retire the predecessor atomically: overlapping key authority is not a stage 1 option",
     );
   }
-  if ((eventType === "first-registration" || eventType === "succession-registration") && retiresPredecessor) {
+  if ((eventType === "first-registration" || eventType === "succession-registration") && retires) {
     throw new RegistryError("first and succession registrations have no predecessor to retire");
+  }
+  const rel = rfields.predecessor_relationship as string;
+  const expectedRel = {
+    "first-registration": "none",
+    rotation: "rotation",
+    replacement: "replacement",
+    "succession-registration": "succession",
+  }[eventType] as string;
+  if (rel !== expectedRel) {
+    throw new RegistryError("predecessor relationship inconsistent with the ceremony type");
+  }
+  if (eventType === "first-registration" && rfields.predecessor !== "") {
+    throw new RegistryError("first registrations have no predecessor");
+  }
+  if (
+    (eventType === "rotation" || eventType === "replacement" || eventType === "succession-registration") &&
+    !(rfields.predecessor as string)
+  ) {
+    throw new RegistryError("continuity and succession ceremonies require an exact predecessor reference");
   }
 }
 
@@ -99,23 +154,24 @@ export function encodeEvent(
   eventId: string,
   registrationBytes: Buffer,
   retiresPredecessor: boolean,
+  expectedPosition: number,
   genesisConfigHash: Buffer | null = null,
 ): Buffer {
-  if (!EVENT_TYPES.includes(eventType)) {
-    throw new RegistryError("unknown registration event type");
+  if (!Buffer.isBuffer(registrationBytes)) {
+    throw new TypeError("registration must be canonical bytes");
   }
-  if (genesisConfigHash !== null && genesisConfigHash.length !== 32) {
-    throw new RegistryError("a genesis config commitment is exactly the sha256 of the configuration excerpt");
-  }
-  validateRetirementFlag(eventType, retiresPredecessor);
-  return encodeArtifact(EVENT_SCHEMA, {
+  const [, rf] = decodeArtifact(registrationBytes, REGISTRIES) as [unknown, Record<string, unknown>];
+  const candidate = {
     trust_domain: trustDomain,
     event_type: eventType,
     event_id: eventId,
     registration: Buffer.from(registrationBytes),
     retires_predecessor: retiresPredecessor,
     genesis_config_hash: genesisConfigHash,
-  } as never);
+    expected_position: expectedPosition,
+  };
+  validateEventSemantics(candidate as never, rf);
+  return encodeArtifact(EVENT_SCHEMA, candidate as never);
 }
 
 export interface Hints {
@@ -126,16 +182,39 @@ export interface Hints {
 }
 
 export function inspectHints(artifactBytes: Buffer): Hints {
-  const registry = registryArtifactRegistry();
+  // Everything returned is an UNTRUSTED lookup hint.
   const { ARTIFACT_SCHEMA } = require("./signatures") as typeof import("./signatures");
   const sigReg = new Map([["signature-artifact\x001", ARTIFACT_SCHEMA]]);
-  const [, fields] = decodeArtifact(artifactBytes, sigReg) as [unknown, Record<string, unknown>];
+  const [, fields] = decodeArtifact(artifactBytes, sigReg as never) as [unknown, Record<string, unknown>];
   return {
     signer: fields.signer as string,
     keyVersion: fields.key_version as number,
     purpose: fields.purpose as string,
     profile: fields.profile as string,
   };
+}
+
+export interface KeysetResolution {
+  found: boolean;
+  reason: string;
+  registration: RegistrationFacts | null;
+}
+
+export function resolveKeyset(
+  store: AuthoritativeStore,
+  trustDomain: string,
+  identity: string,
+  keyVersion: number,
+): KeysetResolution {
+  const fold = foldEvents(store.eventsTo());
+  const reg = foldRegistration(fold, identity, keyVersion);
+  if (reg === undefined) {
+    return { found: false, reason: "unregistered", registration: null };
+  }
+  if (reg.trustDomain !== trustDomain) {
+    return { found: false, reason: "domain_mismatch", registration: null };
+  }
+  return { found: true, reason: "resolved", registration: reg };
 }
 
 export interface VerifiedBinding {
@@ -147,55 +226,44 @@ export interface VerifiedBinding {
   identityClass?: string;
 }
 
-export function resolveKeyset(
-  store: AuthoritativeStore,
-  trustDomain: string,
-  identity: string,
-  keyVersion: number,
-): { found: boolean; reason: string; registration?: RegistrationFacts } {
-  const fold = foldEvents(store.eventsTo());
-  const reg = foldRegistration(fold, identity, keyVersion);
-  if (reg === undefined) return { found: false, reason: "unregistered" };
-  if (reg.trustDomain !== trustDomain) return { found: false, reason: "domain_mismatch" };
-  return { found: true, reason: "resolved", registration: reg };
-}
-
 export function verifyRegisteredSignature(
   store: AuthoritativeStore,
   artifactBytes: Buffer,
   payloadBytes: Buffer,
-  params: {
+  opts: {
     expectedTrustDomain: string;
     expectedProfile: string;
     expectedPurpose: string;
     requiredRole: string;
   },
 ): VerifiedBinding {
+  // The composed pipeline: inspect, resolve, verify. Presenter-supplied key
+  // material is never consulted.
   const hints = inspectHints(artifactBytes);
   const [, payloadFields] = decodeArtifact(payloadBytes, REGISTRIES) as [unknown, Record<string, unknown>];
-  if (payloadFields.trust_domain !== params.expectedTrustDomain) {
+  if (payloadFields.trust_domain !== opts.expectedTrustDomain) {
     return { valid: false, reason: "domain_mismatch" };
   }
-  if (hints.profile !== params.expectedProfile) {
+  if (hints.profile !== opts.expectedProfile) {
     return { valid: false, reason: "profile_mismatch" };
   }
-  const resolution = resolveKeyset(store, params.expectedTrustDomain, hints.signer, hints.keyVersion);
+  const resolution = resolveKeyset(store, opts.expectedTrustDomain, hints.signer, hints.keyVersion);
   if (!resolution.found) {
     return { valid: false, reason: resolution.reason };
   }
   const reg = resolution.registration as RegistrationFacts;
-  if (reg.role !== params.requiredRole) {
+  if (reg.role !== opts.requiredRole) {
     return { valid: false, reason: "role_mismatch" };
   }
-  if (reg.signatureProfile !== params.expectedProfile) {
+  if (reg.signatureProfile !== opts.expectedProfile) {
     return { valid: false, reason: "profile_mismatch" };
   }
-  const decision = verifyPayload(reg.ed25519PublicKey.toString("hex"), artifactBytes, {
-    expectedProfile: params.expectedProfile,
-    purpose: params.expectedPurpose,
+  const decision = verifyPayload(publicKeyHexFromBuffer(reg.ed25519PublicKey), artifactBytes, {
+    expectedProfile: opts.expectedProfile,
+    purpose: opts.expectedPurpose,
     payloadBytes,
     pqVerifyKeyHex:
-      params.expectedProfile === PROFILE_HYBRID && reg.mldsa87PublicKey !== null
+      opts.expectedProfile === PROFILE_HYBRID && reg.mldsa87PublicKey !== null
         ? reg.mldsa87PublicKey.toString("hex")
         : null,
   });
@@ -212,17 +280,14 @@ export function verifyRegisteredSignature(
   };
 }
 
-interface RegFields {
-  signature_profile: string;
-  ed25519_public_key: Buffer;
-  mldsa87_public_key: Buffer | null;
-  identity: string;
-  key_version: number;
-  [k: string]: unknown;
+function publicKeyHexFromBuffer(buf: Buffer): string {
+  return buf.toString("hex");
 }
 
+// --- registration ceremonies ---------------------------------------------------
+
 function verifyProofAgainstKeyset(
-  regFields: {
+  keyset: {
     signatureProfile: string;
     ed25519PublicKey: Buffer;
     mldsa87PublicKey: Buffer | null;
@@ -231,62 +296,27 @@ function verifyProofAgainstKeyset(
   payloadBytes: Buffer,
   purpose: string,
   expectedSigner: string,
-  expectedKv: number,
+  expectedKeyVersion: number,
 ): boolean {
-  const decision = verifyPayload(regFields.ed25519PublicKey.toString("hex"), artifactBytes, {
-    expectedProfile: regFields.signatureProfile,
+  // Proof-of-control and continuity verification: inherently self-referential
+  // proofs verify against the key material the ceremony itself declares.
+  // Proof of control establishes possession, never authority.
+  const decision = verifyPayload(keyset.ed25519PublicKey.toString("hex"), artifactBytes, {
+    expectedProfile: keyset.signatureProfile,
     purpose,
     payloadBytes,
     pqVerifyKeyHex:
-      regFields.signatureProfile === PROFILE_HYBRID && regFields.mldsa87PublicKey !== null
-        ? regFields.mldsa87PublicKey.toString("hex")
+      keyset.signatureProfile === PROFILE_HYBRID && keyset.mldsa87PublicKey !== null
+        ? keyset.mldsa87PublicKey.toString("hex")
         : null,
     expectedSigner,
-    expectedKeyVersion: expectedKv,
+    expectedKeyVersion,
   });
   return decision.valid;
 }
 
-function verifyRegistrar(
-  fold: ReturnType<typeof foldEvents>,
-  registrarProof: Buffer,
-  eventBytes: Buffer,
-  domain: string,
-  nowMs: number,
-  subjectFields: RegFields,
-): boolean {
-  let hints: Hints;
-  try {
-    hints = inspectHints(registrarProof);
-  } catch {
-    return false;
-  }
-  if (hints.signer === (subjectFields.identity as string)) return false;
-  const reg = foldRegistration(fold, hints.signer, hints.keyVersion);
-  if (reg === undefined || reg.trustDomain !== domain) return false;
-  if (reg.role !== "registrar") return false;
-  if (reg.identityClass !== "principal-class") return false;
-  if (reg.ed25519PublicKey.equals(Buffer.from(subjectFields.ed25519_public_key as Buffer))) return false;
-  const state = effectiveness(fold, reg.identity, reg.keyVersion, nowMs);
-  if (state !== "active") return false;
-  return verifyProofAgainstKeyset(
-    reg,
-    registrarProof,
-    eventBytes,
-    PURPOSE_AUTHORIZATION,
-    reg.identity,
-    reg.keyVersion,
-  );
-}
-
-export function applyRegistrationEvent(
-  store: AuthoritativeStore,
-  eventBytes: Buffer,
-  controlProof: Buffer,
-  registrarProof: Buffer,
-  continuityProof: Buffer | null,
-  nowMs: number,
-) {
+function decodeEvent(eventBytes: Buffer): [Record<string, unknown>, Record<string, unknown>] {
+  // Strict structural decode plus complete static semantic validation.
   if (!Buffer.isBuffer(eventBytes)) {
     throw new TypeError("event bytes must be a Buffer");
   }
@@ -302,66 +332,105 @@ export function applyRegistrationEvent(
     throw new RegistryError("event carries no valid identity-registration");
   }
   validateRegistrationFields(rf);
-  if (ef.trust_domain !== rf.trust_domain) {
-    throw new RegistryError("event and registration domains differ: domain binding must be unambiguous");
-  }
+  validateEventSemantics(ef, rf);
+  return [ef, rf];
+}
+
+export function applyRegistrationEvent(
+  store: AuthoritativeStore,
+  eventBytes: Buffer,
+  controlProof: Buffer,
+  registrarProof: Buffer,
+  continuityProof: Buffer | null,
+  nowMs: number,
+): TransactResult {
+  // Apply a registration event atomically. The position the mutation claims
+  // is the artifact's own signed expected_position, never a convenience read
+  // of the current head.
+  const [ef, rf] = decodeEvent(eventBytes);
   if (ef.genesis_config_hash !== null) {
     throw new RegistryError("config commitments belong to genesis events only: no other event may carry one");
   }
-  validateRetirementFlag(ef.event_type as string, ef.retires_predecessor as boolean);
   const rfields = rf as unknown as RegFields;
+  const identity = rfields.identity;
+  const kv = rfields.key_version;
+  const eventType = ef.event_type as string;
 
   const authorize = (history: readonly import("./store").AppliedEvent[]): string | null => {
     const fold = foldEvents(history);
-    const identity = rf.identity as string;
-    const kv = rf.key_version as number;
-    const eventType = ef.event_type as string;
 
-    if (!CLASS_ROLE_MATRIX[rf.identity_class as string].includes(rf.role as string)) {
+    // Single-domain store: the first committed event pins the domain.
+    if (fold.domain !== null && ef.trust_domain !== fold.domain) {
+      return "domain_violation";
+    }
+
+    // Eligibility matrix.
+    const matrixEntry = CLASS_ROLE_MATRIX[rfields.identity_class];
+    if (matrixEntry === undefined || !matrixEntry.includes(rfields.role)) {
       return "class_role_violation";
     }
+
+    // Key material is globally unique across every identity and role.
     for (const existing of fold.registrations.values()) {
-      if (existing.ed25519PublicKey.equals(Buffer.from(rf.ed25519_public_key as Buffer))) {
+      if (existing.ed25519PublicKey.equals(Buffer.from(rfields.ed25519_public_key))) {
         return "key_already_registered";
       }
       if (
-        rf.mldsa87_public_key !== null &&
+        rfields.mldsa87_public_key !== null &&
         existing.mldsa87PublicKey !== null &&
-        existing.mldsa87PublicKey.equals(Buffer.from(rf.mldsa87_public_key as Buffer))
+        existing.mldsa87PublicKey.equals(Buffer.from(rfields.mldsa87_public_key))
       ) {
         return "key_already_registered";
       }
     }
 
+    // Version and predecessor exactness.
     const latest = latestVersion(fold, identity);
     if (eventType === "first-registration" || eventType === "succession-registration") {
-      if (latest !== null && eventType === "first-registration") return "identity_already_registered";
-      if (kv !== 1) return "version_violation";
-      if (rf.predecessor_relationship === "none" && rf.predecessor !== "") return "predecessor_violation";
+      // Both first registration and succession require a genuinely unused
+      // identity: succession establishes a NEW identity, never writes to an
+      // existing identity's immutable history.
+      if (latest !== null) {
+        return "identity_already_registered";
+      }
+      if (kv !== 1) {
+        return "version_violation";
+      }
       if (eventType === "succession-registration") {
-        if (rf.predecessor_relationship !== "succession") return "predecessor_violation";
-        if (!fold.identityRevoked.has(rf.predecessor as string)) {
+        if (!fold.identityRevoked.has(rfields.predecessor)) {
           return "succession_requires_revoked_predecessor";
         }
       }
     } else {
-      if (latest === null || kv !== latest + 1) return "version_violation";
-      if (rf.predecessor !== `${identity}:${latest}`) return "predecessor_violation";
-      const expectedRel = eventType === "rotation" ? "rotation" : "replacement";
-      if (rf.predecessor_relationship !== expectedRel) return "predecessor_violation";
-      const predReg = foldRegistration(fold, identity, latest);
-      if (predReg === undefined) return "predecessor_violation";
-      if (predReg.identityClass !== rf.identity_class) return "class_mutation";
-      if (predReg.role !== rf.role) return "role_mutation";
+      // rotation and replacement continue existing history exactly, and a
+      // revoked identity admits neither: revocation is terminal.
+      if (fold.identityRevoked.has(identity)) {
+        return "terminal_state_revoked";
+      }
+      if (latest === null || kv !== latest + 1) {
+        return "version_violation";
+      }
+      const expectedPred = `${identity}:${latest}`;
+      if (rfields.predecessor !== expectedPred) {
+        return "predecessor_violation";
+      }
+      const predReg = foldRegistration(fold, identity, latest) as RegistrationFacts;
+      if (predReg.identityClass !== rfields.identity_class) {
+        return "class_mutation";
+      }
+      if (predReg.role !== rfields.role) {
+        return "role_mutation";
+      }
     }
 
+    // Proof of control of the new keyset, mandatory in every ceremony.
     if (
       !verifyProofAgainstKeyset(
         {
           signatureProfile: rfields.signature_profile,
           ed25519PublicKey: Buffer.from(rfields.ed25519_public_key),
           mldsa87PublicKey:
-            rfields.mldsa87_public_key === null ? null : Buffer.from(rfields.mldsa87_public_key as Buffer),
+            rfields.mldsa87_public_key === null ? null : Buffer.from(rfields.mldsa87_public_key),
         },
         controlProof,
         eventBytes,
@@ -373,73 +442,168 @@ export function applyRegistrationEvent(
       return "control_proof_invalid";
     }
 
+    // Continuity proof for rotation: the predecessor must be currently
+    // effective, not merely mathematically valid. A failed rotation REJECTS:
+    // it never downgrades to replacement.
     if (eventType === "rotation") {
-      if (continuityProof === null) return "continuity_proof_required";
-      const predReg = foldRegistration(fold, identity, latest as number);
-      if (predReg === undefined) return "predecessor_violation";
+      if (continuityProof === null) {
+        return "continuity_proof_required";
+      }
+      const predReg = foldRegistration(fold, identity, latest as number) as RegistrationFacts;
       const predState = effectiveness(fold, identity, latest as number, nowMs);
-      if (predState === "revoked") return "continuity_from_revoked_key";
-      // Continuity is an authority-bearing ceremony: the predecessor must be
-      // currently effective, not merely mathematically valid. Suspended,
-      // expired, retired and not-yet-valid predecessors all refuse;
-      // replacement is the recovery ceremony for those cases.
-      if (predState !== "active") return "continuity_predecessor_not_effective";
+      if (predState === "revoked") {
+        return "continuity_from_revoked_key";
+      }
+      if (predState !== "active") {
+        return "continuity_predecessor_not_effective";
+      }
       if (
-        !verifyProofAgainstKeyset(predReg, continuityProof, eventBytes, PURPOSE_CONTINUITY, identity, latest as number)
+        !verifyProofAgainstKeyset(
+          {
+            signatureProfile: predReg.signatureProfile,
+            ed25519PublicKey: predReg.ed25519PublicKey,
+            mldsa87PublicKey: predReg.mldsa87PublicKey,
+          },
+          continuityProof,
+          eventBytes,
+          PURPOSE_CONTINUITY,
+          identity,
+          latest as number,
+        )
       ) {
         return "continuity_proof_invalid";
       }
     }
 
-    let registrarHints: Hints;
+    // Registrar authorization through the full corrected pipeline.
+    let hints: Hints;
     try {
-      registrarHints = inspectHints(registrarProof);
+      hints = inspectHints(registrarProof);
     } catch {
       return "registrar_unauthorized";
     }
-    if (registrarHints.signer === identity) return "self_authorization";
+    if (hints.signer === identity) {
+      return "self_authorization";
+    }
     if (!verifyRegistrar(fold, registrarProof, eventBytes, ef.trust_domain as string, nowMs, rfields)) {
       return "registrar_unauthorized";
     }
     return null;
   };
 
-  return store.transact(
-    store.headPosition(),
-    ef.event_id as string,
-    eventBytes,
-    "registration-event",
-    nowMs,
-    authorize,
-  );
+  return store.transact(ef.expected_position as number, ef.event_id as string, eventBytes, "registration-event", nowMs, authorize, {
+    control: controlProof,
+    registrar_authorization: registrarProof,
+    continuity: continuityProof,
+  });
+}
+
+function verifyRegistrar(
+  fold: ReturnType<typeof foldEvents>,
+  registrarProof: Buffer,
+  eventBytes: Buffer,
+  domain: string,
+  nowMs: number,
+  subjectFields: RegFields,
+): boolean {
+  // The registrar must hold an active, correctly scoped registrar binding at
+  // the transaction's own position, never the subject of the registration.
+  let hints: Hints;
+  try {
+    hints = inspectHints(registrarProof);
+  } catch {
+    return false;
+  }
+  const reg = foldRegistration(fold, hints.signer, hints.keyVersion);
+  if (reg === undefined || reg.trustDomain !== domain) {
+    return false;
+  }
+  if (reg.role !== "registrar") {
+    return false;
+  }
+  if (reg.identityClass !== "principal-class") {
+    return false;
+  }
+  if (reg.ed25519PublicKey.equals(Buffer.from(subjectFields.ed25519_public_key))) {
+    return false;
+  }
+  const state = effectiveness(fold, reg.identity, reg.keyVersion, nowMs);
+  if (state !== "active") {
+    return false;
+  }
+  const decision = verifyPayload(reg.ed25519PublicKey.toString("hex"), registrarProof, {
+    expectedProfile: reg.signatureProfile,
+    purpose: PURPOSE_AUTHORIZATION,
+    payloadBytes: eventBytes,
+    pqVerifyKeyHex:
+      reg.signatureProfile === PROFILE_HYBRID && reg.mldsa87PublicKey !== null
+        ? reg.mldsa87PublicKey.toString("hex")
+        : null,
+    expectedSigner: reg.identity,
+    expectedKeyVersion: reg.keyVersion,
+  });
+  return decision.valid;
+}
+
+export interface TrustedGenesisConfiguration {
+  readonly configBytes: Buffer;
+  readonly genesisVerifyKey: Buffer;
+  readonly bootstrapProfile: string;
+}
+
+export function makeGenesisConfiguration(
+  configBytes: Buffer,
+  genesisVerifyKey: Buffer,
+  bootstrapProfile: string,
+): TrustedGenesisConfiguration {
+  // The independently trusted deployment configuration boundary for
+  // bootstrap, validated and copied defensively at construction.
+  if (!Buffer.isBuffer(genesisVerifyKey) || genesisVerifyKey.length !== ED25519_PUBLIC_KEY_BYTES) {
+    throw new RegistryError("the genesis verification key must be exactly 32 bytes");
+  }
+  if (!PROFILES.includes(bootstrapProfile)) {
+    throw new RegistryError("bootstrap profile must be one of the closed profile vocabulary");
+  }
+  return Object.freeze({
+    configBytes: Buffer.from(configBytes),
+    genesisVerifyKey: Buffer.from(genesisVerifyKey),
+    bootstrapProfile,
+  });
 }
 
 export function initializeGenesis(
   store: AuthoritativeStore,
-  genesisConfigBytes: Buffer,
+  genesisConfig: TrustedGenesisConfiguration,
   eventBytes: Buffer,
   controlProof: Buffer,
   genesisProof: Buffer,
-  genesisVerifyKeyHex: string,
   nowMs: number,
-) {
-  const [eschema, ef] = decodeArtifact(eventBytes, REGISTRIES) as [unknown, Record<string, unknown>];
-  if (eschema !== EVENT_SCHEMA || ef.event_type !== "first-registration") {
+): TransactResult {
+  // Establish the first registrar of a trust domain against the trusted
+  // configuration boundary. A hybrid-required deployment receives an
+  // explicit refusal, never a silent classical fallback.
+  if (genesisConfig.bootstrapProfile !== PROFILE_ED25519) {
+    throw new RegistryError(
+      "this implementation supports classical-only genesis bootstrap; " +
+        "a hybrid-required deployment must refuse explicitly rather than fall back silently",
+    );
+  }
+  const [ef, rf] = decodeEvent(eventBytes);
+  if (ef.event_type !== "first-registration") {
     throw new RegistryError("genesis must be a first-registration event");
   }
-  const [, rf] = decodeArtifact(Buffer.from(ef.registration as Buffer), REGISTRIES) as [
-    unknown,
-    Record<string, unknown>,
-  ];
-  validateRegistrationFields(rf);
   if (rf.role !== "registrar" || rf.identity_class !== "principal-class" || rf.key_version !== 1) {
     throw new RegistryError("genesis must register a principal-class registrar at key version 1");
   }
-  const commitment = createHash("sha256").update(Buffer.from(genesisConfigBytes)).digest();
+  if (ef.expected_position !== 0) {
+    throw new RegistryError("genesis commits against the empty store: expected position must be exactly 0");
+  }
+  const commitment = createHash("sha256").update(Buffer.from(genesisConfig.configBytes)).digest();
   const recorded = ef.genesis_config_hash;
   if (!Buffer.isBuffer(recorded) || !recorded.equals(commitment)) {
     throw new RegistryError(
-      "genesis event does not commit to this deployment's configuration: the event must record the sha256 of the exact configuration excerpt authorizing it",
+      "genesis event does not commit to this deployment's configuration: the event must " +
+        "record the sha256 of the exact configuration excerpt authorizing it",
     );
   }
 
@@ -461,7 +625,7 @@ export function initializeGenesis(
     ) {
       return "control_proof_invalid";
     }
-    const decision = verifyPayload(genesisVerifyKeyHex, genesisProof, {
+    const decision = verifyPayload(genesisConfig.genesisVerifyKey.toString("hex"), genesisProof, {
       expectedProfile: PROFILE_ED25519,
       purpose: PURPOSE_AUTHORIZATION,
       payloadBytes: eventBytes,
@@ -470,5 +634,8 @@ export function initializeGenesis(
     return null;
   };
 
-  return store.transact(0, ef.event_id as string, eventBytes, "registration-event", nowMs, authorize);
+  return store.transact(ef.expected_position as number, ef.event_id as string, eventBytes, "registration-event", nowMs, authorize, {
+    control: controlProof,
+    genesis_authorization: genesisProof,
+  });
 }

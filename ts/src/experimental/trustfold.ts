@@ -29,10 +29,15 @@ export interface RegistrationFacts {
 
 export interface TrustFold {
   position: number;
+  domain: string | null;
   registrations: Map<string, RegistrationFacts>;
   identityRevoked: Map<string, number>;
   identitySuspended: Map<string, number>;
   bindingRevoked: Map<string, number>;
+}
+
+export function bindingKey(identity: string, keyVersion: number): string {
+  return key(identity, keyVersion);
 }
 
 function key(identity: string, keyVersion: number): string {
@@ -58,6 +63,7 @@ export function foldEvents(events: readonly AppliedEvent[]): TrustFold {
   const identityRevoked = new Map<string, number>();
   const suspensionActs = new Map<string, number>();
   const bindingRevoked = new Map<string, number>();
+  let domain: string | null = null;
   const reg = registryArtifactRegistry();
 
   for (const event of events) {
@@ -68,6 +74,9 @@ export function foldEvents(events: readonly AppliedEvent[]): TrustFold {
       throw new ArtifactError("authoritative history contains undecodable event: corruption");
     }
     const f = fields;
+    if (domain === null) {
+      domain = f.trust_domain as string;
+    }
 
     if (schema === EVENT_SCHEMA) {
       const [, rf] = decodeArtifact(f.registration as Buffer, reg) as [unknown, Record<string, unknown>];
@@ -117,6 +126,7 @@ export function foldEvents(events: readonly AppliedEvent[]): TrustFold {
 
   return {
     position: events.length > 0 ? events[events.length - 1].position : 0,
+    domain,
     registrations,
     identityRevoked,
     identitySuspended: suspensionActs,

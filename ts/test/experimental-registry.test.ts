@@ -13,20 +13,22 @@ import {
   encodeEvent,
   encodeRegistration,
   initializeGenesis,
+  makeGenesisConfiguration,
   resolveKeyset,
   verifyRegisteredSignature,
 } from "../src/experimental/registry";
 import {
   applyAct,
   assessFreshness,
-  assessRequirement,
   effectivenessAt,
   encodeAct,
   eventStateAt,
   observeEffectiveness,
+  RevocationError,
+  TrustedFreshnessPolicy,
 } from "../src/experimental/revocation";
 import { encodeArtifact } from "../src/experimental/artifacts";
-import { EVENT_SCHEMA } from "../src/experimental/registryschemas";
+import { ACT_SCHEMA, EVENT_SCHEMA } from "../src/experimental/registryschemas";
 import { PROFILE_ED25519, signPayload } from "../src/experimental/signatures";
 import { privateKeyFromSeedHex, publicKeyHex } from "../src/ed25519";
 
@@ -104,18 +106,27 @@ class Harness {
     });
   }
 
-  event(etype: string, eid: string, regBytes: Buffer, retires = false): Buffer {
-    return encodeEvent(DOMAIN, etype, eid, regBytes, retires);
+  event(etype: string, eid: string, regBytes: Buffer, retires = false, position?: number, configHash?: Buffer): Buffer {
+    const pos = position ?? this.store.headPosition();
+    return encodeEvent(DOMAIN, etype, eid, regBytes, retires, pos, configHash ?? null);
+  }
+
+  genesisConfig() {
+    return makeGenesisConfiguration(
+      Buffer.from("config"),
+      Buffer.from(publicKeyHex(this.genesisSk), "hex"),
+      PROFILE_ED25519,
+    );
   }
 
   genesis(): void {
     const reg = this.registration("registrar-1", "registrar", "principal-class", this.registrarSk);
-    const ev = encodeEvent(
-      DOMAIN,
+    const ev = this.event(
       "first-registration",
       "ev-genesis",
       reg,
       false,
+      0,
       createHash("sha256").update(Buffer.from("config")).digest(),
     );
     const control = this.sign(this.registrarSk, PURPOSE_CONTROL, ev, "registrar-1", 1);
@@ -126,15 +137,7 @@ class Harness {
       keyVersion: 1,
       payloadBytes: ev,
     });
-    const r = initializeGenesis(
-      this.store,
-      Buffer.from("config"),
-      ev,
-      control,
-      genproof,
-      publicKeyHex(this.genesisSk),
-      this.clock,
-    );
+    const r = initializeGenesis(this.store, this.genesisConfig(), ev, control, genproof, this.clock);
     assert.equal(r.committed, true, `genesis failed: ${r.reason}`);
     this.keys.set("registrar-1", this.registrarSk);
   }
@@ -157,6 +160,7 @@ class Harness {
       registrarIdentity?: string;
       registrarKv?: number;
       controlKey?: ReturnType<typeof freshKey>;
+      eid?: string;
     } = {},
   ) {
     const sk = opts.sk ?? this.newKey();
@@ -169,7 +173,7 @@ class Harness {
       vf: opts.vf,
       vu: opts.vu,
     });
-    const eid = `ev-${identity}-${kv}`;
+    const eid = opts.eid ?? `ev-${identity}-${kv}`;
     const etype = opts.etype ?? "first-registration";
     const retires = opts.retires ?? (etype === "rotation" || etype === "replacement");
     const ev = this.event(etype, eid, reg, retires);
@@ -196,7 +200,7 @@ class Harness {
     signerSk: ReturnType<typeof freshKey>,
     signerIdentity: string,
     signerKv: number,
-    opts: { kv?: number | null; actId?: string } = {},
+    opts: { kv?: number | null; actId?: string; position?: number } = {},
   ) {
     const kv = opts.kv ?? null;
     const actBytes = encodeAct(
@@ -205,6 +209,7 @@ class Harness {
       opts.actId ?? `act-${actType}-${target}-${this.clock}`,
       target,
       kv,
+      opts.position ?? this.store.headPosition(),
     );
     const purpose =
       actType === "key-revocation" && signerIdentity === target && signerKv === kv
@@ -409,10 +414,10 @@ describe("effectiveness acts", () => {
     h.setupAgent();
     const { r } = h.act("identity-suspension", "agent-7", h.revokerSk, "revoker-1", 1);
     assert.equal(r.committed, true, r.reason);
-    assert.equal(observeEffectiveness(h.store, "agent-7", 1, h.clock).state, "suspended");
+    assert.equal(observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock).state, "suspended");
     const { r: r2 } = h.act("reinstatement", "agent-7", h.revokerSk, "revoker-1", 1);
     assert.equal(r2.committed, true, r2.reason);
-    assert.equal(observeEffectiveness(h.store, "agent-7", 1, h.clock).state, "active");
+    assert.equal(observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock).state, "active");
   });
 
   test("revocation terminal, succession requires revoked predecessor", () => {
@@ -452,7 +457,7 @@ describe("effectiveness acts", () => {
     const agentSk = h.setupAgent();
     const { r } = h.act("key-revocation", "agent-7", agentSk, "agent-7", 1, { kv: 1 });
     assert.equal(r.committed, true, r.reason);
-    assert.equal(observeEffectiveness(h.store, "agent-7", 1, h.clock).state, "revoked");
+    assert.equal(observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock).state, "revoked");
   });
 
   test("self revocation with wrong key refuses", () => {
@@ -585,18 +590,18 @@ describe("historical queries and freshness", () => {
     const posBefore = h.store.headPosition();
     const timeBefore = h.clock;
     h.act("identity-revocation", "agent-7", h.revokerSk, "revoker-1", 1);
-    assert.equal(observeEffectiveness(h.store, "agent-7", 1, h.clock).state, "revoked");
+    assert.equal(observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock).state, "revoked");
     assert.equal(effectivenessAt(h.store, "agent-7", 1, posBefore, timeBefore), "active");
   });
 
   test("stale observation detected, old events fresh observation", () => {
     const h = new Harness();
     h.setupAgent();
-    const obs = observeEffectiveness(h.store, "agent-7", 1, h.clock);
+    const obs = observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock);
     assert.equal(assessFreshness(obs, h.clock + 500, 1000), true);
     assert.equal(assessFreshness(obs, h.clock + 1500, 1000), false);
     h.tick(10 ** 8);
-    const obs2 = observeEffectiveness(h.store, "agent-7", 1, h.clock);
+    const obs2 = observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock);
     assert.equal(assessFreshness(obs2, h.clock, 1000), true);
   });
 });
@@ -616,6 +621,7 @@ describe("genesis config commitment", () => {
       "ev-genesis",
       reg,
       false,
+      0,
       createHash("sha256").update(Buffer.from("some-other-config")).digest(),
     );
     const control = h.sign(h.registrarSk, PURPOSE_CONTROL, ev, "registrar-1", 1);
@@ -626,9 +632,7 @@ describe("genesis config commitment", () => {
       keyVersion: 1,
       payloadBytes: ev,
     });
-    assert.throws(() =>
-      initializeGenesis(h.store, Buffer.from("config"), ev, control, genproof, publicKeyHex(h.genesisSk), h.clock),
-    );
+    assert.throws(() => initializeGenesis(h.store, h.genesisConfig(), ev, control, genproof, h.clock));
     assert.equal(h.store.headPosition(), 0);
   });
 
@@ -636,7 +640,7 @@ describe("genesis config commitment", () => {
     const h = new Harness();
     const sk = freshKey(9);
     const reg = h.registration("agent-x", "agent-presentation", "agent-class", sk);
-    const ev = encodeEvent(DOMAIN, "first-registration", "ev-bad-commit", reg, false, Buffer.alloc(32));
+    const ev = encodeEvent(DOMAIN, "first-registration", "ev-bad-commit", reg, false, h.store.headPosition(), Buffer.alloc(32));
     const control = h.sign(sk, PURPOSE_CONTROL, ev, "agent-x", 1);
     const regproof = h.sign(h.registrarSk, PURPOSE_AUTHORIZATION, ev, "registrar-1", 1);
     h.tick(1);
@@ -717,7 +721,7 @@ describe("correction B: atomic mandatory retirement", () => {
       pred: "agent-7:1",
       rel: "rotation",
     });
-    assert.throws(() => encodeEvent(DOMAIN, "rotation", "ev-x", reg, false));
+    assert.throws(() => encodeEvent(DOMAIN, "rotation", "ev-x", reg, false, h.store.headPosition()));
   });
 
   test("raw rotation without retirement refused at application", () => {
@@ -736,6 +740,7 @@ describe("correction B: atomic mandatory retirement", () => {
       registration: reg,
       retires_predecessor: false,
       genesis_config_hash: null,
+      expected_position: h.store.headPosition(),
     } as never);
     const control = h.sign(sk2, PURPOSE_CONTROL, ev, "agent-7", 2);
     const regproof = h.sign(h.registrarSk, PURPOSE_AUTHORIZATION, ev, "registrar-1", 1);
@@ -747,7 +752,7 @@ describe("correction B: atomic mandatory retirement", () => {
   test("first registration must not carry retirement", () => {
     const h = new Harness();
     const reg = h.registration("agent-fr", "agent-presentation", "agent-class", h.newKey());
-    assert.throws(() => encodeEvent(DOMAIN, "first-registration", "ev-x2", reg, true));
+    assert.throws(() => encodeEvent(DOMAIN, "first-registration", "ev-x2", reg, true, h.store.headPosition()));
   });
 
   test("rotation with atomic retirement commits", () => {
@@ -768,36 +773,80 @@ describe("correction B: atomic mandatory retirement", () => {
 });
 
 describe("correction C: trusted freshness policy", () => {
-  const POLICY: Readonly<Record<string, number>> = {
+  const LIMITS: Record<string, number> = {
     presentation: 1000,
     approval: 500,
     dispatch: 250,
     attestation: 5000,
   };
 
-  test("enforcement uses policy not caller input", () => {
+  const policy = () => new TrustedFreshnessPolicy(DOMAIN, { ...LIMITS });
+
+  test("enforcement uses trusted policy only", () => {
     const h = new Harness();
     h.setupAgent();
-    const obs = observeEffectiveness(h.store, "agent-7", 1, h.clock);
+    const obs = observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock);
     const t = h.clock + 800;
-    assert.equal(assessRequirement(obs, t, "presentation", POLICY), true);
-    assert.equal(assessRequirement(obs, t, "dispatch", POLICY), false);
+    assert.equal(policy().assess(obs, t, "presentation", "agent-7", 1), true);
+    assert.equal(policy().assess(obs, t, "dispatch", "agent-7", 1), false);
   });
 
-  test("stale state cannot be laundered through caller generosity", () => {
+  test("stale state cannot be laundered through any caller input", () => {
     const h = new Harness();
     h.setupAgent();
-    const obs = observeEffectiveness(h.store, "agent-7", 1, h.clock);
-    assert.equal(assessRequirement(obs, h.clock + 4000, "approval", POLICY), false);
-    assert.equal(assessRequirement(obs, h.clock + 6000, "attestation", POLICY), false);
+    const obs = observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock);
+    assert.equal(policy().assess(obs, h.clock + 4000, "approval", "agent-7", 1), false);
+    assert.equal(policy().assess(obs, h.clock + 6000, "attestation", "agent-7", 1), false);
   });
 
   test("unknown or uncovered requirement class fails closed", () => {
     const h = new Harness();
     h.setupAgent();
-    const obs = observeEffectiveness(h.store, "agent-7", 1, h.clock);
-    assert.equal(assessRequirement(obs, h.clock, "executive-override", POLICY), false);
-    assert.equal(assessRequirement(obs, h.clock, "presentation", {}), false);
+    const obs = observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock);
+    assert.equal(policy().assess(obs, h.clock, "executive-override", "agent-7", 1), false);
+    assert.equal(policy().assess(obs, h.clock, "presentation", "agent-7", 1), true); // positive control
+    const sparse = new TrustedFreshnessPolicy(DOMAIN, { dispatch: 100 });
+    assert.equal(sparse.assess(obs, h.clock, "presentation", "agent-7", 1), false);
+  });
+
+  test("policy construction rejects unknown classes", () => {
+    assert.throws(() => new TrustedFreshnessPolicy(DOMAIN, { "executive-override": 10 }));
+  });
+
+  test("policy is immutable after construction", () => {
+    const limits: Record<string, number> = { presentation: 1000 };
+    const pol = new TrustedFreshnessPolicy(DOMAIN, limits);
+    limits["presentation"] = 10 ** 9; // mutating constructor input must not alter enforcement
+    const h = new Harness();
+    h.setupAgent();
+    const obs = observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock);
+    assert.equal(pol.assess(obs, h.clock + 1500, "presentation", "agent-7", 1), false);
+  });
+
+  test("observation entity binding enforced", () => {
+    const h = new Harness();
+    h.setupAgent();
+    const obs = observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock);
+    const pol = policy();
+    assert.equal(pol.assess(obs, h.clock, "presentation", "agent-7", 1), true);
+    assert.equal(pol.assess(obs, h.clock, "presentation", "agent-7", 2), false);
+    assert.equal(pol.assess(obs, h.clock, "presentation", "agent-other", 1), false);
+  });
+
+  test("observation domain binding enforced", () => {
+    const h = new Harness();
+    h.setupAgent();
+    const obs = observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock);
+    const foreign = new TrustedFreshnessPolicy("other-domain", { presentation: 1000 });
+    assert.equal(foreign.assess(obs, h.clock, "presentation", "agent-7", 1), false);
+  });
+
+  test("week-old events still fresh when read now", () => {
+    const h = new Harness();
+    h.setupAgent();
+    h.clock += 7 * 24 * 3600 * 1000;
+    const obs = observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock);
+    assert.equal(policy().assess(obs, h.clock, "presentation", "agent-7", 1), true);
   });
 });
 
@@ -816,5 +865,406 @@ describe("idempotent act redelivery", () => {
     const r3 = applyAct(h.store, actBytes, proof, h.clock);
     assert.equal(r3.committed, true);
     assert.equal(r3.reason, "idempotent_redelivery");
+  });
+});
+
+describe("finding 1: succession integrity", () => {
+  test("succession targeting existing identity refuses without touching history", () => {
+    const h = new Harness();
+    h.setupAgent();
+    const predator = h.newKey();
+    const headBefore = h.store.headPosition();
+    const { r } = h.register("agent-7", "agent-presentation", "agent-class", {
+      sk: predator,
+      kv: 1,
+      pred: "revoked-old-identity",
+      rel: "succession",
+      etype: "succession-registration",
+      eid: "ev-predator-succession",
+    });
+    assert.equal(r.committed, false);
+    assert.equal(r.reason, "identity_already_registered");
+    assert.equal(h.store.headPosition(), headBefore);
+    assert.equal(effectivenessAt(h.store, "agent-7", 1, h.store.headPosition(), h.clock), "active");
+    const resolution = resolveKeyset(h.store, DOMAIN, "agent-7", 1);
+    assert.equal(resolution.found, true);
+    assert.notEqual(
+      (resolution.registration as { ed25519PublicKey: Buffer }).ed25519PublicKey.toString("hex"),
+      publicKeyHex(predator),
+    );
+  });
+
+  test("succession of revoked identity creates new identity", () => {
+    const h = new Harness();
+    h.setupAgent();
+    h.setupRevoker();
+    const { r } = h.act("identity-revocation", "agent-7", h.revokerSk, "revoker-1", 1);
+    assert.equal(r.committed, true);
+    const { r: r2 } = h.register("agent-8", "agent-presentation", "agent-class", {
+      sk: h.newKey(),
+      kv: 1,
+      pred: "agent-7",
+      rel: "succession",
+      etype: "succession-registration",
+    });
+    assert.equal(r2.committed, true, `legitimate succession must remain possible: ${r2.reason}`);
+  });
+
+  test("rotation of revoked identity refuses", () => {
+    const h = new Harness();
+    h.setupAgent();
+    h.setupRevoker();
+    h.act("identity-revocation", "agent-7", h.revokerSk, "revoker-1", 1);
+    const headBefore = h.store.headPosition();
+    const { r } = h.register("agent-7", "agent-presentation", "agent-class", {
+      sk: h.newKey(),
+      kv: 2,
+      pred: "agent-7:1",
+      rel: "rotation",
+      etype: "rotation",
+      continuityKey: h.keys.get("agent-7"),
+      eid: "ev-revoked-rotation",
+    });
+    assert.equal(r.committed, false);
+    assert.equal(r.reason, "terminal_state_revoked");
+    assert.equal(h.store.headPosition(), headBefore);
+  });
+
+  test("replacement of revoked identity refuses", () => {
+    const h = new Harness();
+    h.setupAgent();
+    h.setupRevoker();
+    h.act("identity-revocation", "agent-7", h.revokerSk, "revoker-1", 1);
+    const { r } = h.register("agent-7", "agent-presentation", "agent-class", {
+      sk: h.newKey(),
+      kv: 2,
+      pred: "agent-7:1",
+      rel: "replacement",
+      etype: "replacement",
+      continuityKey: null,
+      eid: "ev-revoked-replacement",
+    });
+    assert.equal(r.committed, false);
+    assert.equal(r.reason, "terminal_state_revoked");
+  });
+});
+
+describe("finding 2: application boundary validation", () => {
+  function rawEvent(h: Harness, overrides: Record<string, unknown>): { ev: Buffer; sk: ReturnType<typeof freshKey> } {
+    const sk = h.newKey();
+    const reg = h.registration("agent-raw", "agent-presentation", "agent-class", sk);
+    const base: Record<string, unknown> = {
+      trust_domain: DOMAIN,
+      event_type: "first-registration",
+      event_id: "ev-raw",
+      registration: reg,
+      retires_predecessor: false,
+      genesis_config_hash: null,
+      expected_position: h.store.headPosition(),
+    };
+    Object.assign(base, overrides);
+    return { ev: encodeArtifact(EVENT_SCHEMA, base as never), sk };
+  }
+
+  test("unknown event type refused at application", () => {
+    const h = new Harness();
+    const { ev, sk } = rawEvent(h, { event_type: "coup" });
+    const control = h.sign(sk, PURPOSE_CONTROL, ev, "agent-raw", 1);
+    const regproof = h.sign(h.registrarSk, PURPOSE_AUTHORIZATION, ev, "registrar-1", 1);
+    const headBefore = h.store.headPosition();
+    h.tick(1);
+    assert.throws(() => applyRegistrationEvent(h.store, ev, control, regproof, null, h.clock));
+    assert.equal(h.store.headPosition(), headBefore);
+  });
+
+  test("inconsistent predecessor relationship refused", () => {
+    const h = new Harness();
+    const sk = h.newKey();
+    const reg = h.registration("agent-raw", "agent-presentation", "agent-class", sk, {
+      kv: 1,
+      pred: "agent-raw:0",
+      rel: "rotation",
+    });
+    const ev = encodeArtifact(EVENT_SCHEMA, {
+      trust_domain: DOMAIN,
+      event_type: "first-registration",
+      event_id: "ev-raw2",
+      registration: reg,
+      retires_predecessor: false,
+      genesis_config_hash: null,
+      expected_position: h.store.headPosition(),
+    } as never);
+    const headBefore = h.store.headPosition();
+    h.tick(1);
+    assert.throws(() => applyRegistrationEvent(h.store, ev, Buffer.alloc(100), Buffer.alloc(100), null, h.clock));
+    assert.equal(h.store.headPosition(), headBefore);
+  });
+
+  test("unknown act type refused at application", () => {
+    const h = new Harness();
+    h.setupAgent();
+    const actBytes = encodeArtifact(ACT_SCHEMA, {
+      trust_domain: DOMAIN,
+      act: "excommunicate",
+      act_id: "act-bogus",
+      identity: "agent-7",
+      key_version: null,
+      expected_position: h.store.headPosition(),
+    } as never);
+    const proof = h.sign(h.revokerSk, "revocation-act", actBytes, "revoker-1", 1);
+    const headBefore = h.store.headPosition();
+    h.tick(1);
+    assert.throws(() => applyAct(h.store, actBytes, proof, h.clock));
+    assert.equal(h.store.headPosition(), headBefore);
+  });
+
+  test("act with wrong target shape refused", () => {
+    const h = new Harness();
+    h.setupAgent();
+    const actBytes = encodeArtifact(ACT_SCHEMA, {
+      trust_domain: DOMAIN,
+      act: "identity-suspension",
+      act_id: "act-shape",
+      identity: "agent-7",
+      key_version: 1,
+      expected_position: h.store.headPosition(),
+    } as never);
+    const headBefore = h.store.headPosition();
+    h.tick(1);
+    assert.throws(() => applyAct(h.store, actBytes, Buffer.alloc(100), h.clock));
+    assert.equal(h.store.headPosition(), headBefore);
+  });
+});
+
+describe("finding 3: signed predecessor binding", () => {
+  test("stale reinstatement cannot clear later suspension", () => {
+    const h = new Harness();
+    h.setupAgent();
+    h.setupRevoker();
+    // position N: identity suspended
+    const { r } = h.act("identity-suspension", "agent-7", h.revokerSk, "revoker-1", 1);
+    assert.equal(r.committed, true);
+    // reinstatement artifact signed against the CURRENT head but never submitted
+    const stalePos = h.store.headPosition();
+    const staleAct = encodeAct(DOMAIN, "reinstatement", "act-stale-reinstate", "agent-7", null, stalePos);
+    const staleProof = h.sign(h.revokerSk, "revocation-act", staleAct, "revoker-1", 1);
+    // reinstated through another authorized act, then suspended again
+    h.act("reinstatement", "agent-7", h.revokerSk, "revoker-1", 1);
+    h.act("identity-suspension", "agent-7", h.revokerSk, "revoker-1", 1);
+    // the original unused artifact arrives: it must refuse
+    const headBefore = h.store.headPosition();
+    h.tick(1);
+    const r2 = applyAct(h.store, staleAct, staleProof, h.clock);
+    assert.equal(r2.committed, false);
+    assert.equal(r2.reason, "position_conflict");
+    assert.equal(h.store.headPosition(), headBefore);
+    assert.equal(observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock).state, "suspended");
+  });
+
+  test("currently signed reinstatement applies", () => {
+    const h = new Harness();
+    h.setupAgent();
+    h.setupRevoker();
+    h.act("identity-suspension", "agent-7", h.revokerSk, "revoker-1", 1);
+    const { r } = h.act("reinstatement", "agent-7", h.revokerSk, "revoker-1", 1);
+    assert.equal(r.committed, true);
+    assert.equal(observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock).state, "active");
+  });
+
+  test("stale registration event refuses", () => {
+    const h = new Harness();
+    h.setupAgent();
+    const pos = h.store.headPosition();
+    const sk2 = h.newKey();
+    const reg = h.registration("agent-7", "agent-presentation", "agent-class", sk2, {
+      kv: 2,
+      pred: "agent-7:1",
+      rel: "rotation",
+    });
+    const ev = h.event("rotation", "ev-stale-rotation", reg, true, pos);
+    const control = h.sign(sk2, PURPOSE_CONTROL, ev, "agent-7", 2);
+    const regproof = h.sign(h.registrarSk, PURPOSE_AUTHORIZATION, ev, "registrar-1", 1);
+    const cont = h.sign(h.keys.get("agent-7") as ReturnType<typeof freshKey>, PURPOSE_CONTINUITY, ev, "agent-7", 1);
+    // something unrelated commits first, moving the head
+    h.setupRevoker();
+    h.tick(1);
+    const r = applyRegistrationEvent(h.store, ev, control, regproof, cont, h.clock);
+    assert.equal(r.committed, false);
+    assert.equal(r.reason, "position_conflict");
+  });
+
+  test("redelivery remains idempotent despite stale position", () => {
+    const h = new Harness();
+    h.setupAgent();
+    h.setupRevoker();
+    const { r: r1, actBytes } = h.act("identity-suspension", "agent-7", h.revokerSk, "revoker-1", 1);
+    assert.equal(r1.committed, true);
+    const proof = h.sign(h.revokerSk, "revocation-act", actBytes, "revoker-1", 1);
+    h.tick(1);
+    const r2 = applyAct(h.store, actBytes, proof, h.clock);
+    assert.equal(r2.committed, true);
+    assert.equal(r2.reason, "idempotent_redelivery");
+  });
+});
+
+describe("finding 5: time discipline", () => {
+  const BAD_TIMES: unknown[] = [true, false, -1, 1.5, NaN, Infinity, -Infinity, "now", null];
+
+  test("transact rejects non-integer times", () => {
+    for (const bad of BAD_TIMES) {
+      const store = new AuthoritativeStore();
+      assert.throws(() =>
+        store.transact(0, "ev", Buffer.from("x"), "registration-event", bad as number, () => null),
+      );
+    }
+  });
+
+  test("checkClock rejects invalid times", () => {
+    for (const bad of [true, -1, 1.5, NaN, Infinity]) {
+      const store = new AuthoritativeStore();
+      assert.throws(() => store.checkClock(bad as number));
+    }
+  });
+
+  test("eventsTo rejects negative and future positions", () => {
+    const h = new Harness();
+    assert.throws(() => h.store.eventsTo(-1));
+    assert.throws(() => h.store.eventsTo(h.store.headPosition() + 1));
+    assert.throws(() => h.store.eventsTo(1.5));
+    assert.throws(() => h.store.eventsTo(NaN));
+  });
+
+  test("atomic observation captures consistent head", () => {
+    const h = new Harness();
+    h.setupAgent();
+    const obs = observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock);
+    assert.equal(obs.headPosition, h.store.headPosition());
+    assert.equal(obs.observedAtMs, h.clock);
+    assert.equal(obs.trustDomain, DOMAIN);
+    assert.equal(obs.identity, "agent-7");
+    assert.equal(obs.keyVersion, 1);
+  });
+});
+
+describe("finding 6: domain pinning and evidence retention", () => {
+  test("foreign domain registration refused", () => {
+    const h = new Harness();
+    const sk = h.newKey();
+    const reg = encodeRegistration({
+      identity: "foreign-agent",
+      trust_domain: "other-domain",
+      external_reference: null,
+      identity_class: "agent-class",
+      role: "agent-presentation",
+      signature_profile: PROFILE_ED25519,
+      ed25519_public_key: Buffer.from(publicKeyHex(sk), "hex"),
+      mldsa87_public_key: null,
+      custody_claim: "c",
+      key_version: 1,
+      valid_from_ms: NOW,
+      valid_until_ms: NOW + WINDOW,
+      predecessor: "",
+      predecessor_relationship: "none",
+    } as never);
+    const ev = encodeEvent("other-domain", "first-registration", "ev-foreign", reg, false, h.store.headPosition());
+    const control = h.sign(sk, PURPOSE_CONTROL, ev, "foreign-agent", 1);
+    const regproof = h.sign(h.registrarSk, PURPOSE_AUTHORIZATION, ev, "registrar-1", 1);
+    h.tick(1);
+    const r = applyRegistrationEvent(h.store, ev, control, regproof, null, h.clock);
+    assert.equal(r.committed, false);
+    assert.equal(r.reason, "domain_violation");
+  });
+
+  test("foreign domain act refused", () => {
+    const h = new Harness();
+    h.setupAgent();
+    h.setupRevoker();
+    const actBytes = encodeAct("other-domain", "identity-suspension", "act-foreign", "agent-7", null, h.store.headPosition());
+    const proof = h.sign(h.revokerSk, "revocation-act", actBytes, "revoker-1", 1);
+    h.tick(1);
+    const r = applyAct(h.store, actBytes, proof, h.clock);
+    assert.equal(r.committed, false);
+    assert.equal(r.reason, "domain_violation");
+  });
+
+  test("registration proofs retained with event", () => {
+    const h = new Harness();
+    h.setupAgent();
+    const events = h.store.eventsTo();
+    const agentEvent = events.filter((e) => e.kind === "registration-event").pop();
+    assert.ok(agentEvent);
+    assert.ok(agentEvent.proofs.control);
+    assert.ok(agentEvent.proofs.registrar_authorization);
+    assert.ok(agentEvent.appliedAtMs >= NOW);
+  });
+
+  test("rotation retains continuity proof", () => {
+    const h = new Harness();
+    h.setupAgent();
+    const { r } = h.register("agent-7", "agent-presentation", "agent-class", {
+      sk: h.newKey(),
+      kv: 2,
+      pred: "agent-7:1",
+      rel: "rotation",
+      etype: "rotation",
+      continuityKey: h.keys.get("agent-7"),
+    });
+    assert.equal(r.committed, true);
+    const events = h.store.eventsTo();
+    const rotation = events.filter((e) => e.kind === "registration-event").pop();
+    assert.ok(rotation);
+    assert.ok(rotation.proofs.continuity instanceof Buffer);
+  });
+
+  test("act proofs retained with event", () => {
+    const h = new Harness();
+    h.setupAgent();
+    h.setupRevoker();
+    const { r } = h.act("identity-suspension", "agent-7", h.revokerSk, "revoker-1", 1);
+    assert.equal(r.committed, true);
+    const events = h.store.eventsTo();
+    const actEvent = events.filter((e) => e.kind === "effectiveness-act").pop();
+    assert.ok(actEvent);
+    assert.ok(actEvent.proofs.act_authorization);
+  });
+
+  test("genesis proofs retained", () => {
+    const h = new Harness();
+    const genesis = h.store.eventsTo()[0];
+    assert.ok(genesis.proofs.control);
+    assert.ok(genesis.proofs.genesis_authorization);
+  });
+
+  test("hybrid bootstrap requirement refuses explicitly", () => {
+    const h = Object.create(Harness.prototype) as Harness;
+    h.store = new AuthoritativeStore();
+    h.clock = NOW;
+    h.genesisSk = freshKey(1);
+    h.registrarSk = freshKey(2);
+    h.keys = new Map();
+    const reg = h.registration("registrar-1", "registrar", "principal-class", h.registrarSk);
+    const ev = h.event(
+      "first-registration",
+      "ev-genesis",
+      reg,
+      false,
+      0,
+      createHash("sha256").update(Buffer.from("config")).digest(),
+    );
+    const control = h.sign(h.registrarSk, PURPOSE_CONTROL, ev, "registrar-1", 1);
+    const genproof = signPayload(h.genesisSk, {
+      profile: PROFILE_ED25519,
+      purpose: PURPOSE_AUTHORIZATION,
+      signer: "genesis",
+      keyVersion: 1,
+      payloadBytes: ev,
+    });
+    const hybridConfig = makeGenesisConfiguration(
+      Buffer.from("config"),
+      Buffer.from(publicKeyHex(h.genesisSk), "hex"),
+      "ed25519+mldsa87-hybrid-v1",
+    );
+    assert.throws(() => initializeGenesis(h.store, hybridConfig, ev, control, genproof, h.clock));
+    assert.equal(h.store.headPosition(), 0);
   });
 });

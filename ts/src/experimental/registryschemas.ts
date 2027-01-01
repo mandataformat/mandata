@@ -29,6 +29,7 @@ export const EVENT_SCHEMA = makeSchema("registration-event", 1, [
   ["registration", "bytes"],
   ["retires_predecessor", "bool"],
   ["genesis_config_hash", "bytes?"],
+  ["expected_position", "int"],
 ]);
 
 export const ACT_SCHEMA = makeSchema("effectiveness-act", 1, [
@@ -37,6 +38,7 @@ export const ACT_SCHEMA = makeSchema("effectiveness-act", 1, [
   ["act_id", "string"],
   ["identity", "string"],
   ["key_version", "int?"],
+  ["expected_position", "int"],
 ]);
 
 export const ACTS = ["key-revocation", "identity-suspension", "identity-revocation", "reinstatement"];

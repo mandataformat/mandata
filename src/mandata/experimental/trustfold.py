@@ -65,6 +65,7 @@ class TrustFold:
     """The folded state of the authoritative sequence at a position."""
 
     position: int
+    domain: str | None  # the store's single trust domain, pinned by its first event
     registrations: dict  # (identity, key_version) -> RegistrationFacts
     identity_revoked: dict  # identity -> position of revocation act
     identity_suspended: dict  # identity -> position of the act currently suspending it
@@ -88,6 +89,7 @@ def fold_events(events) -> TrustFold:
     suspension_acts: dict = {}  # identity -> (suspending position) or removed on reinstatement
     binding_revoked: dict = {}
     retired_positions: dict = {}
+    domain: str | None = None
     reg_schemas = registry_artifact_registry()
 
     for event in events:
@@ -95,6 +97,8 @@ def fold_events(events) -> TrustFold:
             schema, fields = decode_artifact(event.event_bytes, reg_schemas)
         except ArtifactError as exc:  # pragma: no cover - corruption of accepted history
             raise ArtifactError("authoritative history contains undecodable event: corruption") from exc
+        if domain is None:
+            domain = fields["trust_domain"]
 
         if schema == EVENT_SCHEMA:
             _, reg_fields = decode_artifact(fields["registration"], reg_schemas)
@@ -142,6 +146,7 @@ def fold_events(events) -> TrustFold:
 
     return TrustFold(
         position=events[-1].position if events else 0,
+        domain=domain,
         registrations=registrations,
         identity_revoked=identity_revoked,
         identity_suspended=dict(suspension_acts),

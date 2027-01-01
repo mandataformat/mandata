@@ -7,6 +7,14 @@ authority, are structurally incapable of being registry artifacts (unsigned,
 unsequenced, wrong shape), and the types defined here deliberately do not
 collide with them: any byte stream decoding as the fixture types is test
 material and nothing else.
+
+expected_position is the authoritative head position the signer observed
+when authorizing the artifact, inside signed content in both types. It is
+the cryptographic binding of the artifact to its intended predecessor
+state: an artifact authorized against head N cannot be applied against any
+other head, so a stale authority-restoring artifact requires fresh
+authorization rather than silently applying against a state it was never
+approved for.
 """
 
 from .artifacts import ArtifactSchema
@@ -42,6 +50,7 @@ EVENT_SCHEMA = ArtifactSchema(
         ("registration", "bytes"),
         ("retires_predecessor", "bool"),
         ("genesis_config_hash", "bytes?"),
+        ("expected_position", "int"),
     ),
 )
 
@@ -57,6 +66,7 @@ ACT_SCHEMA = ArtifactSchema(
         ("act_id", "string"),
         ("identity", "string"),
         ("key_version", "int?"),
+        ("expected_position", "int"),
     ),
 )
 

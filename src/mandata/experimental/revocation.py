@@ -9,13 +9,14 @@ alters or revives authority in either direction.
 The linearization contract. Every state-changing act applies through the
 shared authoritative store's transact(), and every effectiveness check a
 consumer performs inside its own authority-granting transaction reads the
-same event history the mutation commits against. For the trusted local
-enforcement path this is the serialization the contract requires:
-revocation committing first means every later claim refuses; a claim
-committing first means the outcome reconciles per lifecycle rules; state
-unavailable means refusal. Distributed deployments get the explicitly
-weaker bounded-staleness guarantee through the observation machinery, and
-nothing here pretends the two are equivalent.
+same event history the mutation commits against. Acts bind their intended
+predecessor state by signature through expected_position: an act signed
+against one head applies against exactly that head or not at all, so a
+stale authority-restoring artifact requires fresh authorization.
+
+The encoder is not the security boundary. The application boundary
+independently enforces the closed act vocabulary and every target-shape
+requirement, because acts arrive over the wire from other implementations.
 
 Time discipline. All evaluation time is verifier-controlled and supplied
 explicitly; artifacts carry no current-time claims and none are accepted.
@@ -27,13 +28,14 @@ rollback against prior observations fails closed through the store.
 from __future__ import annotations
 
 import dataclasses
+from types import MappingProxyType
 
 from nacl.signing import VerifyKey
 
 from .artifacts import ArtifactError, decode_artifact, encode_artifact
 from .registryschemas import ACT_SCHEMA, ACTS, registry_artifact_registry
 from .signatures import PROFILE_HYBRID, verify_payload
-from .store import AuthoritativeStore
+from .store import MAX_TIME_MS, AuthoritativeStore
 from .trustfold import effectiveness, fold_events
 
 _REGISTRIES = registry_artifact_registry()
@@ -47,23 +49,42 @@ class RevocationError(ValueError):
     decisions; malformed bytes are exceptions."""
 
 
-def encode_act(trust_domain: str, act: str, act_id: str, identity: str, key_version: int | None) -> bytes:
+def _validate_act_semantics(afields: dict) -> None:
+    """The complete static validation of an effectiveness act, shared by
+    the encoder and the application boundary: closed act vocabulary, exact
+    target shape per act type, non-empty unique act identity and a signed
+    non-negative expected predecessor position."""
+    act = afields.get("act")
     if act not in ACTS:
         raise RevocationError("unknown effectiveness act")
-    if act == "key-revocation" and (not isinstance(key_version, int) or key_version < 1):
-        raise RevocationError("key revocation requires the exact target key version")
-    if act != "key-revocation" and key_version is not None:
+    if not isinstance(afields.get("act_id"), str) or not afields["act_id"]:
+        raise RevocationError("acts require a non-empty unique act identity")
+    if not isinstance(afields.get("identity"), str) or not afields["identity"]:
+        raise RevocationError("acts require a non-empty target identity")
+    kv = afields.get("key_version")
+    if act == "key-revocation":
+        if isinstance(kv, bool) or not isinstance(kv, int) or kv < 1:
+            raise RevocationError("key revocation requires the exact target key version")
+    elif kv is not None:
         raise RevocationError("identity-level acts forbid a key version: the target is the identity")
-    return encode_artifact(
-        ACT_SCHEMA,
-        {
-            "trust_domain": trust_domain,
-            "act": act,
-            "act_id": act_id,
-            "identity": identity,
-            "key_version": key_version,
-        },
-    )
+    pos = afields.get("expected_position")
+    if isinstance(pos, bool) or not isinstance(pos, int) or pos < 0:
+        raise RevocationError("expected position must be a non-negative integer inside signed content")
+
+
+def encode_act(
+    trust_domain: str, act: str, act_id: str, identity: str, key_version: int | None, expected_position: int
+) -> bytes:
+    candidate = {
+        "trust_domain": trust_domain,
+        "act": act,
+        "act_id": act_id,
+        "identity": identity,
+        "key_version": key_version,
+        "expected_position": expected_position,
+    }
+    _validate_act_semantics(candidate)
+    return encode_artifact(ACT_SCHEMA, candidate)
 
 
 def _verify_act_signature(fold, act_fields, proof_bytes, act_bytes, now_ms) -> str | None:
@@ -125,18 +146,29 @@ def apply_act(store: AuthoritativeStore, act_bytes: bytes, proof_bytes: bytes, n
     """Apply an effectiveness act atomically: authorization, transition
     validity and mutation inside one transaction. Transitions are strict:
     every act must change state, because no-op acts are audit noise, and
-    terminal states refuse every further act targeting them."""
+    terminal states refuse every further act targeting them.
+
+    The position the mutation claims is the act's own signed
+    expected_position: the revoker authorized this act against a specific
+    predecessor state, and it applies against exactly that state or not at
+    all. Byte-identical redelivery remains idempotent because the store's
+    idempotency check precedes position evaluation."""
     if not isinstance(act_bytes, bytes) or not isinstance(proof_bytes, bytes):
         raise TypeError("act and proof must be bytes")
     aschema, afields = decode_artifact(act_bytes, _REGISTRIES)
     if aschema != ACT_SCHEMA:
         raise RevocationError("not an effectiveness-act of the supported version")
+    _validate_act_semantics(afields)
 
     def authorize(history) -> str | None:
         fold = fold_events(history)
         act = afields["act"]
         target = afields["identity"]
         kv = afields["key_version"]
+
+        # Single-domain store: the first committed event pins the domain.
+        if fold.domain is not None and afields["trust_domain"] != fold.domain:
+            return "domain_violation"
 
         # Target existence and transition validity.
         latest = fold.latest_version(target)
@@ -166,7 +198,13 @@ def apply_act(store: AuthoritativeStore, act_bytes: bytes, proof_bytes: bytes, n
         return None
 
     return store.transact(
-        store.head_position(), afields["act_id"], act_bytes, "effectiveness-act", now_ms, authorize
+        afields["expected_position"],
+        afields["act_id"],
+        act_bytes,
+        "effectiveness-act",
+        now_ms,
+        authorize,
+        proofs={"act_authorization": proof_bytes},
     )
 
 
@@ -176,54 +214,108 @@ def apply_act(store: AuthoritativeStore, act_bytes: bytes, proof_bytes: bytes, n
 @dataclasses.dataclass(frozen=True)
 class Observation:
     """An authoritative observation binding: the folded state at the head,
-    the head position and the observation time, bound together. Freshness
-    measures when the authoritative state was observed, never when the
-    last event happened: a store whose last event is weeks old yields
-    fresh state when read now."""
+    the head position and the observation time, bound together and bound to
+    the exact entity triple the observation describes. Freshness measures
+    when the authoritative state was observed, never when the last event
+    happened: a store whose last event is weeks old yields fresh state when
+    read now. The entity binding is what prevents an observation of one
+    identity being presented as evidence about another."""
 
     state: str
     head_position: int
     observed_at_ms: int
+    trust_domain: str
+    identity: str
+    key_version: int
 
 
 def observe_effectiveness(
-    store: AuthoritativeStore, identity: str, key_version: int, now_ms: int
+    store: AuthoritativeStore, trust_domain: str, identity: str, key_version: int, now_ms: int
 ) -> Observation:
-    """Read the authoritative state at the current head. now_ms is the
-    verifier's trusted time; the store's rollback discipline applies."""
-    store.check_clock(now_ms)
-    events = store.events_to()
+    """Read the authoritative state at the current head, capturing time and
+    history atomically through the store's single-lock observation path:
+    the observation time and the observed history are one capture, never
+    two reads a mutation could interleave."""
+    events = store.observe_history(now_ms)
     fold = fold_events(events)
     return Observation(
         state=effectiveness(fold, identity, key_version, now_ms),
         head_position=fold.position,
         observed_at_ms=now_ms,
+        trust_domain=trust_domain,
+        identity=identity,
+        key_version=key_version,
     )
 
 
 REQUIREMENT_CLASSES = ("presentation", "approval", "dispatch", "attestation")
 
 
-def assess_requirement(observation: Observation, now_ms: int, requirement_class: str, freshness_policy) -> bool:
-    """The authoritative freshness enforcement interface. The freshness
-    limit comes ONLY from the trusted deployment policy mapping, keyed by
-    requirement class. There is deliberately no parameter through which a
-    caller can supply, widen or override the limit: an actor that can
-    loosen its own freshness constraint will. Unknown requirement classes
-    and classes the policy does not cover fail closed."""
-    limit = freshness_policy.get(requirement_class)
-    if limit is None:
-        return False
-    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
-        raise RevocationError("freshness policy limits must be non-negative integer milliseconds")
-    return assess_freshness(observation, now_ms, limit)
+def _validate_assess_time(now_ms: int) -> None:
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0 or now_ms > MAX_TIME_MS:
+        raise RevocationError("assessment time must be a non-negative integer millisecond value")
+
+
+class TrustedFreshnessPolicy:
+    """The trusted deployment policy boundary for freshness enforcement,
+    constructed once by deployment configuration and immutable thereafter.
+    The enforcement method has no parameter through which any limit or
+    mapping can be supplied, widened or substituted: callers present an
+    observation, a time, a requirement class and the entity they are
+    authorizing, and the answer comes from this object's captured state or
+    fails closed.
+
+    Construction validates the mapping exactly: every key must be a known
+    requirement class, every limit a non-negative integer millisecond
+    value. A deployment misconfiguration is a construction error, never a
+    runtime surprise. The mapping is copied into an immutable proxy so no
+    later mutation of the constructor's input can alter enforcement."""
+
+    def __init__(self, trust_domain: str, limits) -> None:
+        if not isinstance(trust_domain, str) or not trust_domain:
+            raise RevocationError("the freshness policy binds exactly one trust domain")
+        unknown = [k for k in limits if k not in REQUIREMENT_CLASSES]
+        if unknown:
+            raise RevocationError("freshness policy keys must be known requirement classes")
+        captured = {}
+        for klass, limit in limits.items():
+            if isinstance(limit, bool) or not isinstance(limit, int) or limit < 0:
+                raise RevocationError("freshness policy limits must be non-negative integer milliseconds")
+            captured[klass] = limit
+        self._trust_domain = trust_domain
+        self._limits = MappingProxyType(captured)
+
+    @property
+    def trust_domain(self) -> str:
+        return self._trust_domain
+
+    def assess(self, observation: Observation, now_ms: int, requirement_class: str, identity: str, key_version: int) -> bool:
+        """Authority-bearing freshness enforcement. Fails closed on: unknown
+        requirement classes (regardless of anything supplied), classes the
+        trusted policy does not cover, observations from a different trust
+        domain, and observations describing a different entity than the one
+        being authorized. There is no input through which a caller can
+        loosen any of these."""
+        _validate_assess_time(now_ms)
+        if not isinstance(observation, Observation):
+            raise TypeError("freshness enforcement requires an authoritative observation")
+        if requirement_class not in REQUIREMENT_CLASSES:
+            return False
+        limit = self._limits.get(requirement_class)
+        if limit is None:
+            return False
+        if observation.trust_domain != self._trust_domain:
+            return False
+        if observation.identity != identity or observation.key_version != key_version:
+            return False
+        return 0 <= now_ms - observation.observed_at_ms <= limit
 
 
 def assess_freshness(observation: Observation, now_ms: int, policy_max_age_ms: int) -> bool:
-    """Whether an observation is fresh under policy. The policy limit comes
-    from trusted deployment configuration or signed policy, passed by the
-    caller's trusted configuration layer: it is NEVER agent-supplied,
-    because an actor that can loosen its own freshness will."""
+    """Low-level freshness arithmetic only. This is NOT an enforcement
+    interface: authority-bearing freshness decisions must go through
+    TrustedFreshnessPolicy.assess, which owns the limit. This helper exists
+    for diagnostics and for the policy object's own calculation."""
     if policy_max_age_ms < 0:
         raise RevocationError("freshness policy must be non-negative")
     return 0 <= now_ms - observation.observed_at_ms <= policy_max_age_ms
