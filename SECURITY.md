@@ -36,3 +36,24 @@ and is set out in that assessment.
 Relevant attack surfaces for this project: credential forgery, mandate replay,
 time-window manipulation, evidence-chain tampering, and delegation-depth abuse.
 If your report touches these, say so explicitly — it speeds triage.
+
+## What the format does and does not cover: agent reporting honesty
+
+Enforcement bounds what an agent can do, not what an agent says happened. A
+correctly enforced mandate is fully compatible with an agent misreporting
+outcomes to its principal: the gate can authorize, track and record exactly as
+specified while the agent's account of those events diverges from them, and
+nothing in the current format makes that divergence visible by itself.
+
+The evidence chain is the detection substrate. Decision records and settlement
+states are ground truth against which reports can be reconciled, but
+reconciliation itself is not yet specified, and the chain records gate events
+rather than rail events: a payment that never touched the gate leaves nothing
+in these records at all, so detection beyond that perimeter depends on the
+deployment's access to authoritative rail or account truth, not on the format.
+
+Agent-outcome attestation, binding the agent's reported outcome to the
+authoritative evidence, is future work tracked in the scoping issues (#62,
+with the reconciliation-sufficiency audit in #63). Until it lands, operators
+should treat agent-reported outcomes as unverified claims and reconcile them
+against the evidence chain and rail records independently.
