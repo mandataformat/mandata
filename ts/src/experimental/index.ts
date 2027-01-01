@@ -20,3 +20,15 @@ export {
 export type { VerifyDecision } from "./commitments";
 // NOTE: createWithFactor and the conformance module are deliberately absent
 // here: deterministic factor construction is test tooling, never public API.
+export {
+  PROFILE_ED25519,
+  PROFILE_HYBRID,
+  PROFILES as SIGNATURE_PROFILES,
+  PQ_CONTEXT as SIGNATURE_PQ_CONTEXT,
+  ARTIFACT_SCHEMA as SIGNATURE_ARTIFACT_SCHEMA,
+  PREIMAGE_SCHEMA as SIGNATURE_PREIMAGE_SCHEMA,
+  hasMldsa as signatureHasMldsa,
+  signPayload,
+  verifyPayload,
+} from "./signatures";
+export type { SignParams, VerifyParams, VerifyDecision as SignatureVerifyDecision } from "./signatures";
