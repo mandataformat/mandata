@@ -49,6 +49,14 @@ export function isMinorAmount(x: unknown): x is number {
 
 const DEC_RE = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
 
+// Longest accepted text representation, mirroring src/mandata/money.py.
+// Legitimate amounts need at most a few dozen characters; the bound keeps
+// every downstream integer construction small whatever exponent or digit
+// count an adversarial input carries. Whitespace is rejected rather than
+// trimmed: trimming is silent normalisation, and Python and JavaScript
+// disagree about which characters are whitespace.
+const MAX_INPUT_LENGTH = 1000;
+
 /**
  * Convert a major-unit decimal (`"49.99"`) to minor units (`4999`).
  *
@@ -60,7 +68,11 @@ export function toMinor(value: string | number | bigint, currency: string): numb
   if (typeof value === "number" && !Number.isInteger(value)) {
     throw new TypeError("pass amounts as decimal strings, ints or Decimal — never float");
   }
-  const m = DEC_RE.exec(String(value).trim());
+  const text = String(value);
+  if (text.length > MAX_INPUT_LENGTH) {
+    throw new ValueError(`amount representation exceeds ${MAX_INPUT_LENGTH} characters`);
+  }
+  const m = DEC_RE.exec(text);
   if (!m) throw new ValueError(`not a decimal amount: ${value}`);
   // Groups: m[2]/m[3] are the integer/fraction of the leading-digit form,
   // m[4] is the fraction of the leading-dot form (".5"); the alternatives

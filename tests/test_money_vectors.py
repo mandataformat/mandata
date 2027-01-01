@@ -46,7 +46,16 @@ def test_to_minor_vectors(v):
     inp = v["input"]
     expect = v["expect"]
     if "minor" in expect:
-        for form in (inp, Decimal(inp)):
+        # The Decimal form is tested alongside the string form wherever the
+        # input is representable as a Decimal at all. Inputs whose exponent
+        # exceeds the decimal module's representable range (e.g. 0e<50 nines>)
+        # have no Decimal form; the string form is authoritative there.
+        try:
+            decimal_form = Decimal(inp)
+        except Exception:
+            decimal_form = None
+        forms = (inp,) if decimal_form is None else (inp, decimal_form)
+        for form in forms:
             got = to_minor(form, v["currency"])
             assert got == expect["minor"], (
                 f"{v['id']}: to_minor({inp!r}, {v['currency']}) = {got}, "

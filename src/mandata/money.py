@@ -68,13 +68,21 @@ def is_minor_amount(x) -> bool:
 # both implementations: ASCII digits, optional sign, optional single decimal
 # point (either side may be empty but not both), optional scientific exponent.
 # Everything else — numeral systems of other scripts, locale separators,
-# underscores — is upstream normalisation, deliberately outside the boundary:
-# Python's Decimal parser accepts all of those, which is exactly why parsing
-# cannot be delegated to it.
+# underscores, surrounding whitespace — is upstream normalisation, deliberately
+# outside the boundary: Python's Decimal parser accepts several of those, which
+# is exactly why parsing cannot be delegated to it. Whitespace is rejected
+# rather than stripped, because stripping is silent normalisation and because
+# Python and JavaScript disagree about which characters are whitespace.
 # [0-9] rather than \d: Python's \d matches Unicode digits, so Arabic-Indic
 # and other numeral systems would pass the grammar while the TypeScript gate
 # (where \d is ASCII-only) refuses them. ASCII digits only, everywhere.
 _DEC_RE = re.compile(r"^([+-]?)(?:([0-9]+)(?:\.([0-9]*))?|\.([0-9]+))(?:[eE]([+-]?[0-9]+))?$")
+
+# Longest accepted text representation. Legitimate amounts need at most a few
+# dozen characters; the bound keeps every downstream integer construction
+# small (and far below Python's configurable int-conversion digit limit),
+# whatever exponent or digit count an adversarial input carries.
+MAX_INPUT_LENGTH = 1000
 
 
 def _digits_and_exponent(value: str | int | Decimal) -> tuple[bool, str, int]:
@@ -92,7 +100,9 @@ def _digits_and_exponent(value: str | int | Decimal) -> tuple[bool, str, int]:
         return sign == 1, "".join(map(str, digits)) or "0", int(exp)
     if isinstance(value, int) and not isinstance(value, bool):
         return value < 0, str(abs(value)), 0
-    text = str(value).strip()
+    text = str(value)
+    if len(text) > MAX_INPUT_LENGTH:
+        raise ValueError(f"amount representation exceeds {MAX_INPUT_LENGTH} characters")
     m = _DEC_RE.match(text)
     if m is None:
         raise ValueError(f"not a decimal amount: {value!r}")

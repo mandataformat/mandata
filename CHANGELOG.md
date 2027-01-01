@@ -1,3 +1,29 @@
+## [Unreleased] — exact monetary conversion, strict canonical grammar (#94, #96, #103)
+
+**Intentional compatibility change at the conversion edge.** `to_minor` now
+validates the original text representation against one canonical ASCII
+grammar, identical in the Python reference and the TypeScript port, before
+any arithmetic. Inputs the Python implementation previously accepted through
+`Decimal`'s lenient parser now reject in both implementations:
+
+- underscore separators (`1_000`), non-ASCII digits (Arabic-Indic, fullwidth
+  and other numeral systems) and locale shapes are upstream normalisation
+  concerns, deliberately outside the security boundary;
+- leading or trailing whitespace rejects rather than being stripped,
+  because stripping is silent normalisation and because Python and
+  JavaScript disagree about which characters count as whitespace;
+- text representations beyond 1000 characters reject as non-decimal.
+
+Conversion is exact digit arithmetic in both implementations: no Decimal
+operations (which honour the process arithmetic context and could corrupt
+valid conversions, verified in #94), and magnitude is checked before any
+power of ten is constructed, so hostile scientific exponents and long inputs
+are decided in bounded work (#96). Zero times any exponent is exactly zero.
+Cross-language agreement is no longer pinned only by the vector corpus: the
+differential harness (`tools/differential_money_*.py`) generates adversarial
+inputs across the grammar shape space and requires byte-identical outcomes
+from both implementations, with zero unexplained divergence as the target (#103).
+
 ## [0.5.0] — 4 February 2026: credential security remediation (MMF v0.6)
 
 - **Security release: the credential canonicalization defect present in every published release (v0.1.0 through v0.4.30) is corrected.** The v0.5 credential signed an authority representation that omitted authority-bearing fields added after the original design (merchant categories, geographic scope, action kinds, allowed destinations, confirm and decay parameters), canonicalized collections through a visible delimiter so distinct collections collided byte-identically, and had no version boundary. A credential could remain valid over authority materially different from what the principal signed. The full audit is on issue #106; the specification is `spec/drafts/mmf-v0.6-canonical-format.md`.
