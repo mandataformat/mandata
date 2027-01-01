@@ -5,6 +5,18 @@
  * reaches an authorization decision. Conversion from decimal major-unit
  * values happens at the edge (adapters), here, and refuses — never rounds —
  * values with more precision than the currency's minor unit.
+ *
+ * The input-type contract is explicit runtime validation, not coercion:
+ * canonical decimal strings, integer-valued numbers and bigint are accepted
+ * subject to exactness and range checks; fractional numbers, booleans,
+ * arrays, objects and null are rejected. One representational caveat matters
+ * for security: JavaScript cannot distinguish 100.0 from 100 after parsing,
+ * and a fractional JSON number can round to an integer during parsing, so
+ * Number.isInteger() can never prove the original wire value was an exact
+ * integer. For untrusted monetary input, integrations should pass the
+ * canonical decimal string from the rail, or validate the original numeric
+ * representation through lossless parsing, rather than trusting a parsed
+ * number's type or integrality.
  */
 
 import { ValueError } from "./errors";
@@ -49,6 +61,14 @@ export function isMinorAmount(x: unknown): x is number {
 
 const DEC_RE = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
 
+// Longest accepted text representation, mirroring src/mandata/money.py.
+// Legitimate amounts need at most a few dozen characters; the bound keeps
+// every downstream integer construction small whatever exponent or digit
+// count an adversarial input carries. Whitespace is rejected rather than
+// trimmed: trimming is silent normalisation, and Python and JavaScript
+// disagree about which characters are whitespace.
+const MAX_INPUT_LENGTH = 1000;
+
 /**
  * Convert a major-unit decimal (`"49.99"`) to minor units (`4999`).
  *
@@ -57,27 +77,55 @@ const DEC_RE = /^([+-]?)(?:(\d+)(?:\.(\d*))?|\.(\d+))(?:[eE]([+-]?\d+))?$/;
  * being rounded, so a conversion can never change an amount.
  */
 export function toMinor(value: string | number | bigint, currency: string): number {
+  // Explicit runtime type validation before any string conversion: without
+  // this guard String(value) coerces unsupported types into valid monetary
+  // strings (String([1]) is "1"), smuggling malformed input past the grammar.
   if (typeof value === "number" && !Number.isInteger(value)) {
     throw new TypeError("pass amounts as decimal strings, ints or Decimal — never float");
   }
-  const m = DEC_RE.exec(String(value).trim());
+  if (typeof value !== "string" && typeof value !== "number" && typeof value !== "bigint") {
+    throw new TypeError(`amounts must be decimal strings, ints or Decimal, got ${typeof value}`);
+  }
+  const text = String(value);
+  if (text.length > MAX_INPUT_LENGTH) {
+    throw new ValueError(`amount representation exceeds ${MAX_INPUT_LENGTH} characters`);
+  }
+  const m = DEC_RE.exec(text);
   if (!m) throw new ValueError(`not a decimal amount: ${value}`);
   // Groups: m[2]/m[3] are the integer/fraction of the leading-digit form,
   // m[4] is the fraction of the leading-dot form (".5"); the alternatives
   // are exclusive. m[5] is the scientific exponent.
   const intPart = m[2] ?? "0";
   const fracPart = m[3] ?? m[4] ?? "";
+  const digits = intPart + fracPart;
   const shift = exponent(currency) + (m[5] ? Number(m[5]) : 0) - fracPart.length;
-  let scaled = BigInt((m[1] === "-" ? "-" : "") + intPart + fracPart);
-  if (shift >= 0) {
-    scaled *= 10n ** BigInt(shift);
-  } else {
-    const div = 10n ** BigInt(-shift);
-    if (scaled % div !== 0n) {
+  // Exact digit arithmetic, mirroring src/mandata/money.py. Magnitude is
+  // checked before any power of ten is constructed, so hostile scientific
+  // exponents cannot force enormous intermediate integers.
+  const significant = digits.replace(/^0+/, "") || "0";
+  const isZero = /^0*$/.test(digits);
+  if (isZero) {
+    // Zero times any magnitude is zero, and building the power of ten first
+    // would turn a trivial input into unbounded work.
+    return 0;
+  }
+  let resultDigits: string;
+  if (shift < 0) {
+    // Exactness requires enough trailing zeros to divide by 10^-shift.
+    const trailingZeros = digits.length - digits.replace(/0+$/, "").length;
+    if (-shift > digits.length || trailingZeros < -shift) {
       throw new ValueError(`${value} has more precision than ${currency} allows`);
     }
-    scaled /= div;
+    resultDigits = significant.slice(0, Math.max(significant.length + shift, 0)) || "0";
+  } else {
+    // digit count of the result is len(significant) + shift; beyond 17 the
+    // value certainly overflows, so refuse before constructing it
+    if (shift + significant.length > 17) {
+      throw new ValueError(`${value} exceeds the maximum representable amount`);
+    }
+    resultDigits = significant + "0".repeat(shift);
   }
+  const scaled = BigInt((m[1] === "-" ? "-" : "") + resultDigits);
   if (scaled > BigInt(MAX_AMOUNT) || scaled < BigInt(-MAX_AMOUNT)) {
     // Beyond the shared safe-integer ceiling a JavaScript number cannot
     // represent the value exactly, so conversion must refuse rather than
