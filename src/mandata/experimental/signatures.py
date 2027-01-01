@@ -41,14 +41,17 @@ import hashlib
 from nacl.exceptions import BadSignatureError
 from nacl.signing import SigningKey, VerifyKey
 
-from .artifacts import ArtifactError, ArtifactSchema, decode_artifact, encode_artifact
+from .artifacts import (
+    MAX_ARTIFACT_BYTES,
+    ArtifactError,
+    ArtifactSchema,
+    decode_artifact,
+    encode_artifact,
+)
 
 try:
     from cryptography.exceptions import InvalidSignature as _PQInvalidSignature
-    from cryptography.hazmat.primitives.asymmetric.mldsa import (
-        MLDSA87PrivateKey,
-        MLDSA87PublicKey,
-    )
+    from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA87PrivateKey, MLDSA87PublicKey
 
     _HAS_MLDSA = True
 except ImportError:  # pragma: no cover - depends on installed cryptography version
@@ -103,6 +106,48 @@ _REGISTRY = {
 # ML-DSA context parameter binding experimental signatures to their domain
 _PQ_CONTEXT = b"MMF-EXP-SIG-1"
 
+# Exact component sizes, validated before any backend invocation so malformed
+# cryptographic material is a controlled refusal rather than a backend
+# exception escaping the decision interface. Ed25519 signatures per RFC 8032;
+# ML-DSA-87 sizes per FIPS 204.
+ED25519_SIGNATURE_BYTES = 64
+MLDSA87_SIGNATURE_BYTES = 4627
+MLDSA87_PUBLIC_KEY_BYTES = 2592
+
+# Signed payloads are canonical artifact bytes, so no legitimate payload
+# exceeds the P1 artifact bound. Enforced before any hashing or encoding:
+# resource limits come before expensive processing, always.
+MAX_PAYLOAD_BYTES = MAX_ARTIFACT_BYTES
+
+
+def _validate_payload(payload_bytes) -> bytes:
+    """Validate the payload ONCE and capture the byte representation used
+    throughout the operation. bytes() is a conversion constructor, not a
+    type check: bytes(1000) is a thousand zero bytes, so conversion before
+    validation would reintroduce the representation-confusion class P1
+    eliminated. The size bound is enforced before hashing or copying."""
+    if not isinstance(payload_bytes, bytes):
+        raise TypeError("signed payload must be bytes")
+    if len(payload_bytes) > MAX_PAYLOAD_BYTES:
+        raise ArtifactError(
+            "payload exceeds the canonical artifact size bound: payloads are canonical "
+            "artifact bytes and no legitimate artifact approaches this size"
+        )
+    return payload_bytes
+
+
+def _validate_identity_metadata(purpose: str, signer: str, key_version: int) -> None:
+    """Signed identity metadata invariants, enforced identically in signing
+    and verification: a correct signer never produces artifacts violating
+    them, so violations in verification mean hand-crafted input and fail as
+    malformed input rather than as verification decisions."""
+    if not isinstance(purpose, str) or not purpose:
+        raise ArtifactError("signature purpose must be a non-empty string")
+    if not isinstance(signer, str) or not signer:
+        raise ArtifactError("signer identity must be a non-empty string")
+    if not isinstance(key_version, int) or isinstance(key_version, bool) or key_version < 1:
+        raise ArtifactError("key version must be a positive integer within the safe range")
+
 
 def _preimage_bytes(
     profile: str, purpose: str, signer: str, key_version: int, payload: bytes
@@ -148,8 +193,15 @@ def sign_payload(
             raise ArtifactError("ML-DSA-87 support unavailable: install mandata[pq]")
     elif pq_signing_key is not None:
         raise ArtifactError("classical profile forbids a pq signing key: composition is exact")
-    if not isinstance(payload_bytes, bytes):
-        raise TypeError("signed payload must be bytes")
+    if not isinstance(signing_key, SigningKey):
+        raise ArtifactError("classical signing key must be an Ed25519 key: composition is exact")
+    if profile == PROFILE_HYBRID and not isinstance(pq_signing_key, MLDSA87PrivateKey):
+        raise ArtifactError(
+            "hybrid profile requires an ML-DSA-87 signing key exactly: no other algorithm "
+            "or parameter set can produce an artifact labeled with this profile"
+        )
+    _validate_identity_metadata(purpose, signer, key_version)
+    payload_bytes = _validate_payload(payload_bytes)
     preimage = _preimage_bytes(profile, purpose, signer, key_version, payload_bytes)
     signature = signing_key.sign(preimage).signature
     pq_signature = None
@@ -213,10 +265,9 @@ def verify_payload(
     and key_version returned here are exactly the inputs it needs."""
     if expected_profile not in PROFILES:
         raise ArtifactError("unknown expected profile: verification fails closed")
-    try:
-        schema, fields = decode_artifact(artifact_bytes, _REGISTRY)
-    except ArtifactError:
-        raise
+    if not isinstance(verify_key, VerifyKey):
+        raise ArtifactError("classical verify key must be an Ed25519 key: composition is exact")
+    schema, fields = decode_artifact(artifact_bytes, _REGISTRY)
     if schema != ARTIFACT_SCHEMA:
         raise ArtifactError("not a signature-artifact of the supported version")
 
@@ -238,18 +289,37 @@ def verify_payload(
         return reject("signer_mismatch")
     if expected_key_version is not None and fields["key_version"] != expected_key_version:
         return reject("key_version_mismatch")
-    if hashlib.sha256(bytes(payload_bytes)).digest() != fields["payload_hash"]:
+    _validate_identity_metadata(purpose, fields["signer"], fields["key_version"])
+    payload_bytes = _validate_payload(payload_bytes)
+    if hashlib.sha256(payload_bytes).digest() != fields["payload_hash"]:
         return reject("payload_mismatch")
     preimage = _preimage_bytes(
         presented, purpose, fields["signer"], fields["key_version"], payload_bytes
     )
+    # Component lengths are validated BEFORE backend invocation: PyNaCl
+    # raises ValueError (not BadSignatureError) for wrong-length signatures,
+    # and backend exceptions must never escape the decision interface.
+    # Malformed components are a distinct controlled refusal from
+    # mathematically invalid signatures in both languages.
+    if len(fields["signature"]) != ED25519_SIGNATURE_BYTES:
+        return reject("signature_malformed")
     try:
         verify_key.verify(preimage, fields["signature"])
-    except BadSignatureError:
+    except (BadSignatureError, ValueError):
         return reject("bad_signature")
     if presented == PROFILE_HYBRID:
         if pq_verify_key is None:
             return reject("pq_key_required")
+        if not _HAS_MLDSA:
+            # Controlled refusal, never a NameError from the failed optional
+            # import, and never a silent fallback to classical-only
+            # verification: the hybrid requirement does not disappear when
+            # the backend does.
+            return reject("pq_backend_unavailable")
+        if len(fields["pq_signature"]) != MLDSA87_SIGNATURE_BYTES:
+            return reject("pq_signature_malformed")
+        if not isinstance(pq_verify_key, bytes) or len(pq_verify_key) != MLDSA87_PUBLIC_KEY_BYTES:
+            return reject("pq_key_malformed")
         try:
             MLDSA87PublicKey.from_public_bytes(pq_verify_key).verify(
                 fields["pq_signature"], preimage, _PQ_CONTEXT
