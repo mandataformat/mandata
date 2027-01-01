@@ -7,9 +7,9 @@ tests exercise the two primitives together because neither accepts alone.
 """
 
 from hashlib import sha256
+from typing import ClassVar
 
 import pytest
-from typing import ClassVar
 from nacl.signing import SigningKey
 
 from mandata.experimental.registry import (
