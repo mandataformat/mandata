@@ -585,7 +585,6 @@ class TestCorrectionAEffectiveContinuity:
         assert effectiveness_at(h.store, "agent-7", 2, h.store.head_position(), h.clock) == "suspended"
         # and the predecessor is retired atomically by the replacement
         assert effectiveness_at(h.store, "agent-7", 1, h.store.head_position(), h.clock) == "suspended"
-        h2pos = h.store.head_position()
         h.tick(1)
         r, _ = h.act("reinstatement", "agent-7", h.revoker_sk, "revoker-1", 1)
         assert r.committed
