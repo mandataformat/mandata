@@ -21,7 +21,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 
-from mandata import Bounds, EvidenceLog, Mandate, claim, enforce, settle, void  # noqa: E402
+from mandata import Bounds, EvidenceLog, Mandate, claim, enforce, settle, void
 
 
 def fresh():
@@ -76,7 +76,7 @@ def probe() -> dict:
     # field evidencing transmission, receipt or acknowledgement.
     m, log = fresh()
     d4 = enforce(m, "shop", 5000, currency="GBP", evidence_log=log, tx_id="tx-s4")
-    rec = [r for r in log.records if r.tx_id == "tx-s4" and r.event == "DECISION"][0]
+    rec = next(r for r in log.records if r.tx_id == "tx-s4" and r.event == "DECISION")
     rf = sorted(f for f in rec.__dataclass_fields__ if not f.startswith("_"))
     df = sorted(f for f in d4.__dataclass_fields__ if not f.startswith("_"))
     results["s4_record_fields"] = rf
