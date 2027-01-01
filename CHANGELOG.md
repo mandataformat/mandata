@@ -1,12 +1,18 @@
-## [Unreleased] — maintenance: monetary exactness, TS revalidation parity, differential infrastructure
+## [0.6.0] — 1 January 2027: monetary exactness, TS revalidation parity, differential infrastructure
+
+**Version nomenclature, stated once because it confuses:** the package version
+(0.6.0, both artifacts) and the MMF credential canonical format version
+(MMF v0.6, unchanged since package v0.5.0) are different objects. This release
+does not change the credential format, the evidence-chain format or the SQLite
+store format: evidence chains and stores created under v0.5.0 verify and read
+byte-identically under v0.6.0, verified against published artifacts.
+
 
 **TypeScript signed-revalidation parity (#108).** The TypeScript gate now implements principal-signed revalidation instructions with byte-level cross-language conformance against the Python reference, closing the last signed-instruction capability gap between the implementations. Shared vector corpora pin issuance, verification, expiry binding, continuity and the negative cases in both languages.
 
 **Dataset contamination guard (#104).** CI now scans every tracked file for exact third-party benchmark dataset content, dataset file names and bulk study-schema JSONL, with the pinned dataset hash verifying the reference copy itself. The guard reduces accidental dataset contamination; it is not a universal detector of transformed or repackaged third-party data.
 
 **Security documentation.** SECURITY.md now states explicitly what the format does and does not cover regarding agent reporting honesty (#64): enforcement bounds what an agent can do, not what it says happened, and decision records do not independently establish that funds moved.
-
-## [Unreleased] — exact monetary conversion, strict canonical grammar (#94, #96, #103)
 
 **Intentional compatibility change at the conversion edge.** `to_minor` now
 validates the original text representation against one canonical ASCII
@@ -41,7 +47,18 @@ original representation through lossless parsing. The differential-testing
 result for this work is zero divergence across the supported shared runtime
 input corpus; it is not a claim of equivalence across every possible raw
 JSON representation, which the runtimes themselves cannot express.
-Cross-language agreement is no longer pinned only by the vector corpus: the
+
+**Migration guidance for the intentional conversion change.** Integrations
+passing canonical decimal strings or integers need no changes. Integrations
+that previously relied on lenient parsing must normalize upstream of the
+gate: strip whitespace and underscores, convert localized or non-ASCII
+numerals, and never pass floats, booleans, arrays, mappings or null. For
+untrusted monetary input, pass the original decimal string from the rail or
+validate through lossless parsing: a fractional JSON number can round to an
+integer during JavaScript parsing, so a parsed number's integrality cannot
+prove the wire representation was exact. The conversion surface rejects
+rather than normalizes by design, because silent normalization at the
+security boundary is how amount substitution starts.Cross-language agreement is no longer pinned only by the vector corpus: the
 differential harness (`tools/differential_money_*.py`) generates adversarial
 inputs across the grammar shape space and requires byte-identical outcomes
 from both implementations, with zero unexplained divergence as the target (#103).
