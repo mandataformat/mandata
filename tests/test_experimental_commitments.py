@@ -357,10 +357,6 @@ def test_error_messages_do_not_echo_supplied_values():
         lambda: create_commitment(PROFILE, probe, SLOT, ctx(), b"x"),
         lambda: create_commitment(PROFILE, PURPOSE, probe, ctx(), b"x"),
     ):
-        try:
+        with pytest.raises(CommitmentError) as err:
             call()
-            raise AssertionError("must reject")
-        except CommitmentError as exc:
-            assert probe not in str(exc)
-        except Exception:
-            pass  # TypeError etc. carry no echo either way
+        assert probe not in str(err.value)
