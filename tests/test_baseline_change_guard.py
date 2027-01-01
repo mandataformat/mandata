@@ -4,7 +4,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "tools"))
 
-import baseline_change_guard as g  # noqa: E402
+import baseline_change_guard as g
 
 
 class TestNameStatusZParsing:
