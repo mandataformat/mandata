@@ -61,6 +61,15 @@ def v_null() -> tuple[bytes, bytes]:
     return b"n", b""
 
 
+def v_bytes(data: bytes) -> tuple[bytes, bytes]:
+    """Opaque binary, tagged "y" ("b" is boolean). Keys, signatures and
+    blinding factors are bytes, not text: encoding them as strings would
+    invite encoding-layer confusion, and byte-exactness is the whole point."""
+    if not isinstance(data, bytes):
+        raise TypeError(f"canonical bytes expected bytes, got {type(data).__name__}")
+    return b"y", data
+
+
 def v_collection(
     items: list[tuple[bytes, bytes]], *, order_significant: bool = False
 ) -> tuple[bytes, bytes]:
