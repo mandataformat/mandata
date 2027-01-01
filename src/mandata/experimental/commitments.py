@@ -197,7 +197,7 @@ class CommitmentOpening:
     storage and is then dropped, never carried in long-lived structures,
     evidence exports, exception messages or logs."""
 
-    __slots__ = ("_commitment", "_purpose", "_slot", "_profile", "_context", "_content", "_factor")
+    __slots__ = ("_commitment", "_content", "_context", "_factor", "_profile", "_purpose", "_slot")
 
     def __init__(
         self,
