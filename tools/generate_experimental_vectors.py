@@ -82,6 +82,29 @@ POSITIVE_VALUES = [
         "revoked_at_ms": 1700000000000,
         "reason": "key compromise",
     },
+    {
+        # composed Unicode (single codepoint U+00E9) must survive byte-exactly;
+        # the canonical form never normalizes, so composed and decomposed
+        # forms of the same visible text are distinct artifacts
+        "identity": "caf\u00e9-composed",
+        "revoked_at_ms": 1,
+        "reason": None,
+    },
+    {
+        # decomposed: e + combining acute U+0301 (two codepoints, three bytes)
+        "identity": "cafe\u0301-decomposed",
+        "revoked_at_ms": 2,
+        "reason": "embedded\x00NUL and astral \U0001d518",
+    },
+    {
+        # binary fields hold arbitrary byte values: NUL, 0xff, everything
+        "identity": "binary-edge",
+        "key": bytes(range(256)),
+        "key_version": 2**53 - 1,
+        "active": False,
+        "external_ref": "",
+        "roles": ["", "a"],
+    },
 ]
 
 
@@ -101,14 +124,74 @@ def tagged(v):
     raise TypeError(type(v))
 
 
+POSITIVE_SCHEMA = [0, 0, 1, 1, 1, 0]
+
 positives = []
 for i, vals in enumerate(POSITIVE_VALUES):
-    schema_idx = 0 if i < 2 else 1
+    schema_idx = POSITIVE_SCHEMA[i]
     data = encode_artifact(schema(schema_idx), vals)
     positives.append(
         {
             "schema": schema_idx,
             "values": {k: tagged(v) for k, v in vals.items()},
+            "canonical_hex": data.hex(),
+        }
+    )
+
+# --- seeded deterministic corpus -----------------------------------------------
+# A seeded PRNG generates a broad corpus of varied artifacts; the exact bytes
+# are pinned here, so both implementations verify byte-identity over a corpus
+# far beyond hand-written vectors. Deterministic: same seed, same corpus,
+# forever. This is the deterministic differential mechanism: one corpus, two
+# implementations, byte-exact agreement or failure.
+
+import random
+
+rng = random.Random(20260613)
+CORPUS_COUNT = 150
+
+ALPHABET = "abcxyz019 -_" + "\u00fc\u00e9\u20ac\U0001d518" + "\x00\t"
+
+
+def rand_text():
+    return "".join(rng.choice(ALPHABET) for _ in range(rng.randrange(0, 12)))
+
+
+def rand_bytes():
+    return bytes(rng.randrange(256) for _ in range(rng.randrange(0, 40)))
+
+
+corpus = []
+for _ in range(CORPUS_COUNT):
+    if rng.randrange(2) == 0:
+        schema_idx = 0
+        vals = {
+            "identity": rand_text(),
+            "key": rand_bytes(),
+            "key_version": rng.randrange(-(2**53) + 1, 2**53 - 1),
+            "active": rng.randrange(2) == 0,
+            "external_ref": None if rng.randrange(2) else rand_text(),
+            "roles": sorted({rand_text() for _ in range(rng.randrange(0, 4))}),
+        }
+    else:
+        schema_idx = 1
+        vals = {
+            "identity": rand_text(),
+            "revoked_at_ms": rng.randrange(0, 2**53 - 1),
+            "reason": None if rng.randrange(2) else rand_text(),
+        }
+    data = encode_artifact(schema(schema_idx), vals)
+    # pin the canonically normalized values: decode returns set collections
+    # in canonical encoded-byte order, which differs from codepoint order
+    # whenever element lengths differ, so the pinned values must be the
+    # round-tripped form for exact equality to hold in both languages
+    _, canonical_vals = decode_artifact(
+        data, {(schema(schema_idx).artifact_type, schema(schema_idx).version): schema(schema_idx)}
+    )
+    corpus.append(
+        {
+            "schema": schema_idx,
+            "values": {k: tagged(v) for k, v in canonical_vals.items()},
             "canonical_hex": data.hex(),
         }
     )
@@ -267,10 +350,57 @@ neg(
     ),
 )
 
+# --- unicode negatives: malformed UTF-8 inside a string field -------------------
+# Each splices invalid bytes into the identity string with correct lengths,
+# so rejection must come from UTF-8 validation, never length confusion.
+
+
+def with_identity(raw_bytes):
+    return assemble(reg_entries(identity=lambda: entry("identity", b"s", raw_bytes)))
+
+
+neg("utf8 encoded surrogate (CESU) in string", with_identity(b"a\xed\xa0\x80b"))
+neg("utf8 overlong encoding in string", with_identity(b"a\xc0\xafb"))
+neg("utf8 truncated multibyte sequence", with_identity(b"a\xc3"))
+neg("utf8 continuation byte without leader", with_identity(b"a\x80b"))
+neg("utf8 byte 0xff impossible", with_identity(b"a\xffb"))
+
+# duplicate elements in a set collection: sorted correctly, yet invalid
+neg(
+    "duplicate elements in set collection",
+    assemble(
+        reg_entries(
+            roles=lambda: entry(
+                "roles",
+                b"l",
+                b"3:"
+                + lp(b"s")
+                + lp(b"z")
+                + lp(b"s")
+                + lp(b"presenter")
+                + lp(b"s")
+                + lp(b"presenter"),
+            )
+        )
+    ),
+)
+
+# length prefix digit count beyond the maximum encodable length
+neg("length prefix digit count overflow", b"99999999:x")
+
+# collection count digit overflow
+neg(
+    "collection count digit overflow",
+    assemble(
+        reg_entries(roles=lambda: entry("roles", b"l", b"99999999:" + lp(b"s") + lp(b"presenter")))
+    ),
+)
+
 out = {
     "format": "experimental-artifact-vectors-v1",
     "schemas": SCHEMAS,
     "positive": positives,
+    "corpus": corpus,
     "negative": negatives,
 }
 
@@ -280,7 +410,7 @@ path.write_text(json.dumps(out, indent=1) + "\n")
 # self-check: positives round-trip, every negative rejects with ArtifactError
 registry = {(s["artifact_type"], s["version"]): schema(i) for i, s in enumerate(SCHEMAS)}
 failures = []
-for p in positives:
+for p in positives + corpus:
     vals = {
         k: (bytes.fromhex(v["v"]) if v["t"] == "y" else v.get("v")) for k, v in p["values"].items()
     }
@@ -299,4 +429,6 @@ for n in negatives:
 if failures:
     print("VECTOR SELF-CHECK FAILURES:", failures)
     sys.exit(1)
-print(f"wrote {len(positives)} positive and {len(negatives)} negative vectors; self-check passed")
+print(
+    f"wrote {len(positives)} positive, {len(corpus)} corpus, {len(negatives)} negative vectors; self-check passed"
+)

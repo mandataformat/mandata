@@ -14,6 +14,13 @@ export const ARTIFACT_FORMAT = "MMF-EXP-ARTIFACT-v1";
  * to it in both implementations so accept/reject decisions cannot diverge. */
 export const MAX_SAFE_INT = 2 ** 53 - 1;
 
+/** Resource bounds, enforced identically in both implementations before any
+ * allocation, iteration or conversion. Length validation precedes everything;
+ * see the Python module for the rationale. */
+export const MAX_ARTIFACT_BYTES = 1048576;
+export const MAX_COLLECTION_ITEMS = 4096;
+const MAX_LENGTH_DIGITS = String(MAX_ARTIFACT_BYTES).length;
+
 export const KINDS = [
   "string",
   "string?",
@@ -45,6 +52,13 @@ export function makeSchema(
 ): ArtifactSchema {
   if (!artifactType || typeof artifactType !== "string") {
     throw new Error("artifact schema requires a non-empty type name");
+  }
+  if (!/^[A-Za-z0-9_-]+$/.test(artifactType)) {
+    throw new Error(
+      "artifact type names are a closed vocabulary: ASCII alphanumerics, " +
+        "hyphen and underscore only, so registry keys cannot be ambiguous and " +
+        "type names carry no control characters into canonical bytes",
+    );
   }
   if (!Number.isInteger(version) || version < 1) {
     throw new Error("artifact schema version must be a positive integer");
@@ -92,6 +106,16 @@ function encodeValuePair(kind: string, value: ArtifactValue): [Buffer, Buffer] {
     if (!Array.isArray(value)) {
       throw new TypeError(`artifact strings field expected array, got ${typeof value}`);
     }
+    if (value.length > MAX_COLLECTION_ITEMS) {
+      throw new ArtifactError("collection exceeds the maximum item count");
+    }
+    if (new Set(value).size !== value.length) {
+      throw new ArtifactError(
+        "duplicate elements in a set collection: duplicates are meaningless " +
+          "in a set yet would encode to distinct bytes, so canonical uniqueness " +
+          "requires rejecting them rather than encoding or silently deduplicating",
+      );
+    }
     return vCollection(value.map((v) => vString(v)));
   }
   throw new ArtifactError(`unknown artifact field kind ${kind}`);
@@ -114,12 +138,19 @@ export function encodeArtifact(
       return [name, tag, value] as [string, Buffer, Buffer];
     }),
   );
-  return Buffer.concat([
+  const out = Buffer.concat([
     entry("format", ...vString(ARTIFACT_FORMAT)),
     entry("artifact_type", ...vString(schema.artifactType)),
     entry("artifact_version", ...vInt(schema.version)),
     entry("body", ...body),
   ]);
+  if (out.length > MAX_ARTIFACT_BYTES) {
+    throw new ArtifactError(
+      "encoded artifact exceeds the maximum artifact size: the size bound is " +
+        "enforced at encode as well as decode so the two directions cannot disagree",
+    );
+  }
+  return out;
 }
 
 // --- strict parsing -------------------------------------------------------------
@@ -138,6 +169,9 @@ function parseLp(data: Buffer, pos: number): [Buffer, number] {
   }
   if (digits.length > 1 && digits[0] === 48) {
     throw new ArtifactError("length prefix has a leading zero: non-canonical");
+  }
+  if (digits.length > MAX_LENGTH_DIGITS) {
+    throw new ArtifactError("length prefix digit count exceeds the maximum encodable length");
   }
   const length = Number(digits.toString("ascii"));
   const start = end + 1;
@@ -199,6 +233,9 @@ function parseCounted(data: Buffer): [Buffer, number] {
   }
   if (digits.length > 1 && digits[0] === 48) {
     throw new ArtifactError("container count has a leading zero: non-canonical");
+  }
+  if (digits.length > MAX_LENGTH_DIGITS) {
+    throw new ArtifactError("container count digit count exceeds the maximum encodable length");
   }
   return [data.subarray(end + 1), Number(digits.toString("ascii"))];
 }
@@ -263,6 +300,9 @@ function decodeValue(kind: string, name: string, tag: Buffer, value: Buffer): Ar
       throw new ArtifactError(`field ${name} expected collection tag`);
     }
     const [bodyBytes, count] = parseCounted(value);
+    if (count > MAX_COLLECTION_ITEMS) {
+      throw new ArtifactError(`field ${name} collection exceeds the maximum item count`);
+    }
     const items = parseItems(bodyBytes);
     if (items.length !== count) {
       throw new ArtifactError(`field ${name} collection count mismatch`);
@@ -283,6 +323,11 @@ function decodeValue(kind: string, name: string, tag: Buffer, value: Buffer): Ar
         throw new ArtifactError(`field ${name} collection is not in canonical sorted order`);
       }
     }
+    if (new Set(out).size !== out.length) {
+      throw new ArtifactError(
+        `field ${name} collection carries duplicates, which no valid encoding contains`,
+      );
+    }
     return out;
   }
   throw new ArtifactError(`unknown artifact field kind ${kind}`);
@@ -298,6 +343,9 @@ export function decodeArtifact(
 ): [ArtifactSchema, Record<string, ArtifactValue>] {
   if (!Buffer.isBuffer(data)) {
     throw new TypeError("decodeArtifact requires a Buffer");
+  }
+  if (data.length > MAX_ARTIFACT_BYTES) {
+    throw new ArtifactError("artifact exceeds the maximum artifact size");
   }
   let pos = 0;
   const envelope: [string, Buffer, Buffer][] = [];

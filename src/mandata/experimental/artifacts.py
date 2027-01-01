@@ -22,6 +22,17 @@ exactly, set-like collections must be in canonical sorted order, and unknown
 artifact types or versions reject outright. Unsupported profiles fail closed
 rather than being interpreted leniently, because a lenient parser of
 security artifacts is a confusion attack waiting for a victim.
+
+Collection semantics, stated exactly. The "strings" kind is a set: element
+order is not semantic content, so encoding sorts canonically over the
+encoded byte form of each element (length-prefixed tagged bytes, NOT
+codepoint order: the two orderings differ whenever element lengths differ,
+and both implementations sort the encoded form identically). Decoding
+returns elements in that canonical order. Duplicates are meaningless in a
+set but would encode to distinct bytes, so both directions reject them:
+canonical uniqueness is the rule that a valid artifact has exactly one
+canonical byte representation, and silent deduplication would violate it as
+surely as preserving them would.
 """
 
 from __future__ import annotations
@@ -47,6 +58,22 @@ ARTIFACT_FORMAT = "MMF-EXP-ARTIFACT-v1"
 # timestamp machinery uses: artifact integers are confined to it so Python's
 # unbounded ints and TypeScript's doubles make identical decisions.
 MAX_SAFE_INT = MAX_SAFE_MS
+
+# Resource bounds, enforced identically in both implementations before any
+# allocation, iteration or conversion: decoders face adversarial input, and
+# the findings from the monetary conversion work apply here exactly. Length
+# validation precedes everything. Artifacts are small security objects; the
+# bounds are generous for every legitimate use and unreachable in any of
+# them.
+MAX_ARTIFACT_BYTES = 1_048_576  # 1 MiB; canonical mandates are hundreds of bytes
+MAX_COLLECTION_ITEMS = 4096  # roles, scopes and identity lists are single digits in practice
+_MAX_LENGTH_DIGITS = len(str(MAX_ARTIFACT_BYTES))  # longer digit strings reject unconverted
+
+# Nesting depth needs no numeric limit because the schema kinds admit none:
+# the single container kind is a flat collection of scalar strings, so
+# structure is fixed-depth by construction (envelope, body tuple, field,
+# collection item) and recursion cannot arise. That is the stronger form of
+# bound: not a depth counter but a grammar in which deep input is inexpressible.
 
 # Encoding kinds schema fields may declare. Optional kinds encode explicit
 # null when absent: nothing is ever represented by omission, per the v0.6
@@ -80,6 +107,12 @@ class ArtifactSchema:
     def __post_init__(self) -> None:
         if not self.artifact_type or not isinstance(self.artifact_type, str):
             raise ValueError("artifact schema requires a non-empty type name")
+        if not all(c.isascii() and (c.isalnum() or c in "-_") for c in self.artifact_type):
+            raise ValueError(
+                "artifact type names are a closed vocabulary: ASCII alphanumerics, "
+                "hyphen and underscore only, so registry keys cannot be ambiguous and "
+                "type names carry no control characters into canonical bytes"
+            )
         if isinstance(self.version, bool) or not isinstance(self.version, int) or self.version < 1:
             raise ValueError("artifact schema version must be a positive integer")
         names = [n for n, _ in self.fields]
@@ -88,26 +121,6 @@ class ArtifactSchema:
         for name, kind in self.fields:
             if kind not in KINDS:
                 raise ValueError(f"unknown artifact field kind {kind!r} for {name!r}")
-
-
-def _encode_value(kind: str, name: str, value) -> bytes:
-    optional = kind.endswith("?")
-    base = kind[:-1] if optional else kind
-    if value is None:
-        if not optional:
-            raise ArtifactError(f"field {name!r} of kind {kind!r} may not be null")
-        return entry(name, *v_null())
-    if base == "string":
-        return entry(name, *v_string(value))
-    if base == "int":
-        return entry(name, *v_int(value))
-    if base == "bool":
-        return entry(name, *v_bool(value))
-    if base == "bytes":
-        return entry(name, *v_bytes(value))
-    if base == "strings":
-        return entry(name, *v_collection([v_string(v) for v in value]))
-    raise ArtifactError(f"unknown artifact field kind {kind!r}")
 
 
 def encode_artifact(schema: ArtifactSchema, values: dict) -> bytes:
@@ -125,7 +138,7 @@ def encode_artifact(schema: ArtifactSchema, values: dict) -> bytes:
     body = v_tuple(
         [(name, *_encode_value_pair(kind, values[name])) for name, kind in schema.fields]
     )
-    return b"".join(
+    out = b"".join(
         [
             entry("format", *v_string(ARTIFACT_FORMAT)),
             entry("artifact_type", *v_string(schema.artifact_type)),
@@ -133,6 +146,12 @@ def encode_artifact(schema: ArtifactSchema, values: dict) -> bytes:
             entry("body", *body),
         ]
     )
+    if len(out) > MAX_ARTIFACT_BYTES:
+        raise ArtifactError(
+            "encoded artifact exceeds the maximum artifact size: the size bound is "
+            "enforced at encode as well as decode so the two directions cannot disagree"
+        )
+    return out
 
 
 def _encode_value_pair(kind: str, value) -> tuple[bytes, bytes]:
@@ -161,6 +180,14 @@ def _encode_value_pair(kind: str, value) -> tuple[bytes, bytes]:
     if base == "bytes":
         return v_bytes(value)
     if base == "strings":
+        if len(value) > MAX_COLLECTION_ITEMS:
+            raise ArtifactError("collection exceeds the maximum item count")
+        if len(set(value)) != len(value):
+            raise ArtifactError(
+                "duplicate elements in a set collection: duplicates are meaningless "
+                "in a set yet would encode to distinct bytes, so canonical uniqueness "
+                "requires rejecting them rather than encoding or silently deduplicating"
+            )
         return v_collection([v_string(v) for v in value])
     raise ArtifactError(f"unknown artifact field kind {kind!r}")
 
@@ -183,6 +210,8 @@ def _parse_lp(data: bytes, pos: int) -> tuple[bytes, int]:
         raise ArtifactError("length prefix is not decimal digits")
     if len(digits) > 1 and digits[0] == 48:
         raise ArtifactError("length prefix has a leading zero: non-canonical")
+    if len(digits) > _MAX_LENGTH_DIGITS:
+        raise ArtifactError("length prefix digit count exceeds the maximum encodable length")
     length = int(digits)
     start = end + 1
     if start + length > len(data):
@@ -251,6 +280,8 @@ def decode_artifact(
     disagree about."""
     if not isinstance(data, bytes):
         raise TypeError("decode_artifact requires bytes")
+    if len(data) > MAX_ARTIFACT_BYTES:
+        raise ArtifactError("artifact exceeds the maximum artifact size")
     pos = 0
     envelope = []
     while pos < len(data) and len(envelope) < 4:
@@ -347,6 +378,8 @@ def _decode_value(kind: str, name: str, tag: bytes, value: bytes):
         if tag != b"l":
             raise ArtifactError(f"field {name!r} expected collection tag")
         body_bytes, count = _parse_counted(value)
+        if count > MAX_COLLECTION_ITEMS:
+            raise ArtifactError(f"field {name!r} collection exceeds the maximum item count")
         items = _parse_items(body_bytes)
         if len(items) != count:
             raise ArtifactError(f"field {name!r} collection count mismatch")
@@ -361,5 +394,9 @@ def _decode_value(kind: str, name: str, tag: bytes, value: bytes):
         encoded = [lp(b"s") + lp(v.encode("utf-8")) for v in out]
         if encoded != sorted(encoded):
             raise ArtifactError(f"field {name!r} collection is not in canonical sorted order")
+        if len(set(out)) != len(out):
+            raise ArtifactError(
+                f"field {name!r} collection carries duplicates, which no valid encoding contains"
+            )
         return out
     raise ArtifactError(f"unknown artifact field kind {kind!r}")

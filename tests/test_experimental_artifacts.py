@@ -44,7 +44,10 @@ def values_of(p):
 
 
 @pytest.mark.parametrize(
-    "p", VECTORS["positive"], ids=[f"positive-{i}" for i in range(len(VECTORS["positive"]))]
+    "p",
+    VECTORS["positive"] + VECTORS["corpus"],
+    ids=[f"positive-{i}" for i in range(len(VECTORS["positive"]))]
+    + [f"corpus-{i}" for i in range(len(VECTORS["corpus"]))],
 )
 def test_positive_vector_exact_bytes(p):
     vals = values_of(p)
@@ -108,3 +111,100 @@ def test_multibyte_utf8_roundtrip():
     data = encode_artifact(s, vals)
     _, back = decode_artifact(data, REGISTRY)
     assert back == vals
+
+
+def test_encode_rejects_lone_surrogate():
+    """Python rejects lone surrogates at encode time because str.encode raises;
+    the property under test is rejection, not the exception type. JavaScript
+    silently corrupts them into U+FFFD unless guarded, which is why the
+    TypeScript vString carries scalar validation: two distinct runtime inputs
+    must never share one canonical encoding."""
+    s = schema(1)
+    vals = {"identity": "lone\ud800surrogate", "revoked_at_ms": 1, "reason": None}
+    with pytest.raises((UnicodeEncodeError, ArtifactError, ValueError)):
+        encode_artifact(s, vals)
+    vals["identity"] = "lone\udcfflow"
+    with pytest.raises((UnicodeEncodeError, ArtifactError, ValueError)):
+        encode_artifact(s, vals)
+
+
+def test_encode_rejects_oversize_output():
+    s = schema(1)
+    vals = {"identity": "x" * (1024 * 1024), "revoked_at_ms": 1, "reason": None}
+    with pytest.raises(ArtifactError):
+        encode_artifact(s, vals)
+
+
+def test_decode_rejects_oversize_input():
+    with pytest.raises(ArtifactError):
+        decode_artifact(b"9" * (1024 * 1024 + 1), REGISTRY)
+
+
+def test_encode_rejects_oversized_collection():
+    s = schema(0)
+    vals = values_of(VECTORS["positive"][0])
+    vals["roles"] = [f"role-{i}" for i in range(4097)]
+    with pytest.raises(ArtifactError):
+        encode_artifact(s, vals)
+
+
+def test_encode_rejects_duplicate_collection_elements():
+    s = schema(0)
+    vals = values_of(VECTORS["positive"][0])
+    vals["roles"] = ["a", "a"]
+    with pytest.raises(ArtifactError):
+        encode_artifact(s, vals)
+
+
+def test_composed_decomposed_unicode_distinct_and_preserved():
+    """No normalization anywhere in the contract: composed and decomposed
+    forms are distinct artifacts with distinct bytes, each preserved exactly."""
+    s = schema(1)
+    composed = {"identity": "caf\u00e9", "revoked_at_ms": 1, "reason": None}
+    decomposed = {"identity": "cafe\u0301", "revoked_at_ms": 1, "reason": None}
+    cb = encode_artifact(s, composed)
+    db = encode_artifact(s, decomposed)
+    assert cb != db
+    _, back_c = decode_artifact(cb, REGISTRY)
+    _, back_d = decode_artifact(db, REGISTRY)
+    assert back_c["identity"] == "caf\u00e9"
+    assert back_d["identity"] == "cafe\u0301"
+
+
+def test_mutation_invariant_seeded():
+    """Property test, deterministic: for seeded mutations of valid artifacts,
+    decode either rejects or the accepted bytes are canonical (re-encoding
+    them reproduces them exactly). A decoder that silently repairs a
+    non-canonical input fails this test, because the repair would not
+    reproduce the input bytes."""
+    import random
+
+    rng = random.Random(777)
+    for p in VECTORS["positive"] + VECTORS["corpus"][:20]:
+        data = bytes.fromhex(p["canonical_hex"])
+        rejected = 0
+        for _ in range(8):
+            blob = bytearray(data)
+            pos = rng.randrange(len(blob))
+            blob[pos] = rng.randrange(256)
+            try:
+                schema_out, vals = decode_artifact(bytes(blob), REGISTRY)
+                assert encode_artifact(schema_out, vals) == bytes(blob), (
+                    "accepted mutation is not its own canonical re-encoding: "
+                    "the decoder silently repaired something"
+                )
+            except ArtifactError:
+                rejected += 1
+        assert rejected > 0
+
+
+def test_roundtrip_both_directions_on_corpus():
+    """decode(encode(x)) = x for every corpus value, and encode(decode(b)) = b
+    for every pinned canonical byte string: the two directions together are
+    the canonical-uniqueness property."""
+    for p in VECTORS["positive"] + VECTORS["corpus"]:
+        vals = values_of(p)
+        encoded = encode_artifact(schema(p["schema"]), vals)
+        schema_out, back = decode_artifact(encoded, REGISTRY)
+        assert back == vals
+        assert encode_artifact(schema_out, back) == encoded
