@@ -1,10 +1,18 @@
 /**
  * Shared read-only folding of the authoritative event sequence
  * (EXPERIMENTAL). Mirrors the Python module exactly.
+ *
+ * Integrity boundary: folding reconstructs what the store previously
+ * ACCEPTED. It does not independently authenticate that history and
+ * cannot establish its integrity. The integrity assurance for retained
+ * history belongs to the P6 anchoring mechanism, which is why P4/P5
+ * retain the detached authorization proofs and application time of
+ * every event.
  */
 
 import { ArtifactError, decodeArtifact } from "./artifacts";
 import { ACT_SCHEMA, EVENT_SCHEMA, registryArtifactRegistry } from "./registryschemas";
+import { validateTimeMs } from "./store";
 import type { AppliedEvent } from "./store";
 
 export interface RegistrationFacts {
@@ -135,6 +143,12 @@ export function foldEvents(events: readonly AppliedEvent[]): TrustFold {
 }
 
 export function effectiveness(fold: TrustFold, identity: string, keyVersion: number, evalTimeMs: number): string {
+  // The evaluation time is validated inside the shared function so every
+  // consumer inherits the strict rules: historical queries, transactional
+  // evaluation and in-transaction authorization checks all reject
+  // non-integers, fractions, negative values and times beyond the
+  // exact-integer range rather than producing a confident wrong answer.
+  validateTimeMs(evalTimeMs);
   const reg = foldRegistration(fold, identity, keyVersion);
   if (reg === undefined) return "unregistered";
   if (fold.identityRevoked.has(identity)) return "revoked";

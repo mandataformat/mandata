@@ -12,6 +12,15 @@ act-derived state flags and validity windows. Effectiveness evaluation
 combines those facts with a trusted evaluation time at query time, per the
 contract rule that historical event state and time-dependent eligibility
 are distinct questions.
+
+Integrity boundary. Folding reconstructs what the store previously
+ACCEPTED. It does not independently authenticate that history and cannot
+establish its integrity: a store whose retained bytes were tampered with
+after acceptance would fold the tampering. The integrity assurance for
+retained history belongs to the P6 anchoring mechanism, which is why P4/P5
+retain the detached authorization proofs and application time of every
+event: the evidence anchoring requires survives precisely because folding
+alone cannot vouch for it.
 """
 
 from __future__ import annotations
@@ -24,6 +33,7 @@ from .registryschemas import (
     EVENT_SCHEMA,
     registry_artifact_registry,
 )
+from .store import validate_time_ms
 
 
 @dataclasses.dataclass(frozen=True)
@@ -165,7 +175,16 @@ def effectiveness(fold: TrustFold, identity: str, key_version: int, eval_time_ms
     deterministic precedence exactly as the contract fixes: revoked
     dominates suspended dominates temporal ineligibility dominates active.
     This is a pure function of fold plus time: the same inputs always
-    produce the same answer in both languages."""
+    produce the same answer in both languages.
+
+    The evaluation time is validated here, inside the shared function, so
+    every consumer inherits the strict rules: historical queries through
+    effectiveness_at, transactional evaluation through
+    evaluate_in_transaction, and in-transaction authorization checks all
+    reject booleans, non-integers, fractions, negative values and times
+    beyond the exact-integer range, rather than comparing garbage against
+    validity windows and producing a confident wrong answer."""
+    validate_time_ms(eval_time_ms)
     reg = fold.registration(identity, key_version)
     if reg is None:
         return "unregistered"

@@ -1141,6 +1141,16 @@ describe("finding 5: time discipline", () => {
     assert.throws(() => store2.checkClock(2 ** 53));
   });
 
+  test("effectiveness validates eval time internally", () => {
+    const h = new Harness();
+    h.setupAgent();
+    for (const bad of [-1, 1.5, NaN, Infinity, 2 ** 53]) {
+      assert.throws(() => effectivenessAt(h.store, "agent-7", 1, h.store.headPosition(), bad));
+    }
+    assert.equal(effectivenessAt(h.store, "agent-7", 1, h.store.headPosition(), NOW), "active");
+    assert.equal(effectivenessAt(h.store, "agent-7", 1, h.store.headPosition(), 2 ** 53 - 1), "expired");
+  });
+
   test("atomic observation captures consistent head", () => {
     const h = new Harness();
     h.setupAgent();

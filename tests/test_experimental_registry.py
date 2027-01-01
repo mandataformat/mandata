@@ -37,6 +37,7 @@ from mandata.experimental.revocation import (
 )
 from mandata.experimental.signatures import PROFILE_ED25519, sign_payload
 from mandata.experimental.store import AuthoritativeStore, StoreError
+from mandata.experimental.trustfold import effectiveness, fold_events
 
 NOW = 1_700_000_000_000
 WINDOW = 10**9
@@ -1034,6 +1035,21 @@ class TestTimeDiscipline:
         store = AuthoritativeStore()
         with pytest.raises(StoreError):
             store.check_clock(2**53)  # beyond JavaScript exact-integer range: cross-language parity fails closed
+
+    def test_effectiveness_validates_eval_time_internally(self, h):
+        """The shared effectiveness function validates its evaluation time
+        so every consumer inherits strict rules, including historical
+        queries that supply a retrospective time."""
+        h.setup_agent()
+        for bad in (True, -1, 1.5, float("nan"), float("inf"), 2**53):
+            with pytest.raises(StoreError):
+                effectiveness_at(h.store, "agent-7", 1, h.store.head_position(), bad)
+            fold = fold_events(h.store.events_to())
+            with pytest.raises(StoreError):
+                effectiveness(fold, "agent-7", 1, bad)
+        # boundary and normal values still evaluate
+        assert effectiveness_at(h.store, "agent-7", 1, h.store.head_position(), NOW) == "active"
+        assert effectiveness_at(h.store, "agent-7", 1, h.store.head_position(), 2**53 - 1) == "expired"
 
     def test_atomic_observation_captures_consistent_head(self, h):
         """observe_effectiveness binds time and history in one capture: the

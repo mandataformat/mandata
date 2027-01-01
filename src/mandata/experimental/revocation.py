@@ -219,7 +219,18 @@ class Observation:
     when the authoritative state was observed, never when the last event
     happened: a store whose last event is weeks old yields fresh state when
     read now. The entity binding is what prevents an observation of one
-    identity being presented as evidence about another."""
+    identity being presented as evidence about another.
+
+    An observation is a point-in-time capture. It describes effectiveness
+    at the captured head and time exactly, and it establishes nothing
+    about effectiveness at any LATER commit point: an identity active
+    when observed may be suspended a position later. Authority-granting
+    operations must therefore re-evaluate effectiveness inside their own
+    authoritative transaction against the exact history they commit
+    against (evaluate_in_transaction is the primitive), as P7 requires.
+    The observation plus freshness policy answers a different question:
+    whether authoritative state was consulted recently enough to inform
+    a decision, never what the state is now."""
 
     state: str
     head_position: int
