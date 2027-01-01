@@ -1,0 +1,11 @@
+# Protected engineering baseline: changes require explicit review.
+# See baseline/v0.6.0/README.md for the scrutiny rule.
+baseline/                       @ashedrack
+tools/baseline_capture.py       @ashedrack
+tools/baseline_check.py         @ashedrack
+tools/baseline_fixture_gen.py   @ashedrack
+tools/baseline_run.js           @ashedrack
+tools/baseline_run.py           @ashedrack
+tools/baseline_change_guard.py  @ashedrack
+.github/workflows/verify.yml    @ashedrack
+.github/CODEOWNERS              @ashedrack

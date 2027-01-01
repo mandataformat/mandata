@@ -34,6 +34,10 @@ When experimental mechanisms land, this gate runs with no experimental mechanism
 
 The gate is a drift detector, not a proof of execution: in principle a runner could be rewritten to emit the frozen output without performing the operations. The structural mitigations are that the battery runners are small and mirrored, that the full test suite and vector corpus independently cover the same behavior, and that capture always comes from registry artifacts rather than the tree. The review consequence: a PR touching `tools/baseline_run.py`, `tools/baseline_run.js`, `tools/baseline_check.py` or anything in this directory warrants the same scrutiny as a PR touching the CI workflow itself, and the diff should be read with the question "could this make the gate pass without the behavior being true" in mind.
 
+## The standing review rule
+
+Two rules are standing, per programme decision. First, modifications to this directory, the battery runners, the capture or check tooling, the change guard or the verify workflow require explicit review: CI enforces this through `verify / baseline-change-guard`, which fails any pull request touching those paths unless it carries the `baseline-change-approved` label, applied by the reviewer only after reading the diff. Second, expected results must never be regenerated simply to make a failing build pass. A red gate is information: either the tree drifted (the common case, fix the tree) or behavior intentionally changed (which requires a new release and a new baseline directory, never an edit here). A regeneration performed to silence a failure destroys exactly the evidence the baseline exists to preserve, and is the one use of the capture tooling that is prohibited outright.
+
 ## Independent reproduction
 
 ```
