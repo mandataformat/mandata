@@ -248,6 +248,7 @@ export class AuthoritativeStore {
   }
 
   eventExists(eventId: string): boolean {
+    this.checkNotAuthorizing();
     return this.byId.has(eventId);
   }
 }

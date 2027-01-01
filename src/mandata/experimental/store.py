@@ -289,6 +289,7 @@ class AuthoritativeStore:
             return tuple(self._events[:position])
 
     def event_exists(self, event_id: str) -> bool:
+        self._check_not_authorizing()
         with self._lock:
             return event_id in self._by_id
 

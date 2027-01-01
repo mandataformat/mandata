@@ -1104,6 +1104,7 @@ class TestStoreReentrancyAndImmutability:
                 ("events_to", lambda: store.events_to()),
                 ("check_clock", lambda: store.check_clock(NOW)),
                 ("head_position", lambda: store.head_position()),
+                ("event_exists", lambda: store.event_exists("outer")),
             ]:
                 with pytest.raises(StoreError):
                     call()
@@ -1111,7 +1112,7 @@ class TestStoreReentrancyAndImmutability:
 
         r = store.transact(0, "outer", b"event-bytes", "registration-event", NOW, authorize)
         assert r.committed, "the outer transaction must still commit after refused reentry attempts"
-        assert len(observed) == 5
+        assert len(observed) == 6
         assert store.head_position() == 1
 
     def test_recursive_transact_cannot_corrupt_ordering(self):
