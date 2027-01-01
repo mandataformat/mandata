@@ -157,9 +157,8 @@ def apply_act(store: AuthoritativeStore, act_bytes: bytes, proof_bytes: bytes, n
                 return "terminal_state_revoked"
             if target not in fold.identity_suspended:
                 return "invalid_transition"
-        elif act == "identity-revocation":
-            if target in fold.identity_revoked:
-                return "terminal_state_revoked"
+        elif act == "identity-revocation" and target in fold.identity_revoked:
+            return "terminal_state_revoked"
 
         refusal = _verify_act_signature(fold, afields, proof_bytes, act_bytes, now_ms)
         if refusal is not None:
