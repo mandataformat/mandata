@@ -223,14 +223,29 @@ export function observeEffectiveness(
   nowMs: number,
 ): Observation {
   // Time and history captured atomically through the store's single
-  // observation path.
+  // observation path. The observation's domain is established FROM the
+  // authoritative store: the first committed event pins the domain, and
+  // the observation binds that pinned domain, never the caller's claim.
+  // The trustDomain parameter is an expectation; a mismatch is a contract
+  // violation refused before any observation is constructed, and a store
+  // with no pinned domain has no authoritative domain to observe.
   const events = store.observeHistory(nowMs);
   const fold = foldEvents(events);
+  if (fold.domain === null) {
+    throw new RevocationError(
+      "the store has committed no events and pinned no trust domain: there is no authoritative domain to observe",
+    );
+  }
+  if (trustDomain !== fold.domain) {
+    throw new RevocationError(
+      "the requested domain is not this store's pinned trust domain: domain mismatches refuse before observation",
+    );
+  }
   return {
     state: effectiveness(fold, identity, keyVersion, nowMs),
     headPosition: fold.position,
     observedAtMs: nowMs,
-    trustDomain,
+    trustDomain: fold.domain,
     identity,
     keyVersion,
   };
@@ -249,6 +264,17 @@ export class TrustedFreshnessPolicy {
   // constructed once and immutable thereafter. The enforcement method has
   // no parameter through which any limit or mapping can be supplied,
   // widened or substituted.
+  //
+  // Ownership discipline: deployment configuration constructs exactly one
+  // instance per trust domain and consumers obtain THAT instance from
+  // trusted configuration. Because enforcement is a method on the
+  // instance rather than a function accepting a policy parameter, there is
+  // no decision-time input through which a caller-selected policy can be
+  // substituted: the only way to use a different policy is to hold a
+  // different instance, and holding the instance is the trust decision.
+  // Consumers must never construct their own instance from
+  // caller-influenced limits; construction input is deployment
+  // configuration, validated and frozen at construction.
   private readonly domain: string;
   private readonly limits: Readonly<Record<string, number>>;
 
@@ -277,10 +303,13 @@ export class TrustedFreshnessPolicy {
   }
 
   assess(observation: Observation, nowMs: number, requirementClass: string, identity: string, keyVersion: number): boolean {
-    // Authority-bearing freshness enforcement. Fails closed on: unknown
-    // requirement classes, uncovered classes, observations from a different
-    // trust domain, and observations describing a different entity than the
-    // one being authorized.
+    // Authority-bearing enforcement of effectiveness AND freshness
+    // together. Neither condition substitutes for the other: a fresh
+    // observation of a revoked, suspended, retired, expired or
+    // not-yet-valid binding is not authority, and a stale observation of
+    // an active binding is not authority either. Fails closed on unknown
+    // or uncovered requirement classes, domain mismatches, entity
+    // mismatches, non-active observed state, and excessive age.
     validateAssessTime(nowMs);
     if (!(REQUIREMENT_CLASSES as readonly string[]).includes(requirementClass)) {
       return false;
@@ -293,6 +322,9 @@ export class TrustedFreshnessPolicy {
       return false;
     }
     if (observation.identity !== identity || observation.keyVersion !== keyVersion) {
+      return false;
+    }
+    if (observation.state !== "active") {
       return false;
     }
     return 0 <= nowMs - observation.observedAtMs && nowMs - observation.observedAtMs <= limit;

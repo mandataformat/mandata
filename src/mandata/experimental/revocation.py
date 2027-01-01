@@ -235,14 +235,32 @@ def observe_effectiveness(
     """Read the authoritative state at the current head, capturing time and
     history atomically through the store's single-lock observation path:
     the observation time and the observed history are one capture, never
-    two reads a mutation could interleave."""
+    two reads a mutation could interleave.
+
+    The observation's domain is established FROM the authoritative store:
+    the first committed event pins the store's domain, and the observation
+    binds that pinned domain, never the caller's claim. The trust_domain
+    parameter is an expectation the caller must hold independently; a
+    mismatch is a contract violation refused before any observation is
+    constructed, because an observation silently recording the wrong
+    domain is evidence about the wrong trust domain delivered with
+    confidence. A store with no pinned domain has no authoritative domain
+    to bind, and observation fails closed."""
     events = store.observe_history(now_ms)
     fold = fold_events(events)
+    if fold.domain is None:
+        raise RevocationError(
+            "the store has committed no events and pinned no trust domain: there is no authoritative domain to observe"
+        )
+    if trust_domain != fold.domain:
+        raise RevocationError(
+            "the requested domain is not this store's pinned trust domain: domain mismatches refuse before observation"
+        )
     return Observation(
         state=effectiveness(fold, identity, key_version, now_ms),
         head_position=fold.position,
         observed_at_ms=now_ms,
-        trust_domain=trust_domain,
+        trust_domain=fold.domain,
         identity=identity,
         key_version=key_version,
     )
@@ -264,6 +282,17 @@ class TrustedFreshnessPolicy:
     observation, a time, a requirement class and the entity they are
     authorizing, and the answer comes from this object's captured state or
     fails closed.
+
+    Ownership discipline: deployment configuration constructs exactly one
+    instance per trust domain and consumers obtain THAT instance from
+    trusted configuration. Because enforcement is a method on the instance
+    rather than a function accepting a policy parameter, there is no
+    decision-time input through which a caller-selected policy can be
+    substituted: the only way to use a different policy is to hold a
+    different instance, and holding the instance is the trust decision.
+    Consumers must never construct their own instance from caller-influenced
+    limits; construction input is deployment configuration, validated and
+    frozen at construction.
 
     Construction validates the mapping exactly: every key must be a known
     requirement class, every limit a non-negative integer millisecond
@@ -290,12 +319,18 @@ class TrustedFreshnessPolicy:
         return self._trust_domain
 
     def assess(self, observation: Observation, now_ms: int, requirement_class: str, identity: str, key_version: int) -> bool:
-        """Authority-bearing freshness enforcement. Fails closed on: unknown
-        requirement classes (regardless of anything supplied), classes the
-        trusted policy does not cover, observations from a different trust
-        domain, and observations describing a different entity than the one
-        being authorized. There is no input through which a caller can
-        loosen any of these."""
+        """Authority-bearing enforcement of effectiveness AND freshness
+        together. Neither condition substitutes for the other: a fresh
+        observation of a revoked, suspended, retired, expired or
+        not-yet-valid binding is not authority, and a stale observation of
+        an active binding is not authority either. Fails closed on:
+        unknown requirement classes (regardless of anything supplied),
+        classes the trusted policy does not cover, observations from a
+        different trust domain, observations describing a different entity
+        than the one being authorized, observations whose state is
+        anything other than active, and observations older than the
+        class limit. There is no input through which a caller can loosen
+        any of these."""
         _validate_assess_time(now_ms)
         if not isinstance(observation, Observation):
             raise TypeError("freshness enforcement requires an authoritative observation")
@@ -307,6 +342,8 @@ class TrustedFreshnessPolicy:
         if observation.trust_domain != self._trust_domain:
             return False
         if observation.identity != identity or observation.key_version != key_version:
+            return False
+        if observation.state != "active":
             return False
         return 0 <= now_ms - observation.observed_at_ms <= limit
 

@@ -1133,3 +1133,119 @@ class TestDomainPinningAndEvidence:
         ev = events[-1]
         with pytest.raises(TypeError):
             ev.proofs["control"] = b"forged"
+
+
+class TestObservationDomainIntegrity:
+    """Acceptance point 1: the observation's domain is established from the
+    authoritative store, never recorded from the caller's claim."""
+
+    def test_wrong_domain_expectation_refused_before_observation(self, h):
+        h.setup_agent()
+        with pytest.raises(RevocationError):
+            observe_effectiveness(h.store, "other-domain", "agent-7", 1, h.clock)
+
+    def test_empty_store_observation_fails_closed(self):
+        store = AuthoritativeStore()
+        with pytest.raises(RevocationError):
+            observe_effectiveness(store, DOMAIN, "anyone", 1, NOW)
+
+    def test_observation_binds_store_pinned_domain(self, h):
+        h.setup_agent()
+        obs = observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock)
+        # the pinned domain comes from the store's first committed event
+        assert obs.trust_domain == DOMAIN
+        events = h.store.events_to()
+        from mandata.experimental.trustfold import fold_events
+        assert fold_events(events).domain == obs.trust_domain
+
+
+class TestFreshnessIsNotEffectiveness:
+    """Acceptance point 2: authority-bearing enforcement requires an active
+    binding AND sufficient freshness. Neither substitutes for the other."""
+
+    LIMITS: ClassVar[dict] = {"presentation": 1000, "approval": 500, "dispatch": 250, "attestation": 5000}
+
+    def policy(self):
+        return TrustedFreshnessPolicy(DOMAIN, dict(self.LIMITS))
+
+    def test_fresh_but_suspended_refuses(self, h):
+        h.setup_agent()
+        h.setup_revoker()
+        h.act("identity-suspension", "agent-7", h.revoker_sk, "revoker-1", 1)
+        obs = observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock)
+        assert obs.state == "suspended"
+        assert self.policy().assess(obs, h.clock, "presentation", "agent-7", 1) is False
+
+    def test_fresh_but_revoked_refuses(self, h):
+        h.setup_agent()
+        h.setup_revoker()
+        h.act("identity-revocation", "agent-7", h.revoker_sk, "revoker-1", 1)
+        obs = observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock)
+        assert obs.state == "revoked"
+        assert self.policy().assess(obs, h.clock, "presentation", "agent-7", 1) is False
+
+    def test_fresh_but_expired_refuses(self, h):
+        sk = SigningKey.generate()
+        h.register("agent-x", "agent-presentation", "agent-class", sk=sk, vf=NOW, vu=NOW + 500)
+        h.clock = NOW + 600  # past expiry, observation is fresh
+        obs = observe_effectiveness(h.store, DOMAIN, "agent-x", 1, h.clock)
+        assert obs.state == "expired"
+        assert self.policy().assess(obs, h.clock, "presentation", "agent-x", 1) is False
+
+    def test_fresh_but_not_yet_valid_refuses(self, h):
+        sk = SigningKey.generate()
+        h.register("agent-y", "agent-presentation", "agent-class", sk=sk, vf=NOW + 5000, vu=NOW + 10**7)
+        obs = observe_effectiveness(h.store, DOMAIN, "agent-y", 1, h.clock)
+        assert obs.state == "not_yet_valid"
+        assert self.policy().assess(obs, h.clock, "presentation", "agent-y", 1) is False
+
+    def test_active_but_stale_refuses(self, h):
+        h.setup_agent()
+        obs = observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock)
+        assert obs.state == "active"
+        assert self.policy().assess(obs, h.clock + 4000, "approval", "agent-7", 1) is False
+
+    def test_active_and_fresh_accepts(self, h):
+        h.setup_agent()
+        obs = observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock)
+        assert self.policy().assess(obs, h.clock + 400, "approval", "agent-7", 1) is True
+
+    def test_fresh_but_retired_refuses(self, h):
+        h.setup_agent()
+        h.register("agent-7", "agent-presentation", "agent-class", sk=SigningKey.generate(), kv=2,
+                   pred="agent-7:1", rel="rotation", etype="rotation", continuity_key=h.keys["agent-7"])
+        obs = observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock)
+        assert obs.state == "retired"
+        assert self.policy().assess(obs, h.clock, "presentation", "agent-7", 1) is False
+
+
+class TestPolicyOwnership:
+    """Acceptance point 3: the enforcement path admits no decision-time
+    policy substitution; construction input is frozen at construction."""
+
+    def test_constructor_input_mutation_cannot_alter_enforcement(self, h):
+        limits = {"presentation": 1000}
+        policy = TrustedFreshnessPolicy(DOMAIN, limits)
+        limits["presentation"] = 10**9  # mutate the source mapping after construction
+        h.setup_agent()
+        obs = observe_effectiveness(h.store, DOMAIN, "agent-7", 1, h.clock)
+        assert policy.assess(obs, h.clock + 1500, "presentation", "agent-7", 1) is False
+
+    def test_enforcement_is_instance_method_with_no_policy_parameter(self):
+        import inspect
+        sig = inspect.signature(TrustedFreshnessPolicy.assess)
+        # no parameter accepts a policy or a limit mapping: nothing can be
+        # substituted at decision time
+        for name in sig.parameters.keys():
+            assert name in ("self", "observation", "now_ms", "requirement_class", "identity", "key_version")
+        # there is no module-level enforcement function accepting a policy instance
+        import mandata.experimental.revocation as rev
+        assert not hasattr(rev, "assess_requirement")
+
+    def test_policy_construction_rejects_non_integer_limits(self):
+        with pytest.raises(RevocationError):
+            TrustedFreshnessPolicy(DOMAIN, {"presentation": 1.5})
+        with pytest.raises(RevocationError):
+            TrustedFreshnessPolicy(DOMAIN, {"presentation": True})
+        with pytest.raises(RevocationError):
+            TrustedFreshnessPolicy(DOMAIN, {"presentation": -1})

@@ -1268,3 +1268,123 @@ describe("finding 6: domain pinning and evidence retention", () => {
     assert.equal(h.store.headPosition(), 0);
   });
 });
+
+describe("acceptance point 1: observation domain integrity", () => {
+  test("wrong domain expectation refused before observation", () => {
+    const h = new Harness();
+    h.setupAgent();
+    assert.throws(() => observeEffectiveness(h.store, "other-domain", "agent-7", 1, h.clock));
+  });
+
+  test("empty store observation fails closed", () => {
+    const store = new AuthoritativeStore();
+    assert.throws(() => observeEffectiveness(store, DOMAIN, "anyone", 1, NOW));
+  });
+
+  test("observation binds store pinned domain", () => {
+    const h = new Harness();
+    h.setupAgent();
+    const obs = observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock);
+    assert.equal(obs.trustDomain, DOMAIN);
+  });
+});
+
+describe("acceptance point 2: freshness is not effectiveness", () => {
+  const LIMITS: Record<string, number> = { presentation: 1000, approval: 500, dispatch: 250, attestation: 5000 };
+  const policy = () => new TrustedFreshnessPolicy(DOMAIN, { ...LIMITS });
+
+  test("fresh but suspended refuses", () => {
+    const h = new Harness();
+    h.setupAgent();
+    h.setupRevoker();
+    h.act("identity-suspension", "agent-7", h.revokerSk, "revoker-1", 1);
+    const obs = observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock);
+    assert.equal(obs.state, "suspended");
+    assert.equal(policy().assess(obs, h.clock, "presentation", "agent-7", 1), false);
+  });
+
+  test("fresh but revoked refuses", () => {
+    const h = new Harness();
+    h.setupAgent();
+    h.setupRevoker();
+    h.act("identity-revocation", "agent-7", h.revokerSk, "revoker-1", 1);
+    const obs = observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock);
+    assert.equal(obs.state, "revoked");
+    assert.equal(policy().assess(obs, h.clock, "presentation", "agent-7", 1), false);
+  });
+
+  test("fresh but expired refuses", () => {
+    const h = new Harness();
+    const sk = freshKey(30);
+    h.register("agent-x", "agent-presentation", "agent-class", { sk, vf: NOW, vu: NOW + 500 });
+    h.clock = NOW + 600;
+    const obs = observeEffectiveness(h.store, DOMAIN, "agent-x", 1, h.clock);
+    assert.equal(obs.state, "expired");
+    assert.equal(policy().assess(obs, h.clock, "presentation", "agent-x", 1), false);
+  });
+
+  test("fresh but not-yet-valid refuses", () => {
+    const h = new Harness();
+    const sk = freshKey(31);
+    h.register("agent-y", "agent-presentation", "agent-class", { sk, vf: NOW + 5000, vu: NOW + 10 ** 7 });
+    const obs = observeEffectiveness(h.store, DOMAIN, "agent-y", 1, h.clock);
+    assert.equal(obs.state, "not_yet_valid");
+    assert.equal(policy().assess(obs, h.clock, "presentation", "agent-y", 1), false);
+  });
+
+  test("active but stale refuses", () => {
+    const h = new Harness();
+    h.setupAgent();
+    const obs = observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock);
+    assert.equal(obs.state, "active");
+    assert.equal(policy().assess(obs, h.clock + 4000, "approval", "agent-7", 1), false);
+  });
+
+  test("active and fresh accepts", () => {
+    const h = new Harness();
+    h.setupAgent();
+    const obs = observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock);
+    assert.equal(policy().assess(obs, h.clock + 400, "approval", "agent-7", 1), true);
+  });
+
+  test("fresh but retired refuses", () => {
+    const h = new Harness();
+    h.setupAgent();
+    h.register("agent-7", "agent-presentation", "agent-class", {
+      sk: freshKey(32),
+      kv: 2,
+      pred: "agent-7:1",
+      rel: "rotation",
+      etype: "rotation",
+      continuityKey: h.keys.get("agent-7"),
+    });
+    const obs = observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock);
+    assert.equal(obs.state, "retired");
+    assert.equal(policy().assess(obs, h.clock, "presentation", "agent-7", 1), false);
+  });
+});
+
+describe("acceptance point 3: policy ownership", () => {
+  test("constructor input mutation cannot alter enforcement", () => {
+    const limits: Record<string, number> = { presentation: 1000 };
+    const pol = new TrustedFreshnessPolicy(DOMAIN, limits);
+    limits["presentation"] = 10 ** 9;
+    const h = new Harness();
+    h.setupAgent();
+    const obs = observeEffectiveness(h.store, DOMAIN, "agent-7", 1, h.clock);
+    assert.equal(pol.assess(obs, h.clock + 1500, "presentation", "agent-7", 1), false);
+  });
+
+  test("policy construction rejects non-integer limits", () => {
+    assert.throws(() => new TrustedFreshnessPolicy(DOMAIN, { presentation: 1.5 }));
+    assert.throws(() => new TrustedFreshnessPolicy(DOMAIN, { presentation: -1 }));
+    assert.throws(() => new TrustedFreshnessPolicy(DOMAIN, { presentation: NaN }));
+  });
+
+  test("enforcement method admits no policy parameter", () => {
+    // the method signature takes only observation, time, class and entity:
+    // there is no decision-time input through which a caller-selected
+    // policy can be substituted
+    assert.equal(TrustedFreshnessPolicy.prototype.assess.length, 5);
+  });
+});
