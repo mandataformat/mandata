@@ -493,5 +493,310 @@
    "valid": false
   },
   "note": "beyond boundary"
+ },
+ {
+  "id": "ME70",
+  "op": "to_minor",
+  "input": "1_000",
+  "currency": "USD",
+  "expect": {
+   "error": "not_decimal"
+  },
+  "note": "underscore separators are upstream normalisation, not conversion grammar"
+ },
+ {
+  "id": "ME71",
+  "op": "to_minor",
+  "input": "١٢٣",
+  "currency": "USD",
+  "expect": {
+   "error": "not_decimal"
+  },
+  "note": "Arabic-Indic digits are upstream normalisation; ASCII only at the boundary"
+ },
+ {
+  "id": "ME72",
+  "op": "to_minor",
+  "input": "１２３",
+  "currency": "USD",
+  "expect": {
+   "error": "not_decimal"
+  },
+  "note": "fullwidth digits likewise outside the boundary grammar"
+ },
+ {
+  "id": "ME73",
+  "op": "to_minor",
+  "input": "1.00000000000000000000000000001",
+  "currency": "XOF",
+  "expect": {
+   "error": "precision"
+  },
+  "note": "high-significance-digit input must reject, never round (the decimal-context reproducer)"
+ },
+ {
+  "id": "ME74",
+  "op": "to_minor",
+  "input": "1.23000000000000000000000000001",
+  "currency": "USD",
+  "expect": {
+   "error": "precision"
+  },
+  "note": "context rounding must not launder precision into acceptance"
+ },
+ {
+  "id": "ME75",
+  "op": "to_minor",
+  "input": "1e18",
+  "currency": "USD",
+  "expect": {
+   "error": "overflow"
+  },
+  "note": "large scientific exponent refuses fast, no resource exhaustion"
+ },
+ {
+  "id": "ME76",
+  "op": "to_minor",
+  "input": "1e-30",
+  "currency": "USD",
+  "expect": {
+   "error": "precision"
+  },
+  "note": "deep negative exponent refuses fast"
+ },
+ {
+  "id": "ME77",
+  "op": "to_minor",
+  "input": "1e999999999",
+  "currency": "USD",
+  "expect": {
+   "error": "overflow"
+  },
+  "note": "astronomical exponent: bounded rejection"
+ },
+ {
+  "id": "ME78",
+  "op": "to_minor",
+  "input": "0e999999999",
+  "currency": "XOF",
+  "expect": {
+   "minor": 0
+  },
+  "note": "zero times any magnitude is zero; exponent must not blow up even here"
+ },
+ {
+  "id": "ME80",
+  "op": "is_minor_amount",
+  "input": true,
+  "expect": {
+   "valid": false
+  },
+  "note": "boolean true is not a payment amount"
+ },
+ {
+  "id": "ME81",
+  "op": "is_minor_amount",
+  "input": false,
+  "expect": {
+   "valid": false
+  },
+  "note": "boolean false is not a payment amount"
+ },
+ {
+  "id": "ME82",
+  "op": "is_minor_amount",
+  "input": "100",
+  "expect": {
+   "valid": false
+  },
+  "note": "string is not a wire amount even when numeric"
+ },
+ {
+  "id": "ME83",
+  "op": "is_minor_amount",
+  "input": null,
+  "expect": {
+   "valid": false
+  },
+  "note": "null is not a wire amount"
+ },
+ {
+  "id": "ME84",
+  "op": "is_minor_amount",
+  "input": 100.5,
+  "expect": {
+   "valid": false
+  },
+  "note": "non-integer number is not a wire amount"
+ },
+ {
+  "id": "ME85",
+  "op": "to_minor",
+  "input": "-49.99",
+  "currency": "USD",
+  "expect": {
+   "minor": -4999
+  },
+  "note": "negative conversion preserves sign exactly"
+ },
+ {
+  "id": "ME86",
+  "op": "to_minor",
+  "input": "-100",
+  "currency": "XOF",
+  "expect": {
+   "minor": -100
+  },
+  "note": "negative conversion in exponent-0"
+ },
+ {
+  "id": "ME87",
+  "op": "from_minor",
+  "input": -4999,
+  "currency": "USD",
+  "expect": {
+   "render": "-49.99"
+  },
+  "note": "negative rendering preserves sign"
+ },
+ {
+  "id": "ME88",
+  "op": "to_minor",
+  "input": "0e999999999",
+  "currency": "USD",
+  "expect": {
+   "minor": 0
+  },
+  "note": "zero mantissa times any exponent is exactly zero; the power of ten is never constructed"
+ },
+ {
+  "id": "ME89",
+  "op": "to_minor",
+  "input": "1e999999999",
+  "currency": "USD",
+  "expect": {
+   "error": "overflow"
+  },
+  "note": "non-zero hostile positive exponent refuses before constructing the power of ten"
+ },
+ {
+  "id": "ME90",
+  "op": "to_minor",
+  "input": "1e-999999999",
+  "currency": "USD",
+  "expect": {
+   "error": "precision"
+  },
+  "note": "non-zero hostile negative exponent cannot divide exactly; refuses without construction"
+ },
+ {
+  "id": "ME91",
+  "op": "to_minor",
+  "input": "0.00000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000001e499",
+  "currency": "GBP",
+  "expect": {
+   "minor": 10
+  },
+  "note": "long fraction with compensating exponent is exact: 0.1 GBP is 10 pence"
+ },
+ {
+  "id": "ME92",
+  "op": "to_minor",
+  "input": "10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000e-490",
+  "currency": "JPY",
+  "expect": {
+   "minor": 1000000000
+  },
+  "note": "compensating exponent arithmetic is exact: 10^499 x 10^-490 = 10^9 major units at exponent 0"
+ },
+ {
+  "id": "ME93",
+  "op": "to_minor",
+  "input": "99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999",
+  "currency": "USD",
+  "expect": {
+   "error": "not_decimal"
+  },
+  "note": "representations beyond the grammar length bound reject as non-decimal"
+ },
+ {
+  "id": "ME94",
+  "op": "to_minor",
+  "input": "9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999",
+  "currency": "USD",
+  "expect": {
+   "error": "overflow"
+  },
+  "note": "at the length bound the grammar accepts but the magnitude refuses before construction"
+ },
+ {
+  "id": "ME95",
+  "op": "to_minor",
+  "input": " 5",
+  "currency": "USD",
+  "expect": {
+   "error": "not_decimal"
+  },
+  "note": "leading whitespace rejects: stripping is silent normalisation, and Python and JavaScript disagree about which characters are whitespace"
+ },
+ {
+  "id": "ME96",
+  "op": "to_minor",
+  "input": "5 ",
+  "currency": "USD",
+  "expect": {
+   "error": "not_decimal"
+  },
+  "note": "trailing whitespace rejects for the same reason"
+ },
+ {
+  "id": "ME97",
+  "op": "to_minor",
+  "input": "1e99999999999999999999999999999999999999999999999999",
+  "currency": "USD",
+  "expect": {
+   "error": "overflow"
+  },
+  "note": "absurd exponent digit counts parse exactly and refuse before construction"
+ },
+ {
+  "id": "ME98",
+  "op": "to_minor",
+  "input": "0e99999999999999999999999999999999999999999999999999",
+  "currency": "USD",
+  "expect": {
+   "minor": 0
+  },
+  "note": "zero mantissa with absurd exponent digits is still exactly zero"
+ },
+ {
+  "id": "ME99",
+  "op": "to_minor",
+  "input": "2.5e111111111111111111111111111111111111111111111111111111111111",
+  "currency": "USD",
+  "expect": {
+   "error": "overflow"
+  },
+  "note": "non-zero mantissa with absurd exponent refuses rather than constructs"
+ },
+ {
+  "id": "ME100",
+  "op": "to_minor",
+  "input": "1\n",
+  "currency": "USD",
+  "expect": {
+   "error": "not_decimal"
+  },
+  "note": "trailing newline rejects: Python's $ matches before a final newline, so match() would accept where fullmatch correctly refuses"
+ },
+ {
+  "id": "ME101",
+  "op": "to_minor",
+  "input": "1\r\n",
+  "currency": "USD",
+  "expect": {
+   "error": "not_decimal"
+  },
+  "note": "carriage-return newline pair likewise outside the grammar"
  }
 ]
