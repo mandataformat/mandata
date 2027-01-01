@@ -65,8 +65,14 @@ const MAX_INPUT_LENGTH = 1000;
  * being rounded, so a conversion can never change an amount.
  */
 export function toMinor(value: string | number | bigint, currency: string): number {
+  // Explicit runtime type validation before any string conversion: without
+  // this guard String(value) coerces unsupported types into valid monetary
+  // strings (String([1]) is "1"), smuggling malformed input past the grammar.
   if (typeof value === "number" && !Number.isInteger(value)) {
     throw new TypeError("pass amounts as decimal strings, ints or Decimal — never float");
+  }
+  if (typeof value !== "string" && typeof value !== "number" && typeof value !== "bigint") {
+    throw new TypeError(`amounts must be decimal strings, ints or Decimal, got ${typeof value}`);
   }
   const text = String(value);
   if (text.length > MAX_INPUT_LENGTH) {

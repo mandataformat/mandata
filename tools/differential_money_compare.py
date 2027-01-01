@@ -13,15 +13,26 @@ import sys
 from collections import Counter
 
 
-def load(path: str) -> dict:
+def load(path: str) -> tuple[dict, list[str]]:
+    """Load outcomes, returning (records_by_id, structural_errors).
+
+    Structural integrity is a load-time concern because dictionaries silently
+    overwrite duplicates: agreement is meaningless unless population
+    completeness is established first (the evaluation-integrity principle of
+    issue #102).
+    """
     out = {}
+    errors = []
     with open(path, encoding="ascii") as fh:
         for line in fh:
             line = line.strip()
             if line:
                 rec = json.loads(line)
-                out[rec["id"]] = rec
-    return out
+                rid = rec["id"]
+                if rid in out:
+                    errors.append(f"duplicate output id {rid}")
+                out[rid] = rec
+    return out, errors
 
 
 def classify(case: dict, py: dict, ts: dict) -> str:
@@ -50,9 +61,32 @@ def main() -> int:
             if line:
                 c = json.loads(line)
                 cases[c["id"]] = c
-    py, ts = load(py_path), load(ts_path)
-    if set(py) != set(ts):
-        print(f"case-id sets differ: {len(py)} python vs {len(ts)} ts")
+    # Population completeness precedes comparison: unique case identities,
+    # unique output identities per runner, and exact equality between the
+    # generated population and both output populations. Agreement without
+    # completeness is not evidence (issue #102).
+    structural = []
+    case_ids = []
+    for cid in cases:
+        if cid in case_ids:
+            structural.append(f"duplicate generated case id {cid}")
+        case_ids.append(cid)
+    py, py_errs = load(py_path)
+    ts, ts_errs = load(ts_path)
+    structural.extend(f"python: {e}" for e in py_errs)
+    structural.extend(f"ts: {e}" for e in ts_errs)
+    generated = set(case_ids)
+    for name, outcomes in (("python", py), ("ts", ts)):
+        missing = generated - set(outcomes)
+        unexpected = set(outcomes) - generated
+        if missing:
+            structural.append(f"{name}: {len(missing)} generated cases missing from output (e.g. {sorted(missing)[:3]})")
+        if unexpected:
+            structural.append(f"{name}: {len(unexpected)} unexpected output ids not in the corpus (e.g. {sorted(unexpected)[:3]})")
+    if structural:
+        print(f"STRUCTURALLY INVALID: {len(structural)} completeness defects")
+        for line in structural[:12]:
+            print(f"  {line}")
         return 1
     divergent = []
     classes: Counter = Counter()

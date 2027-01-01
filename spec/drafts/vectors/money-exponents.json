@@ -778,5 +778,25 @@
    "error": "overflow"
   },
   "note": "non-zero mantissa with absurd exponent refuses rather than constructs"
+ },
+ {
+  "id": "ME100",
+  "op": "to_minor",
+  "input": "1\n",
+  "currency": "USD",
+  "expect": {
+   "error": "not_decimal"
+  },
+  "note": "trailing newline rejects: Python's $ matches before a final newline, so match() would accept where fullmatch correctly refuses"
+ },
+ {
+  "id": "ME101",
+  "op": "to_minor",
+  "input": "1\r\n",
+  "currency": "USD",
+  "expect": {
+   "error": "not_decimal"
+  },
+  "note": "carriage-return newline pair likewise outside the grammar"
  }
 ]

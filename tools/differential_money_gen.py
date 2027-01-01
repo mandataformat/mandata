@@ -112,6 +112,24 @@ def random_string(rng: random.Random) -> str:
     return "".join(rng.choice(alphabet) for _ in range(rng.randrange(0, 14)))
 
 
+# Raw input-type conformance (issue #97, review finding): unsupported runtime
+# types must reject identically in both implementations, never coerce into
+# valid monetary strings. JSON arrays become list/Array, objects become
+# dict/object, null becomes None/null, booleans stay booleans.
+FIXED_TYPE_VIOLATIONS = [
+    [1], ["1.25"], [1, 2], [], {"amount": "1"}, {"a": 1}, None, True, False,
+    1.5, 0.1, -0.5,
+    # Integer-valued floats are deliberately absent: JavaScript cannot
+    # represent the int/float distinction (5 and 5.0 are the same value), so
+    # that corner of the input space is not shared and comparing it would pin
+    # a JSON-decoding artifact rather than conversion semantics. Fractional
+    # floats reject identically in both, which is the shared surface.
+]
+
+# Supported native numeric types must convert deliberately, identically.
+FIXED_NATIVE_NUMBERS = [5, 0, 100, -3]
+
+
 def generate(seed: int, random_count: int) -> list[dict]:
     cases: list[dict] = []
     n = 0
@@ -119,6 +137,10 @@ def generate(seed: int, random_count: int) -> list[dict]:
         for cur in CURRENCIES:
             n += 1
             cases.append({"id": f"c{n:05d}", "input": s, "currency": cur})
+    for v in FIXED_TYPE_VIOLATIONS + FIXED_NATIVE_NUMBERS:
+        for cur in CURRENCIES:
+            n += 1
+            cases.append({"id": f"t{n:05d}", "input": v, "currency": cur})
     for v in FIXED_INTS:
         n += 1
         cases.append({"id": f"i{n:05d}", "int_input": v, "currency": "GBP"})

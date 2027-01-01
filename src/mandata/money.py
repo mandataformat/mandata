@@ -100,10 +100,16 @@ def _digits_and_exponent(value: str | int | Decimal) -> tuple[bool, str, int]:
         return sign == 1, "".join(map(str, digits)) or "0", int(exp)
     if isinstance(value, int) and not isinstance(value, bool):
         return value < 0, str(abs(value)), 0
-    text = str(value)
+    if not isinstance(value, str):
+        raise TypeError(
+            f"amounts must be decimal strings, ints or Decimal, got {type(value).__name__}"
+        )
+    text = value
     if len(text) > MAX_INPUT_LENGTH:
         raise ValueError(f"amount representation exceeds {MAX_INPUT_LENGTH} characters")
-    m = _DEC_RE.match(text)
+    # fullmatch rather than match: Python's $ also matches immediately before
+    # a trailing newline, so "1\n" would otherwise satisfy the grammar.
+    m = _DEC_RE.fullmatch(text)
     if m is None:
         raise ValueError(f"not a decimal amount: {value!r}")
     int_part = m.group(2) or "0"
@@ -126,8 +132,12 @@ def to_minor(value: str | int | Decimal, currency: str) -> int:
         raise TypeError("pass amounts as decimal strings, ints or Decimal — never float")
     neg, digits, exp = _digits_and_exponent(value)
     shift = exponent(currency) + exp
-    magnitude = int(digits) if digits.strip("0") else 0
-    if magnitude == 0:
+    # Pure digit-string arithmetic, mirroring ts/src/money.ts: no integer
+    # conversion happens until the result magnitude is known to fit, so the
+    # process integer-conversion limit (configurable since Python 3.11) can
+    # never influence an outcome, exactly as the decimal context cannot.
+    significant = digits.lstrip("0") or "0"
+    if significant == "0":
         # Zero times any magnitude is zero, and computing the power of ten
         # first would turn a trivial input into unbounded work.
         return 0
@@ -135,16 +145,22 @@ def to_minor(value: str | int | Decimal, currency: str) -> int:
         # Exactness requires enough trailing zeros to divide by 10^-shift.
         # When -shift exceeds the digit count the division cannot be exact
         # for a nonzero value, so refuse without constructing anything.
-        trailing = len(digits) - len(digits.rstrip("0"))
+        trailing = len(significant) - len(significant.rstrip("0"))
         if -shift > len(digits) or trailing < -shift:
             raise ValueError(f"{value!r} has more precision than {currency} allows")
-        result = magnitude // 10 ** (-shift)
+        result_digits = significant[: max(len(significant) + shift, 0)] or "0"
     else:
         # A nonzero result gains shift orders of magnitude; anything large
-        # enough to overflow refuses before the power of ten is built.
-        if shift + len(str(magnitude)) > 17:
+        # enough to overflow refuses before the digits are even assembled.
+        if shift + len(significant) > 17:
             raise ValueError(f"{value!r} exceeds the maximum representable amount")
-        result = magnitude * 10 ** shift
+        result_digits = significant + "0" * shift
+    # Magnitude is validated before conversion: results longer than the
+    # ceiling's digit count certainly overflow, so int() only ever converts
+    # short strings, immune to any process integer-conversion limit.
+    if len(result_digits) > len(str(MAX_AMOUNT)):
+        raise ValueError(f"{value!r} exceeds the maximum representable amount")
+    result = int(result_digits)
     if neg:
         result = -result
     if abs(result) > MAX_AMOUNT:
