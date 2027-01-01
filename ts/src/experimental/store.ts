@@ -1,5 +1,7 @@
 import { createHash } from "node:crypto";
 
+import { TrustedRoleProfilePolicy } from "./rolepolicy";
+
 /**
  * The shared authoritative state store contract (EXPERIMENTAL).
  * Mirrors the Python module exactly; see it for the contract narrative.
@@ -51,6 +53,32 @@ export function validateTimeMs(nowMs: number): void {
 }
 
 export class AuthoritativeStore {
+  // The deployment's cryptographic profile requirements for
+  // authority-exercising roles bind HERE, at construction of the
+  // authoritative store, never as a decision-time input to any application
+  // path. A deployment without profile restrictions binds nothing (or an
+  // explicitly empty policy); a deployment with requirements binds exactly
+  // one immutable policy object, and every ceremony committing against
+  // this store answers to it. Substituting a different policy requires
+  // constructing a different store, which is the deployment's trust
+  // decision, not a caller's.
+  private readonly boundRoleProfilePolicy: TrustedRoleProfilePolicy | null;
+
+  constructor(roleProfilePolicy: TrustedRoleProfilePolicy | null = null) {
+    if (roleProfilePolicy !== null && !(roleProfilePolicy instanceof TrustedRoleProfilePolicy)) {
+      throw new TypeError("the role profile policy must be the trusted deployment configuration object");
+    }
+    this.boundRoleProfilePolicy = roleProfilePolicy;
+  }
+
+  // The deployment policy bound at construction, or null for an
+  // unrestricted deployment. A getter without a setter: reassignment
+  // throws in strict mode at runtime, matching Python's property
+  // enforcement exactly rather than relying on compile-time readonly.
+  get roleProfilePolicy(): TrustedRoleProfilePolicy | null {
+    return this.boundRoleProfilePolicy;
+  }
+
   private events: AppliedEvent[] = [];
   private byId = new Map<string, Buffer>();
   private maxObservedMs = 0;

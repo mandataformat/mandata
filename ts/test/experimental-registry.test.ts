@@ -4,6 +4,7 @@ import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign as cryptoSign, createPrivateKey, createHash } from "node:crypto";
 
+import { TrustedRoleProfilePolicy } from "../src/experimental/rolepolicy";
 import { AuthoritativeStore, StoreError } from "../src/experimental/store";
 import {
   PURPOSE_AUTHORIZATION,
@@ -14,8 +15,6 @@ import {
   encodeRegistration,
   initializeGenesis,
   makeGenesisConfiguration,
-  makeRoleProfilePolicy,
-  type TrustedRoleProfilePolicy,
   resolveKeyset,
   verifyRegisteredSignature,
 } from "../src/experimental/registry";
@@ -52,7 +51,10 @@ class Harness {
   keys = new Map<string, ReturnType<typeof freshKey>>();
   counter = 10;
 
-  constructor() {
+  constructor(policy: TrustedRoleProfilePolicy | null = null) {
+    if (policy !== null) {
+      this.store = new AuthoritativeStore(policy);
+    }
     this.genesis();
   }
 
@@ -164,7 +166,6 @@ class Harness {
       registrarKv?: number;
       controlKey?: ReturnType<typeof freshKey>;
       eid?: string;
-      policy?: TrustedRoleProfilePolicy | null;
     } = {},
   ) {
     const sk = opts.sk ?? this.newKey();
@@ -194,7 +195,7 @@ class Harness {
       cont = this.sign(opts.continuityKey, PURPOSE_CONTINUITY, ev, identity, kv - 1);
     }
     this.tick(1);
-    const r = applyRegistrationEvent(this.store, ev, control, regproof, cont, this.clock, opts.policy ?? null);
+    const r = applyRegistrationEvent(this.store, ev, control, regproof, cont, this.clock);
     return { r, sk, ev };
   }
 
@@ -204,7 +205,7 @@ class Harness {
     signerSk: ReturnType<typeof freshKey>,
     signerIdentity: string,
     signerKv: number,
-    opts: { kv?: number | null; actId?: string; position?: number; policy?: TrustedRoleProfilePolicy | null } = {},
+    opts: { kv?: number | null; actId?: string; position?: number } = {},
   ) {
     const kv = opts.kv ?? null;
     const actBytes = encodeAct(
@@ -221,7 +222,7 @@ class Harness {
         : "revocation-act";
     const proof = this.sign(signerSk, purpose, actBytes, signerIdentity, signerKv);
     this.tick(1);
-    return { r: applyAct(this.store, actBytes, proof, this.clock, opts.policy ?? null), actBytes };
+    return { r: applyAct(this.store, actBytes, proof, this.clock), actBytes };
   }
 
   setupRevoker(): void {
@@ -1293,63 +1294,83 @@ describe("finding 6: domain pinning and evidence retention", () => {
 
 describe("role profile policy", () => {
   test("construction validation", () => {
-    assert.throws(() => makeRoleProfilePolicy({ "not-a-role": PROFILE_ED25519 }));
-    assert.throws(() => makeRoleProfilePolicy({ registrar: "not-a-profile" }));
-    const policy = makeRoleProfilePolicy({ registrar: PROFILE_ED25519 });
+    assert.throws(() => new TrustedRoleProfilePolicy({ "not-a-role": PROFILE_ED25519 }));
+    assert.throws(() => new TrustedRoleProfilePolicy({ registrar: "not-a-profile" }));
+    const policy = new TrustedRoleProfilePolicy({ registrar: PROFILE_ED25519 });
     assert.equal(policy.requiredProfile("registrar"), PROFILE_ED25519);
     assert.equal(policy.requiredProfile("revoker"), undefined);
   });
 
+  test("the store rejects non-policy objects", () => {
+    assert.throws(() => new AuthoritativeStore({ registrar: PROFILE_ED25519 } as never));
+  });
+
+  test("the application paths accept no policy parameter", () => {
+    // the substitution interface itself must not exist: both application
+    // functions take exactly their artifact, proof, store and time inputs
+    assert.equal(applyRegistrationEvent.length, 6);
+    assert.equal(applyAct.length, 4);
+  });
+
   test("hybrid-required refuses a classical registrar", () => {
-    const h = new Harness();
-    const policy = makeRoleProfilePolicy({ registrar: "ed25519+mldsa87-hybrid-v1" });
-    const { r } = h.register("agent-7", "agent-presentation", "agent-class", { policy });
+    const h = new Harness(new TrustedRoleProfilePolicy({ registrar: "ed25519+mldsa87-hybrid-v1" }));
+    const { r } = h.register("agent-7", "agent-presentation", "agent-class");
     assert.equal(r.committed, false);
     assert.equal(r.reason, "registrar_profile_policy_violation");
-    // positive control: the same registration commits without the policy
-    const { r: r2 } = h.register("agent-7", "agent-presentation", "agent-class");
+    // positive control: an unrestricted deployment commits the same ceremony
+    const h2 = new Harness();
+    const { r: r2 } = h2.register("agent-7", "agent-presentation", "agent-class");
     assert.equal(r2.committed, true);
   });
 
   test("classical-required policy accepts a classical registrar", () => {
-    const h = new Harness();
-    const policy = makeRoleProfilePolicy({ registrar: PROFILE_ED25519 });
-    const { r } = h.register("agent-7", "agent-presentation", "agent-class", { policy });
+    const h = new Harness(new TrustedRoleProfilePolicy({ registrar: PROFILE_ED25519 }));
+    const { r } = h.register("agent-7", "agent-presentation", "agent-class");
     assert.equal(r.committed, true);
   });
 
   test("policy source mutation has no effect", () => {
-    const h = new Harness();
     const requirements: Record<string, string> = { registrar: "ed25519+mldsa87-hybrid-v1" };
-    const policy = makeRoleProfilePolicy(requirements);
+    const policy = new TrustedRoleProfilePolicy(requirements);
     requirements.registrar = PROFILE_ED25519; // too late: frozen at construction
-    const { r } = h.register("agent-7", "agent-presentation", "agent-class", { policy });
+    const h = new Harness(policy);
+    const { r } = h.register("agent-7", "agent-presentation", "agent-class");
     assert.equal(r.committed, false);
     assert.equal(r.reason, "registrar_profile_policy_violation");
   });
 
   test("hybrid-required refuses a classical revoker", () => {
-    const h = new Harness();
+    const h = new Harness(new TrustedRoleProfilePolicy({ revoker: "ed25519+mldsa87-hybrid-v1" }));
     h.setupRevoker();
     h.setupAgent();
-    const policy = makeRoleProfilePolicy({ revoker: "ed25519+mldsa87-hybrid-v1" });
-    const { r } = h.act("identity-suspension", "agent-7", h.revokerSk, "revoker-1", 1, { policy });
+    const { r } = h.act("identity-suspension", "agent-7", h.revokerSk, "revoker-1", 1);
     assert.equal(r.committed, false);
     assert.equal(r.reason, "actor_profile_policy_violation");
-    // positive control: without the policy the same act commits
-    const { r: r2 } = h.act("identity-suspension", "agent-7", h.revokerSk, "revoker-1", 1);
+    // positive control: the unrestricted deployment commits the same act
+    const h2 = new Harness();
+    h2.setupRevoker();
+    h2.setupAgent();
+    const { r: r2 } = h2.act("identity-suspension", "agent-7", h2.revokerSk, "revoker-1", 1);
     assert.equal(r2.committed, true);
   });
 
   test("self-revocation is exempt from revoker policy", () => {
-    const h = new Harness();
+    const h = new Harness(new TrustedRoleProfilePolicy({ revoker: "ed25519+mldsa87-hybrid-v1" }));
     h.setupRevoker();
     const sk = h.setupAgent();
-    const policy = makeRoleProfilePolicy({ revoker: "ed25519+mldsa87-hybrid-v1" });
     // the agent's own classical key signing its own revocation exercises no
     // authority over others: the policy does not constrain it
-    const { r } = h.act("key-revocation", "agent-7", sk, "agent-7", 1, { kv: 1, policy });
+    const { r } = h.act("key-revocation", "agent-7", sk, "agent-7", 1, { kv: 1 });
     assert.equal(r.committed, true, `self-revocation must remain available: ${r.reason}`);
+  });
+
+  test("the store binding is read-only", () => {
+    const policy = new TrustedRoleProfilePolicy({ registrar: PROFILE_ED25519 });
+    const store = new AuthoritativeStore(policy);
+    assert.equal(store.roleProfilePolicy, policy);
+    assert.throws(() => {
+      (store as { roleProfilePolicy: unknown }).roleProfilePolicy = null;
+    });
   });
 });
 
@@ -1504,6 +1525,24 @@ describe("genesis domain binding", () => {
     const h = new Harness();
     h.genesis();
     assert.equal(h.store.headPosition(), 1);
+  });
+
+  test("genesis configuration bytes are inaccessible through mutable references", () => {
+    const h = new Harness();
+    const config = h.genesisConfig();
+    // mutate everything the object hands out: the internally retained bytes
+    // must be unaffected because every access returns an independent copy
+    const exposedConfig = config.configBytes;
+    exposedConfig[0] = exposedConfig[0] ^ 0xff;
+    const exposedKey = config.genesisVerifyKey;
+    exposedKey[0] = exposedKey[0] ^ 0xff;
+    // a second access returns pristine bytes: the first mutation touched
+    // only the copy it was handed
+    assert.notEqual(config.configBytes[0], exposedConfig[0]);
+    assert.notEqual(config.genesisVerifyKey[0], exposedKey[0]);
+    // genesis validation against the configuration still succeeds exactly
+    const fresh = new Harness();
+    assert.equal(fresh.store.headPosition(), 1, "genesis commits against the uncorrupted configuration");
   });
 
   test("genesis configuration requires a non-empty domain", () => {

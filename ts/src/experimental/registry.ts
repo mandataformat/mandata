@@ -22,6 +22,7 @@ import {
 } from "./registryschemas";
 import { PROFILE_ED25519, PROFILE_HYBRID, verifyPayload } from "./signatures";
 import type { AuthoritativeStore, TransactResult } from "./store";
+import type { TrustedRoleProfilePolicy } from "./rolepolicy";
 import { effectiveness, foldEvents, foldRegistration, latestVersion } from "./trustfold";
 import type { RegistrationFacts } from "./trustfold";
 import { publicKeyHex, privateKeyFromSeedHex } from "../ed25519";
@@ -337,55 +338,6 @@ function decodeEvent(eventBytes: Buffer): [Record<string, unknown>, Record<strin
   return [ef, rf];
 }
 
-export interface TrustedRoleProfilePolicy {
-  requiredProfile(role: string): string | undefined;
-}
-
-export function makeRoleProfilePolicy(requirements: Record<string, string>): TrustedRoleProfilePolicy {
-  // The trusted deployment configuration boundary for cryptographic profile
-  // requirements on authority-exercising roles.
-  //
-  // Registrations record binding facts independently of operational policy:
-  // a registered key's profile establishes its binding, and whether that
-  // binding satisfies deployment policy is a separate question answered
-  // where authority is exercised. Registrar and revoker actions exercise
-  // authority over other identities, so their authorization paths enforce
-  // whatever requirement the deployment imposes through this object: the
-  // acting key's registered profile must equal the required profile
-  // exactly, in either direction, or the action refuses. Roles without an
-  // entry carry no requirement, and a deployment imposing nothing passes
-  // no policy object at all, which is how classical and mixed deployments
-  // remain supported.
-  //
-  // Ownership discipline: deployment configuration constructs exactly one
-  // instance, validated and frozen at construction. Ceremony drivers
-  // obtain THAT instance from trusted configuration; there is no
-  // decision-time input through which a requirement can be widened,
-  // narrowed or substituted per-call. Construction input is deployment
-  // configuration, never request-scoped data.
-  //
-  // Self-revocation is the documented exception: a key signing its own
-  // revocation exercises no authority over others, so this policy does not
-  // constrain it, and delaying compromise response is the more expensive
-  // failure.
-  const captured: Record<string, string> = {};
-  for (const [role, profile] of Object.entries(requirements)) {
-    if (!ROLES.includes(role)) {
-      throw new RegistryError("role profile requirements must name known roles");
-    }
-    if (!PROFILES.includes(profile)) {
-      throw new RegistryError("role profile requirements must be closed-vocabulary profiles");
-    }
-    captured[role] = profile;
-  }
-  const frozen = Object.freeze(captured);
-  return Object.freeze({
-    requiredProfile(role: string): string | undefined {
-      return frozen[role];
-    },
-  });
-}
-
 export function applyRegistrationEvent(
   store: AuthoritativeStore,
   eventBytes: Buffer,
@@ -393,11 +345,14 @@ export function applyRegistrationEvent(
   registrarProof: Buffer,
   continuityProof: Buffer | null,
   nowMs: number,
-  roleProfilePolicy: TrustedRoleProfilePolicy | null = null,
 ): TransactResult {
   // Apply a registration event atomically. The position the mutation claims
   // is the artifact's own signed expected_position, never a convenience read
   // of the current head.
+  // The deployment's role profile requirements come from the store this
+  // ceremony commits against, bound when the store was constructed. They
+  // are never a decision-time input to this function.
+  const roleProfilePolicy = store.roleProfilePolicy;
   const [ef, rf] = decodeEvent(eventBytes);
   if (ef.genesis_config_hash !== null) {
     throw new RegistryError("config commitments belong to genesis events only: no other event may carry one");
@@ -637,9 +592,21 @@ export function makeGenesisConfiguration(
   if (typeof trustDomain !== "string" || trustDomain.length === 0) {
     throw new RegistryError("the genesis configuration must identify the permitted trust domain exactly");
   }
+  // Deep immutability, the same ownership discipline as P3 commitments
+  // and store snapshots: the internally retained bytes are captured in
+  // the closure and every access returns an independent copy, so no
+  // reference reachable through the configuration object can mutate what
+  // genesis validation will consult. Python's immutable bytes make this
+  // structural; in this runtime the copies are the honest cost.
+  const capturedConfigBytes = Buffer.from(configBytes);
+  const capturedGenesisVerifyKey = Buffer.from(genesisVerifyKey);
   return Object.freeze({
-    configBytes: Buffer.from(configBytes),
-    genesisVerifyKey: Buffer.from(genesisVerifyKey),
+    get configBytes(): Buffer {
+      return Buffer.from(capturedConfigBytes);
+    },
+    get genesisVerifyKey(): Buffer {
+      return Buffer.from(capturedGenesisVerifyKey);
+    },
     bootstrapProfile,
     trustDomain,
   });

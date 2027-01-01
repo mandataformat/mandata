@@ -33,7 +33,6 @@ from types import MappingProxyType
 from nacl.signing import VerifyKey
 
 from .artifacts import ArtifactError, decode_artifact, encode_artifact
-from .registry import TrustedRoleProfilePolicy
 from .registryschemas import ACT_SCHEMA, ACTS, registry_artifact_registry
 from .signatures import PROFILE_HYBRID, verify_payload
 from .store import MAX_TIME_MS, AuthoritativeStore
@@ -153,7 +152,7 @@ def _verify_act_signature(fold, act_fields, proof_bytes, act_bytes, now_ms, poli
     return None
 
 
-def apply_act(store: AuthoritativeStore, act_bytes: bytes, proof_bytes: bytes, now_ms: int, role_profile_policy=None):
+def apply_act(store: AuthoritativeStore, act_bytes: bytes, proof_bytes: bytes, now_ms: int):
     """Apply an effectiveness act atomically: authorization, transition
     validity and mutation inside one transaction. Transitions are strict:
     every act must change state, because no-op acts are audit noise, and
@@ -166,8 +165,6 @@ def apply_act(store: AuthoritativeStore, act_bytes: bytes, proof_bytes: bytes, n
     idempotency check precedes position evaluation."""
     if not isinstance(act_bytes, bytes) or not isinstance(proof_bytes, bytes):
         raise TypeError("act and proof must be bytes")
-    if role_profile_policy is not None and not isinstance(role_profile_policy, TrustedRoleProfilePolicy):
-        raise TypeError("the role profile policy must be the trusted deployment configuration object")
     aschema, afields = decode_artifact(act_bytes, _REGISTRIES)
     if aschema != ACT_SCHEMA:
         raise RevocationError("not an effectiveness-act of the supported version")
@@ -205,7 +202,7 @@ def apply_act(store: AuthoritativeStore, act_bytes: bytes, proof_bytes: bytes, n
         elif act == "identity-revocation" and target in fold.identity_revoked:
             return "terminal_state_revoked"
 
-        refusal = _verify_act_signature(fold, afields, proof_bytes, act_bytes, now_ms, role_profile_policy)
+        refusal = _verify_act_signature(fold, afields, proof_bytes, act_bytes, now_ms, store.role_profile_policy)
         if refusal is not None:
             return refusal
         return None

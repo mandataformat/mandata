@@ -64,6 +64,8 @@ import hashlib
 import threading
 from types import MappingProxyType
 
+from .rolepolicy import TrustedRoleProfilePolicy
+
 # The exact-integer range both languages enforce identically. JavaScript
 # numbers are exact integers only to 2**53 - 1, and P1's canonical integer
 # range is bounded there for the same reason: a timestamp Python accepts
@@ -121,7 +123,19 @@ class AuthoritativeStore:
     honest reference for the contract: concurrent callers linearize exactly
     as the contract requires any backing store to linearize them."""
 
-    def __init__(self) -> None:
+    def __init__(self, role_profile_policy=None) -> None:
+        # The deployment's cryptographic profile requirements for
+        # authority-exercising roles bind HERE, at construction of the
+        # authoritative store, never as a decision-time input to any
+        # application path. A deployment without profile restrictions binds
+        # nothing (or an explicitly empty policy); a deployment with
+        # requirements binds exactly one immutable policy object, and every
+        # ceremony committing against this store answers to it. Substituting
+        # a different policy requires constructing a different store, which
+        # is the deployment's trust decision, not a caller's.
+        if role_profile_policy is not None and not isinstance(role_profile_policy, TrustedRoleProfilePolicy):
+            raise TypeError("the role profile policy must be the trusted deployment configuration object")
+        self._role_profile_policy = role_profile_policy
         self._lock = threading.Lock()
         self._events: list[AppliedEvent] = []
         self._by_id: dict[str, bytes] = {}
@@ -133,6 +147,13 @@ class AuthoritativeStore:
         # against, and even recursive reads would confuse the snapshot the
         # callback was given with live state it must not consult.
         self._local = threading.local()
+
+    @property
+    def role_profile_policy(self):
+        """The deployment policy bound at construction, or None for an
+        unrestricted deployment. Read-only: there is no setter and no other
+        interface through which the binding can change."""
+        return self._role_profile_policy
 
     def _check_not_authorizing(self) -> None:
         if getattr(self._local, "authorizing", False):

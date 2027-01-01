@@ -14,7 +14,7 @@ import { PROFILE_HYBRID, verifyPayload } from "./signatures";
 import { MAX_TIME_MS } from "./store";
 import type { AuthoritativeStore, TransactResult } from "./store";
 import { bindingKey, effectiveness, foldEvents, foldRegistration, latestVersion } from "./trustfold";
-import type { TrustedRoleProfilePolicy } from "./registry";
+import type { TrustedRoleProfilePolicy } from "./rolepolicy";
 
 const REGISTRIES = registryArtifactRegistry();
 
@@ -153,7 +153,6 @@ export function applyAct(
   actBytes: Buffer,
   proofBytes: Buffer,
   nowMs: number,
-  roleProfilePolicy: TrustedRoleProfilePolicy | null = null,
 ): TransactResult {
   // Apply an effectiveness act atomically. The position the mutation claims
   // is the act's own signed expected_position: the revoker authorized this
@@ -168,6 +167,10 @@ export function applyAct(
     throw new RevocationError("not an effectiveness-act of the supported version");
   }
   validateActSemantics(af);
+  // The deployment's role profile requirements come from the store this act
+  // commits against, bound when the store was constructed. They are never a
+  // decision-time input to this function.
+  const roleProfilePolicy = store.roleProfilePolicy;
   const act = af.act as string;
   const target = af.identity as string;
   const kv = af.key_version as number | null;

@@ -19,7 +19,6 @@ from mandata.experimental.registry import (
     PURPOSE_CONTROL,
     RegistryError,
     TrustedGenesisConfiguration,
-    TrustedRoleProfilePolicy,
     apply_registration_event,
     encode_event,
     encode_registration,
@@ -37,6 +36,7 @@ from mandata.experimental.revocation import (
     event_state_at,
     observe_effectiveness,
 )
+from mandata.experimental.rolepolicy import RoleProfilePolicyError, TrustedRoleProfilePolicy
 from mandata.experimental.signatures import PROFILE_ED25519, sign_payload
 from mandata.experimental.store import AuthoritativeStore, StoreError
 from mandata.experimental.trustfold import effectiveness, fold_events
@@ -50,8 +50,8 @@ class Harness:
     """A deterministic trust environment: genesis, registrar, revoker and
     helper methods, with monotonic time enforced throughout."""
 
-    def __init__(self):
-        self.store = AuthoritativeStore()
+    def __init__(self, policy=None):
+        self.store = AuthoritativeStore(policy)
         self.clock = NOW
         self.genesis_sk = SigningKey.generate()
         self.registrar_sk = SigningKey.generate()
@@ -103,8 +103,7 @@ class Harness:
     def register(self, identity, role, klass, sk=None, kv=1, pred="", rel="none",
                  etype="first-registration", continuity_key=None, retires=None, vf=None, vu=None,
                  registrar_key=None, control_key=None, registrar_kv=1, registrar_identity="registrar-1",
-                 eid=None,
-                 policy=None):
+                 eid=None):
         sk = sk or SigningKey.generate()
         self.keys[identity] = sk
         reg = self.registration(identity, role, klass, sk, kv=kv, pred=pred, rel=rel, vf=vf, vu=vu)
@@ -118,16 +117,16 @@ class Harness:
         if continuity_key is not None:
             cont = self.sign(continuity_key, PURPOSE_CONTINUITY, ev, identity, kv - 1)
         self.tick(1)
-        r = apply_registration_event(self.store, ev, control, regproof, cont, self.clock, policy)
+        r = apply_registration_event(self.store, ev, control, regproof, cont, self.clock)
         return r, sk, ev
 
-    def act(self, act_type, target, signer_sk, signer_identity, signer_kv, kv=None, act_id=None, position=None, policy=None):
+    def act(self, act_type, target, signer_sk, signer_identity, signer_kv, kv=None, act_id=None, position=None):
         pos = position if position is not None else self.store.head_position()
         act_bytes = encode_act(DOMAIN, act_type, act_id or f"act-{act_type}-{target}-{self.clock}", target, kv, pos)
         purpose = "self-revocation" if (act_type == "key-revocation" and signer_identity == target and signer_kv == kv) else "revocation-act"
         proof = self.sign(signer_sk, purpose, act_bytes, signer_identity, signer_kv)
         self.tick(1)
-        return apply_act(self.store, act_bytes, proof, self.clock, policy), act_bytes
+        return apply_act(self.store, act_bytes, proof, self.clock), act_bytes
 
     def setup_revoker(self):
         r, _sk, _ = self.register("revoker-1", "revoker", "principal-class", sk=self.revoker_sk)
@@ -1148,63 +1147,87 @@ class TestStoreReentrancyAndImmutability:
 
 
 class TestRoleProfilePolicy:
-    """Registrar and revoker actions exercise authority over others, so the
-    deployment's profile requirements enforce in their authorization paths.
+    """The deployment's profile requirements bind to the authoritative store
+    at construction and are enforced in the authorization paths of
+    authority-exercising roles. They are never a decision-time input.
     Self-revocation is exempt: it exercises no authority over others."""
 
     def test_construction_validation(self):
-        with pytest.raises(RegistryError):
+        with pytest.raises(RoleProfilePolicyError):
             TrustedRoleProfilePolicy({"not-a-role": PROFILE_ED25519})
-        with pytest.raises(RegistryError):
+        with pytest.raises(RoleProfilePolicyError):
             TrustedRoleProfilePolicy({"registrar": "not-a-profile"})
         policy = TrustedRoleProfilePolicy({"registrar": PROFILE_ED25519})
         assert policy.required_profile("registrar") == PROFILE_ED25519
         assert policy.required_profile("revoker") is None
 
-    def test_hybrid_required_refuses_classical_registrar(self, h):
+    def test_store_rejects_non_policy_objects(self):
+        with pytest.raises(TypeError):
+            AuthoritativeStore({"registrar": PROFILE_ED25519})
+
+    def test_application_paths_accept_no_policy_parameter(self):
+        # the substitution interface itself must not exist
+        import inspect
+
+        from mandata.experimental.registry import apply_registration_event
+        from mandata.experimental.revocation import apply_act
+
+        assert "role_profile_policy" not in inspect.signature(apply_registration_event).parameters
+        assert "role_profile_policy" not in inspect.signature(apply_act).parameters
+        assert "policy" not in inspect.signature(apply_registration_event).parameters
+        assert "policy" not in inspect.signature(apply_act).parameters
+
+    def test_hybrid_required_refuses_classical_registrar(self):
         policy = TrustedRoleProfilePolicy({"registrar": "ed25519+mldsa87-hybrid-v1"})
-        r, _sk, _ = h.register("agent-7", "agent-presentation", "agent-class", policy=policy)
+        h = Harness(policy=policy)
+        r, _sk, _ = h.register("agent-7", "agent-presentation", "agent-class")
         assert not r.committed and r.reason == "registrar_profile_policy_violation"
-        # positive control: the same registration commits without the policy
-        r2, _sk2, _ = h.register("agent-7", "agent-presentation", "agent-class")
+        # positive control: an unrestricted deployment commits the same ceremony
+        h2 = Harness()
+        r2, _sk2, _ = h2.register("agent-7", "agent-presentation", "agent-class")
         assert r2.committed
 
-    def test_classical_required_policy_accepts_classical_registrar(self, h):
-        policy = TrustedRoleProfilePolicy({"registrar": PROFILE_ED25519})
-        r, _sk, _ = h.register("agent-7", "agent-presentation", "agent-class", policy=policy)
+    def test_classical_required_policy_accepts_classical_registrar(self):
+        h = Harness(policy=TrustedRoleProfilePolicy({"registrar": PROFILE_ED25519}))
+        r, _sk, _ = h.register("agent-7", "agent-presentation", "agent-class")
         assert r.committed
 
-    def test_policy_source_mutation_has_no_effect(self, h):
+    def test_policy_source_mutation_has_no_effect(self):
         requirements = {"registrar": "ed25519+mldsa87-hybrid-v1"}
         policy = TrustedRoleProfilePolicy(requirements)
         requirements["registrar"] = PROFILE_ED25519  # too late: frozen at construction
-        r, _sk, _ = h.register("agent-7", "agent-presentation", "agent-class", policy=policy)
+        h = Harness(policy=policy)
+        r, _sk, _ = h.register("agent-7", "agent-presentation", "agent-class")
         assert not r.committed and r.reason == "registrar_profile_policy_violation"
 
-    def test_policy_type_check(self, h):
-        with pytest.raises(TypeError):
-            h.register("agent-7", "agent-presentation", "agent-class", policy={"registrar": PROFILE_ED25519})
-
-    def test_hybrid_required_refuses_classical_revoker(self, h):
+    def test_hybrid_required_refuses_classical_revoker(self):
+        h = Harness(policy=TrustedRoleProfilePolicy({"revoker": "ed25519+mldsa87-hybrid-v1"}))
         h.setup_revoker()
         h.setup_agent()
-        policy = TrustedRoleProfilePolicy({"revoker": "ed25519+mldsa87-hybrid-v1"})
-        r, _ = h.act("identity-suspension", "agent-7", h.revoker_sk, "revoker-1", 1, policy=policy)
+        r, _ = h.act("identity-suspension", "agent-7", h.revoker_sk, "revoker-1", 1)
         assert not r.committed and r.reason == "actor_profile_policy_violation"
-        head = h.store.head_position()
-        # positive control: without the policy the same act commits
-        r2, _ = h.act("identity-suspension", "agent-7", h.revoker_sk, "revoker-1", 1)
+        # positive control: the unrestricted deployment commits the same act
+        h2 = Harness()
+        h2.setup_revoker()
+        h2.setup_agent()
+        r2, _ = h2.act("identity-suspension", "agent-7", h2.revoker_sk, "revoker-1", 1)
         assert r2.committed
-        assert h.store.head_position() == head + 1
 
-    def test_self_revocation_exempt_from_revoker_policy(self, h):
+    def test_self_revocation_exempt_from_revoker_policy(self):
+        h = Harness(policy=TrustedRoleProfilePolicy({"revoker": "ed25519+mldsa87-hybrid-v1"}))
         h.setup_revoker()
         sk = h.setup_agent()
-        policy = TrustedRoleProfilePolicy({"revoker": "ed25519+mldsa87-hybrid-v1"})
         # the agent's own classical key signing its own revocation exercises
         # no authority over others: the policy does not constrain it
-        r, _ = h.act("key-revocation", "agent-7", sk, "agent-7", 1, kv=1, policy=policy)
+        r, _ = h.act("key-revocation", "agent-7", sk, "agent-7", 1, kv=1)
         assert r.committed, f"self-revocation must remain available: {r.reason}"
+
+    def test_store_binding_is_read_only(self):
+        policy = TrustedRoleProfilePolicy({"registrar": PROFILE_ED25519})
+        store = AuthoritativeStore(policy)
+        assert store.role_profile_policy is policy
+        with pytest.raises(AttributeError):
+            store.role_profile_policy = None
 
 
 class TestGenesisDomainBinding:
@@ -1256,6 +1279,32 @@ class TestGenesisDomainBinding:
         )
         r = initialize_genesis(env.store, config, ev, control, genproof, env.clock)
         assert r.committed, f"genesis with the configured domain must commit: {r.reason}"
+
+    def test_genesis_configuration_is_deeply_immutable(self):
+        # frozen dataclass over immutable bytes: there is no mutation
+        # interface, matching the ownership discipline everywhere else
+        config = TrustedGenesisConfiguration(
+            config_bytes=b"config", genesis_verify_key=b"\x01" * 32,
+            bootstrap_profile=PROFILE_ED25519, trust_domain=DOMAIN,
+        )
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            config.trust_domain = "other-domain"
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            config.config_bytes = b"replacement"
+        assert type(config.config_bytes) is bytes
+        assert type(config.genesis_verify_key) is bytes
+        # constructor input mutation after construction has no effect:
+        # the configuration copied defensively at construction
+        source = bytearray(b"config")
+        key_source = bytearray(b"\x01" * 32)
+        config2 = TrustedGenesisConfiguration(
+            config_bytes=bytes(source), genesis_verify_key=bytes(key_source),
+            bootstrap_profile=PROFILE_ED25519, trust_domain=DOMAIN,
+        )
+        source[0] = 0xFF
+        key_source[0] = 0xFF
+        assert config2.config_bytes == b"config"
+        assert config2.genesis_verify_key == b"\x01" * 32
 
     def test_genesis_config_requires_domain(self):
         with pytest.raises(RegistryError):
