@@ -27,9 +27,9 @@ def evaluate(case: dict) -> dict:
         ops["to_minor"] = {"outcome": "ok", "value": minor}
         try:
             ops["roundtrip"] = {"outcome": "ok", "value": from_minor(minor, currency)}
-        except Exception as exc:
+        except Exception as exc:  # noqa: BLE001 — unexpected kinds are themselves findings
             ops["roundtrip"] = {"outcome": "error", "kind": type(exc).__name__}
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001 — unexpected kinds are themselves findings
         ops["to_minor"] = {"outcome": "error", "kind": type(exc).__name__}
         ops["roundtrip"] = {"outcome": "skipped"}
     if "int_input" in case:

@@ -139,11 +139,13 @@ def main() -> int:
     ap.add_argument("--random-count", type=int, default=2000)
     ap.add_argument("--out", default="-")
     args = ap.parse_args()
-    out = sys.stdout if args.out == "-" else open(args.out, "w")
-    for case in generate(args.seed, args.random_count):
-        out.write(json.dumps(case, ensure_ascii=False) + "\n")
-    if out is not sys.stdout:
-        out.close()
+    if args.out == "-":
+        for case in generate(args.seed, args.random_count):
+            sys.stdout.write(json.dumps(case, ensure_ascii=False) + "\n")
+    else:
+        with open(args.out, "w") as out:
+            for case in generate(args.seed, args.random_count):
+                out.write(json.dumps(case, ensure_ascii=False) + "\n")
     return 0
 
 

@@ -52,7 +52,7 @@ def test_to_minor_vectors(v):
         # have no Decimal form; the string form is authoritative there.
         try:
             decimal_form = Decimal(inp)
-        except Exception:
+        except Exception:  # noqa: BLE001 — any constructor failure means no Decimal form exists
             decimal_form = None
         forms = (inp,) if decimal_form is None else (inp, decimal_form)
         for form in forms:

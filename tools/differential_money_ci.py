@@ -29,7 +29,7 @@ def run_round(seed: int, random_count: int, tmp: Path) -> bool:
     gen = subprocess.run(
         [sys.executable, str(ROOT / "tools/differential_money_gen.py"),
          "--seed", str(seed), "--random-count", str(random_count), "--out", str(cases)],
-        capture_output=True, text=True)
+        capture_output=True, text=True, check=False)
     if gen.returncode != 0:
         print(gen.stderr)
         return False
@@ -37,14 +37,14 @@ def run_round(seed: int, random_count: int, tmp: Path) -> bool:
         [sys.executable, str(ROOT / "tools/differential_money_run.py"), str(cases), str(py_out)],
         ["node", str(ROOT / "tools/differential_money_run.js"), str(cases), str(ts_out)],
     ):
-        result = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)
+        result = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT, check=False)
         if result.returncode != 0:
             print(result.stderr or result.stdout)
             return False
     cmp_result = subprocess.run(
         [sys.executable, str(ROOT / "tools/differential_money_compare.py"),
          str(cases), str(py_out), str(ts_out)],
-        capture_output=True, text=True)
+        capture_output=True, text=True, check=False)
     print(f"seed {seed}: {cmp_result.stdout.strip().splitlines()[0] if cmp_result.stdout else 'comparator error'}")
     if cmp_result.returncode != 0:
         print(f"divergence at seed {seed}; reproduce with:")
