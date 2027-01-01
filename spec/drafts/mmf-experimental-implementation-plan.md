@@ -45,9 +45,9 @@ Every mechanism design was written against interfaces. This section names the pr
 
 **P2. Domain-separated signatures.** One signing and verification component parameterized by purpose separator, enforcing the PQ profile's discipline: signed profile identifiers, downgrade refusal, no insecure fallback. Consumed by credential issuance (existing), presentation proofs, approval artifacts, corrections, attestations, registration events. The separator registry is a single enumerated type shared across both languages, because separator collision is cross-artifact confusion.
 
-**P3. Keyed commitments.** The confidentiality construction for low-entropy content, per the custody design when it settles. One component, parameterized by purpose, implementing whatever the consolidated architecture selects, with rotation-aware verification. Consumed by destination commitments (existing production use), instruction content, disclosure payloads, provenance identities.
+**P3. Commitments, held abstract.** The commitment primitive for low-entropy content. Per the consolidated review this primitive stays abstract until the confidentiality architecture selects and justifies the construction: keyed commitments are the production precedent for destinations, not a premature standard for every artifact, because artifacts differ in entropy, audience and exposure and the wrong uniformity would either overexpose low-entropy content or overcomplicate high-entropy handling. What the primitive fixes now is the interface shape: parameterized by purpose, rotation-aware verification, explicit statement of what possession of verification material enables (recomputation and candidate testing, never decryption). What it deliberately does not fix is the construction. Consumed eventually by destination commitments (existing production use), instruction content, disclosure payloads, provenance identities, each per its own analysis.
 
-**P4. Registry: identity, keys, roles, versions.** One registration store model implementing the identity design's six-field record (stable identity, external reference, trust domain, key set, version, role), with the single-role binding rule, the class distinction, proof-of-control plus authorization ceremonies, and the rotation/replacement/reinstatement event taxonomy. Consumed by agent identity, confirmation authorities, attesting authorities, origination authorities. Four roles in one registry abstraction, because the cross-role refusal rules (INV-6, custody separation) are enforceable exactly once, in the registry, or nowhere.
+**P4. Registry: identity, keys, roles, versions.** One registration store model implementing the identity design's six-field record (stable identity, external reference, trust domain, key set, version, role), with the single-role binding rule, the class distinction, proof-of-control plus authorization ceremonies, and the rotation/replacement/reinstatement event taxonomy. Consumed by agent identity, confirmation authorities, attesting authorities, origination authorities. Four roles in one registry abstraction, because the cross-role refusal rules (INV-6, custody separation) are enforceable exactly once, in the registry, or nowhere. The qualification the consolidated review required: unified registration is a consistency mechanism for separation rules, not a consolidation of trust. It must not imply unified key custody (the registry records custody claims; it never holds keys), must not imply that registrations across roles share access-control posture (reading or administering one role's records grants no posture over another's), and must not become a single point whose compromise rewrites every separation it enforces, which means registry integrity is itself an evidence-committed, auditable surface.
 
 **P5. Revocation and suspension state.** One queryable state component distinguishing key revocation, identity suspension, authority revocation and recovery, with declared freshness bounds and fail-closed unavailability semantics. Consumed by presentation verification, dispatch revalidation, approval verification, attestation verification. The designs' unanimous rule, that unavailability fails closed, is implementable once here or re-implemented wrong in four places.
 
@@ -61,7 +61,28 @@ Every mechanism design was written against interfaces. This section names the pr
 
 The assessment the programme ordered. Each item is a resolution task in the plan, owned before any mechanism implementation begins.
 
-**C1. Entitlement consumption points.** The confirmation design consumes entitlement at approval; the settlement design treats settlement as consuming; the instruction-lifecycle design versions instructions. Which transitions consume, which reserve and which merely observe must be one consistent table, or the same payment can be double-authorized at the seams. Resolution owned by the lifecycle primitive (P7) design task.
+**C1. Entitlement conservation, resolved to four independent state dimensions.** The confirmation design consumes at approval, the settlement design treats settlement as consuming, and the instruction-lifecycle design versions instructions. The consolidated review resolved the contradiction's shape: these are not competing accounts of one state but four independent state dimensions, each with its own conservation rules, and the implementation must model them separately because conflating any two is a double-spend or a stuck-payment construction.
+
+| dimension | meaning | conservation rule |
+| --- | --- | --- |
+| approval artifact | records independent approval of a complete instruction | consumed atomically at the moment it grants authorization; never reusable thereafter under any outcome |
+| execution entitlement | whether the instruction still permits an execution | reserved exclusively against one authorized attempt at a time; consumed by confirmed settlement |
+| dispatch state | whether an attempt has been claimed, submitted or remains unresolved | dispatch authority cannot be duplicated; one live claimant per attempt |
+| settlement state | authenticated observations of the actual financial outcome | append-only; observations accumulate, nothing is un-observed |
+
+Two load-bearing distinctions the review stated exactly. Consuming an approval artifact is not the same as completing a payment: approval consumption is the irreversible spending of the customer's independent endorsement, and it happens before the world is asked to move money. And money moving is not the event that first establishes exclusivity over execution entitlement: exclusivity is established at reservation, before dispatch, because establishing it afterwards is how two attempts both believe they were the one. The transition invariants the consolidated state machine must enforce:
+
+| transition | required invariant |
+| --- | --- |
+| confirmation | approval consumed atomically; execution entitlement exclusively reserved |
+| claim | dispatch authority cannot be duplicated |
+| settlement uncertain | entitlement remains unavailable for another attempt |
+| authoritatively confirmed non-execution | safe release may occur under applicable authority and lifecycle policy |
+| settlement confirmed | execution entitlement consumed |
+| reversal or refund | financial outcome updated; original consumed entitlement remains consumed |
+| correction | previous instruction retired atomically, subject to settlement safety |
+
+The final rule, stated because everything else descends from it: a previously consumed approval artifact must never become reusable merely because a payment attempt failed. Failed attempts release or retain entitlements per the table; they never unspend approval, because approval was the customer's act and the world does not give it back. Resolution owned by the lifecycle primitive (P7) design task, with this table as its acceptance specification.
 
 **C2. Revalidation semantics across layers.** v0.6 revalidates credentials; identity revalidates presentation eligibility at dispatch; confirmation revalidates approval freshness. Whether these share one freshness epoch or independent clocks affects what an attacker can race. Resolution owned by P8.
 
@@ -70,6 +91,27 @@ The assessment the programme ordered. Each item is a resolution task in the plan
 **C4. Evidence record versioning.** The compatibility covenant requires disabled-mode byte-identity, but the mechanisms add committed context. The versioned-record scheme (P6) must be designed so that mixed-version chains verify correctly forever, including the pre-experimental records the v0.5.0 fixtures pin.
 
 **C5. Trust-domain scoping of evidence.** Identity evidence is domain-scoped; settlement evidence crosses organizational boundaries; provenance references third parties. What the chain commits about entities outside the deployment's trust domain is unresolved across designs. Resolution interacts with the confidentiality design's cross-principal dimensions.
+
+## 3a. The cross-document invariant matrix
+
+Every security invariant the merged designs establish, mapped to exactly one owning component with its enforcement point, its dependents and the shared conformance tests that pin it. The matrix is the plan's integrity instrument: an invariant without an owner does not survive implementation, and an invariant with two owners diverges. Where a mechanism-level component owns an invariant, the primitives it builds on are named in parentheses.
+
+| invariant | owning component | enforcement point | dependent components | shared conformance tests |
+| --- | --- | --- | --- | --- |
+| identity restricts, never expands (INV-1 decision matrix) | eligibility evaluation (P4, P5) | evaluation path, prior to mandate checks | every mechanism consuming attribution | decision-matrix vectors, row by row |
+| principal separation (INV-2) | P4 registry class distinction | registration refusal; verification refusal | confirmation authority, instruction lifecycle | cross-class presentation negatives |
+| key continuity without restoration (INV-3) | P4 rotation events with P5 state | rotation and reinstatement ceremonies | all evidence consumers | rotation, replacement, reinstatement vectors |
+| replay resistance across context, purpose, window (INV-4) | P8 freshness and replay | artifact verification | presentation, approval, attestation | substitution and transplantation batteries |
+| delegation non-inheritance and posture floors (INV-5) | eligibility evaluation with P4 | presentation verification | delegation narrowing (production) | cross-key cross-identity negatives; child-as-bearer negatives |
+| trust separation: key, role, control distinguished (INV-6) | P4 single-role binding | registration refusal; cross-role verification refusal | confirmation, attestation, origination | second-role and cross-role refusal vectors |
+| fail-closed verification, no silent fallback (INV-7) | verification components with P5 | every verification path | all mechanisms | failure-class negatives; unsupported-mandatory negatives |
+| confirmation quartet: no self-approval, whole-instruction binding, no authority amplification, invalidation on change | confirmation mechanism (P2, P7) | approval verification; entitlement consumption | instruction binding, settlement accountability | #82 conformance vectors plus composition vectors |
+| entitlement conservation in four dimensions | P7 lifecycle state machine | every state transition in the table of section 3 | confirmation, settlement, correction | the transition invariant table as property tests, including adversarial interleavings |
+| settlement authentication separated from reconciliation consistency | attestation intake (P2, P4) | evidence intake and recording | reconciliation, audit consumers | inversion test: implementations filtering reality by instruction fail outright |
+| commitment discipline: recomputation capability, never decryption, stated per artifact | P3 commitment primitive | construction interface; verification material handling | evidence consumers, auditors, disclosure control | candidate-testing threat vectors per artifact class |
+| disabled-mode byte-identity with frozen v0.6.0 | P6 evidence extension with the regression gate | build configuration and CI | the entire experimental layer | the frozen baseline battery, mandatory on every branch |
+
+Two reading rules. First, dependents are consumers that fail closed when the invariant fails, not components permitted to reimplement the check: enforcement happens exactly once, at the enforcement point, and dependents consume the outcome. Second, the matrix is maintained as a living section of this plan: any merged design revision adding an invariant must extend it before implementation of that design begins, which makes invariant-drift a planning failure visible before it becomes an implementation defect.
 
 ## 4. Stage acceptance criteria
 
