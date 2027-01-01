@@ -17,6 +17,8 @@ Usage: python tools/baseline_run.py > output.json
 import json
 import sys
 
+from nacl.signing import SigningKey
+
 from mandata import (
     Bounds,
     EvidenceLog,
@@ -24,23 +26,19 @@ from mandata import (
     InMemoryStore,
     Mandate,
     claim,
-    confirm,
     delegate,
     dispute,
     enforce,
     from_minor,
-    revalidate,
     refund,
     resolve_dispute,
+    revalidate,
     settle,
     to_minor,
     void,
 )
 from mandata.credentials import issue_credential, verify_credential
 from mandata.revalidation import sign_revalidation
-from mandata.money import register_currency
-
-from nacl.signing import SigningKey
 
 SEED = bytes(range(32))
 KEY = SigningKey(SEED)
@@ -67,7 +65,7 @@ def record_lifecycle(section, label, fn, *args, **kwargs):
         if rec is not None:
             entry["status"] = rec.status
         out["sections"][section].append(entry)
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — the exception type is the recorded behavior
         out["sections"][section].append({"op": label, "result": type(e).__name__})
 
 
@@ -82,19 +80,19 @@ MONEY_INPUTS = [
 for raw in MONEY_INPUTS:
     try:
         sec.append({"input": raw, "result": "ok", "minor": to_minor(raw, "USD")})
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — the exception type is the recorded behavior
         sec.append({"input": raw, "result": type(e).__name__})
 for bad_type, rep in [(1.5, "float-frac"), (100.0, "float-int"), (True, "bool"), (None, "null"), ([1], "list"), ({"a": 1}, "dict")]:
     try:
         sec.append({"input": rep, "result": "ok", "minor": to_minor(bad_type, "USD")})
-    except Exception as e:
+    except Exception as e:  # noqa: BLE001 — the exception type is the recorded behavior
         sec.append({"input": rep, "result": type(e).__name__})
 sec.append({"input": "int-large", "result": "ok", "minor": to_minor(10**12, "USD")})
 sec.append({"input": "roundtrip", "result": from_minor(4999, "USD")})
 sec.append({"input": "JPY-zero-decimals", "result": "ok", "minor": to_minor("1000", "JPY")})
 try:
     sec.append({"input": "JPY-fractional", "result": "ok", "minor": to_minor("1000.5", "JPY")})
-except Exception as e:
+except Exception as e:  # noqa: BLE001 — the exception type is the recorded behavior
     sec.append({"input": "JPY-fractional", "result": type(e).__name__})
 
 # ------------------------------------------------------------ enforcement ----
@@ -111,14 +109,14 @@ mandate = Mandate(
 )
 
 steps = [
-    ("enforce-allow", dict(payee="shop", amount=4999, currency="GBP", tx_id="bl-t01", at=2000.0)),
-    ("enforce-cap-deny", dict(payee="shop", amount=60000, currency="GBP", tx_id="bl-t02", at=2001.0)),
-    ("enforce-payee-deny", dict(payee="evil", amount=100, currency="GBP", tx_id="bl-t03", at=2002.0)),
-    ("enforce-second-allow", dict(payee="mum", amount=1000, currency="GBP", tx_id="bl-t04", at=2003.0)),
-    ("enforce-replay", dict(payee="shop", amount=4999, currency="GBP", tx_id="bl-t01", at=2004.0)),
-    ("enforce-conflict", dict(payee="shop", amount=5000, currency="GBP", tx_id="bl-t01", at=2005.0)),
-    ("enforce-velocity-3", dict(payee="shop", amount=100, currency="GBP", tx_id="bl-t05", at=2006.0)),
-    ("enforce-velocity-4", dict(payee="shop", amount=100, currency="GBP", tx_id="bl-t06", at=2007.0)),
+    ("enforce-allow", {"payee": "shop", "amount": 4999, "currency": "GBP", "tx_id": "bl-t01", "at": 2000.0}),
+    ("enforce-cap-deny", {"payee": "shop", "amount": 60000, "currency": "GBP", "tx_id": "bl-t02", "at": 2001.0}),
+    ("enforce-payee-deny", {"payee": "evil", "amount": 100, "currency": "GBP", "tx_id": "bl-t03", "at": 2002.0}),
+    ("enforce-second-allow", {"payee": "mum", "amount": 1000, "currency": "GBP", "tx_id": "bl-t04", "at": 2003.0}),
+    ("enforce-replay", {"payee": "shop", "amount": 4999, "currency": "GBP", "tx_id": "bl-t01", "at": 2004.0}),
+    ("enforce-conflict", {"payee": "shop", "amount": 5000, "currency": "GBP", "tx_id": "bl-t01", "at": 2005.0}),
+    ("enforce-velocity-3", {"payee": "shop", "amount": 100, "currency": "GBP", "tx_id": "bl-t05", "at": 2006.0}),
+    ("enforce-velocity-4", {"payee": "shop", "amount": 100, "currency": "GBP", "tx_id": "bl-t06", "at": 2007.0}),
 ]
 for label, kw in steps:
     d = enforce(mandate, evidence_log=log, store=store, **kw)
@@ -255,11 +253,11 @@ scoped = Mandate(
 log5 = EvidenceLog()
 store5 = InMemoryStore()
 scope_cases = [
-    ("scope-honest", dict(merchant_category="5411", merchant_geo="GB", action_kind="purchase")),
-    ("scope-wrong-mcc", dict(merchant_category="5999", merchant_geo="GB", action_kind="purchase")),
-    ("scope-wrong-geo", dict(merchant_category="5411", merchant_geo="US", action_kind="purchase")),
-    ("scope-wrong-action", dict(merchant_category="5411", merchant_geo="GB", action_kind="transfer")),
-    ("scope-missing-context", dict()),
+    ("scope-honest", {"merchant_category": "5411", "merchant_geo": "GB", "action_kind": "purchase"}),
+    ("scope-wrong-mcc", {"merchant_category": "5999", "merchant_geo": "GB", "action_kind": "purchase"}),
+    ("scope-wrong-geo", {"merchant_category": "5411", "merchant_geo": "US", "action_kind": "purchase"}),
+    ("scope-wrong-action", {"merchant_category": "5411", "merchant_geo": "GB", "action_kind": "transfer"}),
+    ("scope-missing-context", {}),
 ]
 for i, (label, extra) in enumerate(scope_cases):
     d = enforce(scoped, payee="x", amount=100, currency="GBP", tx_id=f"bl-s{i:02d}", at=4000.0 + i,

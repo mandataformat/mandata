@@ -25,6 +25,7 @@ from pathlib import Path
 
 from mandata import Bounds, EvidenceLog, Mandate, SQLiteStore, claim, enforce, settle
 
+
 def main(outdir: str) -> None:
     out = Path(outdir)
     out.mkdir(parents=True, exist_ok=True)
