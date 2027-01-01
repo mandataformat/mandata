@@ -391,3 +391,72 @@ def test_unicode_bom_preserved_byte_exactly():
     _, back = decode_artifact(enc, {("bomt", 1): s})
     assert back == vals
     assert back["note"].startswith("\ufeff")
+
+
+# --- final acceptance battery ---------------------------------------------------
+
+
+def test_oversized_individual_collection_member_rejected_early():
+    s = ArtifactSchema("memberbig", 1, (("roles", "strings"),))
+    with pytest.raises(ArtifactError):
+        encode_artifact(s, {"roles": ["x" * MAX_ARTIFACT_BYTES]})
+
+
+def test_collection_aggregate_budget_crossing_rejected():
+    # 4096 distinct members of 1024 characters: within the count limit but
+    # several times the artifact size budget in aggregate
+    s = ArtifactSchema("aggtest", 1, (("roles", "strings"),))
+    members = [f"m{i:04d}".ljust(1024, "x") for i in range(MAX_COLLECTION_ITEMS)]
+    assert len(set(members)) == len(members)
+    with pytest.raises(ArtifactError):
+        encode_artifact(s, {"roles": members})
+
+
+def test_collection_processing_stops_at_budget_before_invalid_member():
+    # ordering proof without instrumentation: a late member that would raise
+    # TypeError sits behind early members whose aggregate cost crosses the
+    # budget. ArtifactError (budget) rather than TypeError (type) can only
+    # surface if processing stopped at the crossing member.
+    s = ArtifactSchema("ordtest", 1, (("roles", "strings"),))
+    vals = {
+        "roles": [
+            "f" * (MAX_ARTIFACT_BYTES // 2),
+            "g" * (MAX_ARTIFACT_BYTES // 2),
+            42,  # invalid member behind the budget crossing: never reached
+        ]
+    }
+    with pytest.raises(ArtifactError):
+        encode_artifact(s, vals)
+
+
+def test_special_property_field_names_roundtrip_identically():
+    s = ArtifactSchema(
+        "special-names",
+        1,
+        (("__proto__", "string"), ("constructor", "string"), ("toString", "string")),
+    )
+    vals = {"__proto__": "p", "constructor": "c", "toString": "t"}
+    enc = encode_artifact(s, vals)
+    _, back = decode_artifact(enc, {("special-names", 1): s})
+    assert back == vals
+    assert back["__proto__"] == "p"
+    assert back["constructor"] == "c"
+    assert back["toString"] == "t"
+
+
+def test_non_ascii_integer_bytes_rejected_directly():
+    s = ArtifactSchema("asciitest", 1, (("n", "int"),))
+    # 0xb1 masks to "1" under Node's ascii decoding: must reject, never become 1
+    env = _frame_artifact("asciitest", 1, [("n", b"i", b"\xb1")])
+    with pytest.raises(ArtifactError):
+        decode_artifact(env, {("asciitest", 1): s})
+
+
+def test_non_ascii_version_bytes_rejected_directly():
+    s = ArtifactSchema("vertest2", 1, (("n", "int"),))
+    env = _frame_artifact("vertest2", 1, [("n", b"i", b"1")])
+    # splice high-bit bytes into the version position
+    env_bad = env.replace(b"artifact_version1:i1:1", b"artifact_version1:i1:\xb1")
+    assert env_bad != env
+    with pytest.raises(ArtifactError):
+        decode_artifact(env_bad, {("vertest2", 1): s})

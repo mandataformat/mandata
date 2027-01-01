@@ -23,6 +23,22 @@ artifact types or versions reject outright. Unsupported profiles fail closed
 rather than being interpreted leniently, because a lenient parser of
 security artifacts is a confusion attack waiting for a victim.
 
+Field names are arbitrary valid strings, and no name behaves differently
+from any other in either implementation. Python dicts store every key
+without incident; the TypeScript decoder installs decoded fields as own
+data properties via defineProperty, because ordinary assignment to
+"__proto__" would invoke the inherited setter instead. Encoding reads own
+properties only, so the contract holds across languages: names like
+"__proto__", "constructor" and "toString" round-trip identically.
+
+Binary ownership at the decode boundary: Python bytes are immutable, so no
+sharing question arises. The TypeScript decoder returns independently owned
+copies, because Buffer.subarray shares storage with the input. Ownership
+isolation is not immutability: consumers of decoded key, signature or
+commitment material receive storage belonging to the decoded artifact
+alone, and later verification primitives must operate on that captured
+representation consistently.
+
 Collection semantics, stated exactly. The "strings" kind is a set: element
 order is not semantic content, so encoding sorts canonically over the
 encoded byte form of each element (length-prefixed tagged bytes, NOT
@@ -140,6 +156,13 @@ class ArtifactSchema:
                 raise ValueError(f"unknown artifact field kind {kind!r} for {name!r}")
 
 
+def _lp_cost(n: int) -> int:
+    """Byte cost of a length-prefixed payload of n bytes, computed
+    arithmetically: payload + decimal digit count + the colon. Measurement
+    never allocates the prefix it measures."""
+    return n + len(str(n)) + 1
+
+
 def encode_artifact(schema: ArtifactSchema, values: dict) -> bytes:
     """Canonical bytes of one artifact under its schema. Every schema field
     must be present in the values (None explicitly for optional fields) and
@@ -160,24 +183,34 @@ def encode_artifact(schema: ArtifactSchema, values: dict) -> bytes:
             entry("artifact_version", *v_int(schema.version)),
         )
     )
-    # Incremental budget: the running encoded cost is checked as each field
-    # completes, before any further field is encoded. The final check below
-    # remains as defence in depth, but an oversized artifact is rejected at
-    # the field whose cost crosses the budget, never after the whole object
-    # has been constructed. Costs are exact: entry framing is lp overhead on
-    # name, tag and value, and the tuple framing adds its count prefix.
+    # Incremental budget, exact and arithmetic: every cost below is computed
+    # from lengths alone, never by allocating a length prefix to measure it.
+    # The complete framing is accounted: the three leading envelope entries,
+    # the body entry's own lp framing, the tuple count prefix, and the tuple
+    # length prefix whose digit width is recomputed exactly at each step.
+    # The total is a strict lower bound of the final encoding size at every
+    # point, so early rejection never refuses a valid artifact, and the
+    # final byte check remains authoritative as defence in depth.
+    count_prefix = len(str(len(schema.fields))) + 1
+    body_entry_fixed = _lp_cost(4) + _lp_cost(1)  # lp("body") + lp("t")
+
+    def total_cost(fields_cost: int) -> int:
+        tuple_len = count_prefix + fields_cost
+        return envelope_cost + body_entry_fixed + _lp_cost(tuple_len)
+
     body_parts: list[tuple[str, bytes, bytes]] = []
-    cost = envelope_cost + len(str(len(schema.fields))) + 1 + len(lp(b"t"))
+    fields_cost = 0
     for name, kind in schema.fields:
-        pair = _encode_value_pair(kind, values[name])
-        field_cost = len(lp(name.encode())) + len(lp(pair[0])) + len(lp(pair[1]))
-        cost += field_cost
-        if cost > MAX_ARTIFACT_BYTES:
+        remaining = MAX_ARTIFACT_BYTES - total_cost(fields_cost)
+        pair = _encode_value_pair(kind, values[name], remaining, name)
+        field_cost = _lp_cost(len(name.encode())) + _lp_cost(len(pair[0])) + _lp_cost(len(pair[1]))
+        if total_cost(fields_cost + field_cost) > MAX_ARTIFACT_BYTES:
             raise ArtifactError(
                 f"encoded cost exceeds the maximum artifact size at field {name!r}: "
                 "the budget is enforced incrementally as each field completes, "
                 "before subsequent fields are encoded"
             )
+        fields_cost += field_cost
         body_parts.append((name, pair[0], pair[1]))
     body = v_tuple(body_parts)
     out = b"".join(
@@ -196,9 +229,12 @@ def encode_artifact(schema: ArtifactSchema, values: dict) -> bytes:
     return out
 
 
-def _encode_value_pair(kind: str, value) -> tuple[bytes, bytes]:
+def _encode_value_pair(kind: str, value, budget: int, name: str) -> tuple[bytes, bytes]:
     """The (tag, value) pair for a field value, factored so the body tuple
-    encoding and the standalone entry encoding can never diverge."""
+    encoding and the standalone entry encoding can never diverge. budget is
+    the remaining artifact-size allowance in bytes: collection members are
+    encoded one at a time against it and processing stops at the member
+    whose cumulative cost crosses it, never after the whole collection."""
     optional = kind.endswith("?")
     base = kind[:-1] if optional else kind
     if value is None:
@@ -250,7 +286,32 @@ def _encode_value_pair(kind: str, value) -> tuple[bytes, bytes]:
                 "in a set yet would encode to distinct bytes, so canonical uniqueness "
                 "requires rejecting them rather than encoding or silently deduplicating"
             )
-        return v_collection([v_string(v) for v in value])
+        # Memberwise budget enforcement: members are validated and encoded
+        # one at a time, the running collection cost checked after each, so
+        # a collection whose aggregate size crosses the remaining budget is
+        # rejected at the crossing member rather than after every member
+        # has been constructed. A maximum output size is not automatically
+        # a maximum encoding resource cost; this loop is what makes the
+        # processing cost bounded as well.
+        collection_cost = len(str(len(value))) + 1  # the count prefix
+        encoded_items = []
+        for member in value:
+            if not isinstance(member, str):
+                raise TypeError(f"collection member expected str, got {type(member).__name__}")
+            if len(member) > budget - collection_cost:
+                raise ArtifactError(
+                    f"collection member of field {name!r} exceeds the remaining artifact "
+                    "size budget even at one byte per character: rejected before encoding"
+                )
+            member_pair = v_string(member)
+            collection_cost += _lp_cost(len(member_pair[0])) + _lp_cost(len(member_pair[1]))
+            if collection_cost > budget:
+                raise ArtifactError(
+                    f"collection of field {name!r} exceeds the remaining artifact size "
+                    "budget: stopped at the crossing member, before encoding the rest"
+                )
+            encoded_items.append(member_pair)
+        return v_collection(encoded_items)
     raise ArtifactError(f"unknown artifact field kind {kind!r}")
 
 
@@ -309,12 +370,16 @@ def _parse_lp(data: bytes, pos: int) -> tuple[bytes, int]:
     if end == -1:
         raise ArtifactError("length prefix missing colon")
     digits = data[pos:end]
-    if not digits or not all(48 <= c <= 57 for c in digits):
+    # Digit-count rejection precedes content iteration and conversion, in
+    # both implementations alike: validation before the consumption it guards.
+    if not digits:
+        raise ArtifactError("length prefix is not decimal digits")
+    if len(digits) > _MAX_LENGTH_DIGITS:
+        raise ArtifactError("length prefix digit count exceeds the maximum encodable length")
+    if not all(48 <= c <= 57 for c in digits):
         raise ArtifactError("length prefix is not decimal digits")
     if len(digits) > 1 and digits[0] == 48:
         raise ArtifactError("length prefix has a leading zero: non-canonical")
-    if len(digits) > _MAX_LENGTH_DIGITS:
-        raise ArtifactError("length prefix digit count exceeds the maximum encodable length")
     length = int(digits)
     start = end + 1
     if start + length > len(data):
@@ -373,7 +438,11 @@ def _parse_counted(data: bytes) -> tuple[bytes, int]:
     if end == -1:
         raise ArtifactError("container missing count colon")
     digits = data[:end]
-    if not digits or not all(48 <= c <= 57 for c in digits):
+    if not digits:
+        raise ArtifactError("container count is not decimal digits")
+    if len(digits) > _MAX_LENGTH_DIGITS:
+        raise ArtifactError("container count digit count exceeds the maximum encodable length")
+    if not all(48 <= c <= 57 for c in digits):
         raise ArtifactError("container count is not decimal digits")
     if len(digits) > 1 and digits[0] == 48:
         raise ArtifactError("container count has a leading zero: non-canonical")

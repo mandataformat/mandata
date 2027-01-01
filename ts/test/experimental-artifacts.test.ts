@@ -333,3 +333,87 @@ test("leading unicode BOM preserved byte-exactly", () => {
   const [, back] = decodeArtifact(enc, new Map([["bomt\x001", s]]));
   assert.deepEqual(back, vals);
 });
+
+// --- final acceptance battery -------------------------------------------------
+
+test("oversized individual collection member rejected early", () => {
+  const s = makeSchema("memberbig", 1, [["roles", "strings"]]);
+  assert.throws(
+    () => encodeArtifact(s, { roles: ["x".repeat(MAX_ARTIFACT_BYTES)] }),
+    ArtifactError,
+  );
+});
+
+test("collection aggregate budget crossing rejected", () => {
+  const s = makeSchema("aggtest", 1, [["roles", "strings"]]);
+  const members = Array.from({ length: MAX_COLLECTION_ITEMS }, (_, i) =>
+    ("m" + String(i).padStart(4, "0")).padEnd(1024, "x"),
+  );
+  assert.equal(new Set(members).size, members.length);
+  assert.throws(() => encodeArtifact(s, { roles: members }), ArtifactError);
+});
+
+test("collection processing stops at budget before invalid member", () => {
+  // Ordering proof without instrumentation: the invalid trailing member
+  // would raise TypeError if reached; ArtifactError can only surface when
+  // processing stopped at the budget-crossing member.
+  const s = makeSchema("ordtest", 1, [["roles", "strings"]]);
+  const vals = {
+    roles: [
+      "f".repeat(Math.floor(MAX_ARTIFACT_BYTES / 2)),
+      "g".repeat(Math.floor(MAX_ARTIFACT_BYTES / 2)),
+      42 as unknown as string,
+    ],
+  };
+  assert.throws(() => encodeArtifact(s, vals), ArtifactError);
+});
+
+test("special property field names round-trip identically", () => {
+  const s = makeSchema("special-names", 1, [
+    ["__proto__", "string"],
+    ["constructor", "string"],
+    ["toString", "string"],
+  ]);
+  // fixture via JSON.parse: object literals cannot carry an own __proto__
+  const vals = JSON.parse('{"__proto__":"p","constructor":"c","toString":"t"}');
+  const enc = encodeArtifact(s, vals);
+  const [, back] = decodeArtifact(enc, new Map([["special-names\x001", s]]));
+  assert.equal(Object.prototype.hasOwnProperty.call(back, "__proto__"), true);
+  assert.equal(Object.prototype.hasOwnProperty.call(back, "constructor"), true);
+  assert.equal(Object.prototype.hasOwnProperty.call(back, "toString"), true);
+  assert.equal((back as Record<string, string>)["__proto__"], "p");
+  assert.equal((back as Record<string, string>)["constructor"], "c");
+  assert.equal((back as Record<string, string>)["toString"], "t");
+  // the prototype itself is untouched
+  assert.equal(Object.getPrototypeOf(back), Object.prototype);
+});
+
+test("decoded binary is isolated from input mutation in both directions", () => {
+  const s = makeSchema("isotest", 1, [["key", "bytes"]]);
+  const original = Buffer.from([1, 2, 3, 4]);
+  const enc = encodeArtifact(s, { key: original });
+  const inputCopy = Buffer.from(enc);
+  const [, back] = decodeArtifact(inputCopy, new Map([["isotest\x001", s]]));
+  const decoded = (back as Record<string, Buffer>)["key"];
+  // mutating the input artifact bytes does not change the decoded value
+  inputCopy.fill(0);
+  assert.deepEqual(decoded, Buffer.from([1, 2, 3, 4]));
+  // mutating the decoded value does not change the input bytes
+  const before = Buffer.from(inputCopy);
+  decoded.fill(0xff);
+  assert.ok(inputCopy.equals(before));
+});
+
+test("non-ascii integer and version bytes rejected directly", () => {
+  const s = makeSchema("asciitest", 1, [["n", "int"]]);
+  const env = frameArtifact("asciitest", 1, [["n", Buffer.from("i"), Buffer.from([0xb1])]]);
+  assert.throws(() => decodeArtifact(env, new Map([["asciitest\x001", s]])), ArtifactError);
+  const sv = makeSchema("vertest2", 1, [["n", "int"]]);
+  const good = frameArtifact("vertest2", 1, [["n", Buffer.from("i"), Buffer.from("1")]]);
+  const bad = Buffer.from(good);
+  const idx = good.indexOf(Buffer.from("artifact_version"));
+  const verByte = idx + "artifact_version".length + "1:i1:".length;
+  assert.equal(bad[verByte], 0x31); // sanity: the version digit position
+  bad[verByte] = 0xb1;
+  assert.throws(() => decodeArtifact(bad, new Map([["vertest2\x001", sv]])), ArtifactError);
+});

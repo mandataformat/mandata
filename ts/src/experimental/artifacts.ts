@@ -118,7 +118,12 @@ export function makeSchema(
 
 export type ArtifactValue = string | number | boolean | Buffer | string[] | null;
 
-function encodeValuePair(kind: string, value: ArtifactValue): [Buffer, Buffer] {
+function encodeValuePair(
+  kind: string,
+  value: ArtifactValue,
+  budget: number,
+  name: string,
+): [Buffer, Buffer] {
   const optional = kind.endsWith("?");
   const base = optional ? kind.slice(0, -1) : kind;
   if (value === null) {
@@ -178,9 +183,42 @@ function encodeValuePair(kind: string, value: ArtifactValue): [Buffer, Buffer] {
           "requires rejecting them rather than encoding or silently deduplicating",
       );
     }
-    return vCollection(value.map((v) => vString(v)));
+    // Memberwise budget enforcement, mirroring Python: members are validated
+    // and encoded one at a time, the running cost checked after each, so a
+    // collection whose aggregate size crosses the remaining budget rejects
+    // at the crossing member rather than after every member is constructed.
+    let collectionCost = String(value.length).length + 1; // count prefix
+    const encodedItems: [Buffer, Buffer][] = [];
+    for (const member of value) {
+      if (typeof member !== "string") {
+        throw new TypeError(`collection member expected string, got ${typeof member}`);
+      }
+      if (member.length > budget - collectionCost) {
+        throw new ArtifactError(
+          `collection member of field ${name} exceeds the remaining artifact size ` +
+            "budget even at one byte per character: rejected before encoding",
+        );
+      }
+      const memberPair = vString(member);
+      collectionCost += lpCost(memberPair[0].length) + lpCost(memberPair[1].length);
+      if (collectionCost > budget) {
+        throw new ArtifactError(
+          `collection of field ${name} exceeds the remaining artifact size budget: ` +
+            "stopped at the crossing member, before encoding the rest",
+        );
+      }
+      encodedItems.push(memberPair);
+    }
+    return vCollection(encodedItems);
   }
   throw new ArtifactError(`unknown artifact field kind ${kind}`);
+}
+
+/** Byte cost of a length-prefixed payload of n bytes, computed
+ * arithmetically: payload + decimal digit count + the colon. Measurement
+ * never allocates the prefix it measures. */
+function lpCost(n: number): number {
+  return n + String(n).length + 1;
 }
 
 export function encodeArtifact(
@@ -194,27 +232,39 @@ export function encodeArtifact(
       `artifact ${schema.artifactType} fields must be exactly ${expected.join(",")}`,
     );
   }
-  // Incremental budget, mirroring the Python implementation exactly: the
-  // running cost is checked as each field completes, before any further
-  // field is encoded, so an oversized artifact rejects at the crossing
-  // field rather than after full construction. The final check remains as
-  // defence in depth.
+  // Incremental budget, exact and arithmetic, mirroring the Python
+  // implementation decision-for-decision: costs are computed from lengths
+  // alone, never by allocating a length prefix to measure it. The complete
+  // framing is accounted: envelope entries, the body entry's own lp
+  // framing, the tuple count prefix, and the tuple length prefix whose
+  // digit width is recomputed exactly at each step. The running total is a
+  // strict lower bound of final size, so early rejection never refuses a
+  // valid artifact; the final byte check remains authoritative.
   const envelopeCost =
     entry("format", ...vString(ARTIFACT_FORMAT)).length +
     entry("artifact_type", ...vString(schema.artifactType)).length +
     entry("artifact_version", ...vInt(schema.version)).length;
+  const countPrefix = String(schema.fields.length).length + 1;
+  const bodyEntryFixed = lpCost(4) + lpCost(1); // lp("body") + lp("t")
+  const totalCost = (fieldsCost: number): number => {
+    const tupleLen = countPrefix + fieldsCost;
+    return envelopeCost + bodyEntryFixed + lpCost(tupleLen);
+  };
   const bodyParts: [string, Buffer, Buffer][] = [];
-  let cost = envelopeCost + String(schema.fields.length).length + 1 + lp(Buffer.from("t")).length;
+  let fieldsCost = 0;
   for (const [name, kind] of schema.fields) {
-    const [tag, value] = encodeValuePair(kind, values[name]);
-    cost += lp(Buffer.from(name, "utf8")).length + lp(tag).length + lp(value).length;
-    if (cost > MAX_ARTIFACT_BYTES) {
+    const remaining = MAX_ARTIFACT_BYTES - totalCost(fieldsCost);
+    const [tag, value] = encodeValuePair(kind, values[name], remaining, name);
+    const fieldCost =
+      lpCost(Buffer.byteLength(name, "utf8")) + lpCost(tag.length) + lpCost(value.length);
+    if (totalCost(fieldsCost + fieldCost) > MAX_ARTIFACT_BYTES) {
       throw new ArtifactError(
         `encoded cost exceeds the maximum artifact size at field ${name}: ` +
           "the budget is enforced incrementally as each field completes, " +
           "before subsequent fields are encoded",
       );
     }
+    fieldsCost += fieldCost;
     bodyParts.push([name, tag, value]);
   }
   const body = vTuple(bodyParts);
@@ -244,14 +294,19 @@ function parseLp(data: Buffer, pos: number): [Buffer, number] {
     throw new ArtifactError("length prefix missing colon");
   }
   const digits = data.subarray(pos, end);
-  if (digits.length === 0 || ![...digits].every((c) => c >= 48 && c <= 57)) {
+  // Digit-count rejection precedes both expansion and conversion: validation
+  // before the resource consumption it guards.
+  if (digits.length === 0) {
+    throw new ArtifactError("length prefix is not decimal digits");
+  }
+  if (digits.length > MAX_LENGTH_DIGITS) {
+    throw new ArtifactError("length prefix digit count exceeds the maximum encodable length");
+  }
+  if (![...digits].every((c) => c >= 48 && c <= 57)) {
     throw new ArtifactError("length prefix is not decimal digits");
   }
   if (digits.length > 1 && digits[0] === 48) {
     throw new ArtifactError("length prefix has a leading zero: non-canonical");
-  }
-  if (digits.length > MAX_LENGTH_DIGITS) {
-    throw new ArtifactError("length prefix digit count exceeds the maximum encodable length");
   }
   const length = Number(digits.toString("ascii"));
   const start = end + 1;
@@ -322,14 +377,17 @@ function parseCounted(data: Buffer): [Buffer, number] {
     throw new ArtifactError("container missing count colon");
   }
   const digits = data.subarray(0, end);
-  if (digits.length === 0 || ![...digits].every((c) => c >= 48 && c <= 57)) {
+  if (digits.length === 0) {
+    throw new ArtifactError("container count is not decimal digits");
+  }
+  if (digits.length > MAX_LENGTH_DIGITS) {
+    throw new ArtifactError("container count digit count exceeds the maximum encodable length");
+  }
+  if (![...digits].every((c) => c >= 48 && c <= 57)) {
     throw new ArtifactError("container count is not decimal digits");
   }
   if (digits.length > 1 && digits[0] === 48) {
     throw new ArtifactError("container count has a leading zero: non-canonical");
-  }
-  if (digits.length > MAX_LENGTH_DIGITS) {
-    throw new ArtifactError("container count digit count exceeds the maximum encodable length");
   }
   return [data.subarray(end + 1), Number(digits.toString("ascii"))];
 }
@@ -353,14 +411,19 @@ function decodeValue(kind: string, name: string, tag: Buffer, value: Buffer): Ar
     if (!tag.equals(Buffer.from("i"))) {
       throw new ArtifactError(`field ${name} expected integer tag`);
     }
-    let text: string;
-    try {
-      text = new TextDecoder("ascii", { fatal: true }).decode(value);
-    } catch {
-      throw new ArtifactError(`field ${name} integer is not ASCII`);
+    // Byte-level ASCII validation, not a TextDecoder: the WHATWG "ascii"
+    // label resolves to windows-1252, which maps every byte and so never
+    // rejects even with fatal:true, and Node's toString("ascii") masks the
+    // high bit so 0xB1 becomes "1". Neither is strict. Validating the bytes
+    // directly rejects malformed input rather than depending on the final
+    // canonicality check to catch it.
+    for (const byte of value) {
+      if (byte > 0x7f) {
+        throw new ArtifactError(`field ${name} integer is not ASCII`);
+      }
     }
     try {
-      return parseCanonicalInt(text);
+      return parseCanonicalInt(value.toString("ascii"));
     } catch (e) {
       throw new ArtifactError(`field ${name}: ${(e as Error).message}`);
     }
@@ -377,7 +440,14 @@ function decodeValue(kind: string, name: string, tag: Buffer, value: Buffer): Ar
     if (!tag.equals(Buffer.from("y"))) {
       throw new ArtifactError(`field ${name} expected bytes tag`);
     }
-    return value;
+    // Independently owned copy, never the parse buffer: Buffer.subarray
+    // shares storage with the input artifact bytes, so returning the parsed
+    // slice would let mutation of either the input or the decoded value
+    // corrupt the other. Ownership isolation is not immutability: the
+    // returned Buffer is still mutable, but its storage belongs to the
+    // decoded artifact alone. Signatures, keys and commitment factors pass
+    // through this boundary in later primitives.
+    return Buffer.from(value);
   }
   if (base === "strings") {
     if (!tag.equals(Buffer.from("l"))) {
@@ -460,10 +530,14 @@ export function decodeArtifact(
     throw new ArtifactError("envelope type or version entry has wrong tag");
   }
   const artifactType = strictUtf8(typeVal, "envelope type");
-  const verText = verVal.toString("ascii");
+  for (const byte of verVal) {
+    if (byte > 0x7f) {
+      throw new ArtifactError("envelope version is not ASCII");
+    }
+  }
   let version: number;
   try {
-    version = parseCanonicalInt(verText, true);
+    version = parseCanonicalInt(verVal.toString("ascii"), true);
   } catch (e) {
     throw new ArtifactError(`envelope version: ${(e as Error).message}`);
   }
@@ -487,7 +561,20 @@ export function decodeArtifact(
     if (fname !== name) {
       throw new ArtifactError(`body field ${fname} out of schema order, expected ${name}`);
     }
-    values[name] = decodeValue(kind, fname, ftag, fval);
+    // defineProperty, never assignment: ordinary assignment to "__proto__"
+    // invokes the inherited setter rather than creating an own property, so
+    // a valid schema field of that name would silently vanish here while
+    // Python's dict stores it without incident. Installing every field as
+    // an own data property makes the result immune to the special-property
+    // semantics of the language, which is the cross-language contract:
+    // field names are arbitrary valid strings, and no name behaves
+    // differently from any other in either implementation.
+    Object.defineProperty(values, name, {
+      value: decodeValue(kind, fname, ftag, fval),
+      writable: true,
+      enumerable: true,
+      configurable: true,
+    });
   }
   if (!encodeArtifact(schema, values).equals(data)) {
     throw new ArtifactError("artifact bytes are not the canonical encoding of their content");
