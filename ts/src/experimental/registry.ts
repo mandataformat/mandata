@@ -18,6 +18,7 @@ import {
   PROFILES,
   REGISTRATION_SCHEMA,
   registryArtifactRegistry,
+  ROLES,
 } from "./registryschemas";
 import { PROFILE_ED25519, PROFILE_HYBRID, verifyPayload } from "./signatures";
 import type { AuthoritativeStore, TransactResult } from "./store";
@@ -336,6 +337,55 @@ function decodeEvent(eventBytes: Buffer): [Record<string, unknown>, Record<strin
   return [ef, rf];
 }
 
+export interface TrustedRoleProfilePolicy {
+  requiredProfile(role: string): string | undefined;
+}
+
+export function makeRoleProfilePolicy(requirements: Record<string, string>): TrustedRoleProfilePolicy {
+  // The trusted deployment configuration boundary for cryptographic profile
+  // requirements on authority-exercising roles.
+  //
+  // Registrations record binding facts independently of operational policy:
+  // a registered key's profile establishes its binding, and whether that
+  // binding satisfies deployment policy is a separate question answered
+  // where authority is exercised. Registrar and revoker actions exercise
+  // authority over other identities, so their authorization paths enforce
+  // whatever requirement the deployment imposes through this object: the
+  // acting key's registered profile must equal the required profile
+  // exactly, in either direction, or the action refuses. Roles without an
+  // entry carry no requirement, and a deployment imposing nothing passes
+  // no policy object at all, which is how classical and mixed deployments
+  // remain supported.
+  //
+  // Ownership discipline: deployment configuration constructs exactly one
+  // instance, validated and frozen at construction. Ceremony drivers
+  // obtain THAT instance from trusted configuration; there is no
+  // decision-time input through which a requirement can be widened,
+  // narrowed or substituted per-call. Construction input is deployment
+  // configuration, never request-scoped data.
+  //
+  // Self-revocation is the documented exception: a key signing its own
+  // revocation exercises no authority over others, so this policy does not
+  // constrain it, and delaying compromise response is the more expensive
+  // failure.
+  const captured: Record<string, string> = {};
+  for (const [role, profile] of Object.entries(requirements)) {
+    if (!ROLES.includes(role)) {
+      throw new RegistryError("role profile requirements must name known roles");
+    }
+    if (!PROFILES.includes(profile)) {
+      throw new RegistryError("role profile requirements must be closed-vocabulary profiles");
+    }
+    captured[role] = profile;
+  }
+  const frozen = Object.freeze(captured);
+  return Object.freeze({
+    requiredProfile(role: string): string | undefined {
+      return frozen[role];
+    },
+  });
+}
+
 export function applyRegistrationEvent(
   store: AuthoritativeStore,
   eventBytes: Buffer,
@@ -343,6 +393,7 @@ export function applyRegistrationEvent(
   registrarProof: Buffer,
   continuityProof: Buffer | null,
   nowMs: number,
+  roleProfilePolicy: TrustedRoleProfilePolicy | null = null,
 ): TransactResult {
   // Apply a registration event atomically. The position the mutation claims
   // is the artifact's own signed expected_position, never a convenience read
@@ -485,10 +536,7 @@ export function applyRegistrationEvent(
     if (hints.signer === identity) {
       return "self_authorization";
     }
-    if (!verifyRegistrar(fold, registrarProof, eventBytes, ef.trust_domain as string, nowMs, rfields)) {
-      return "registrar_unauthorized";
-    }
-    return null;
+    return verifyRegistrar(fold, registrarProof, eventBytes, ef.trust_domain as string, nowMs, rfields, roleProfilePolicy);
   };
 
   return store.transact(ef.expected_position as number, ef.event_id as string, eventBytes, "registration-event", nowMs, authorize, {
@@ -505,31 +553,44 @@ function verifyRegistrar(
   domain: string,
   nowMs: number,
   subjectFields: RegFields,
-): boolean {
+  policy: TrustedRoleProfilePolicy | null,
+): string | null {
   // The registrar must hold an active, correctly scoped registrar binding at
-  // the transaction's own position, never the subject of the registration.
+  // the transaction's own position, never the subject of the registration,
+  // and where the deployment imposes a profile requirement on the registrar
+  // role, registered under exactly the required profile. Returns null when
+  // the authorization is valid, otherwise a machine-readable refusal reason.
+  // Pre-existing failure modes collapse to registrar_unauthorized exactly as
+  // before; the policy violation is distinct because it is a deployment
+  // configuration outcome, not an artifact defect.
   let hints: Hints;
   try {
     hints = inspectHints(registrarProof);
   } catch {
-    return false;
+    return "registrar_unauthorized";
   }
   const reg = foldRegistration(fold, hints.signer, hints.keyVersion);
   if (reg === undefined || reg.trustDomain !== domain) {
-    return false;
+    return "registrar_unauthorized";
   }
   if (reg.role !== "registrar") {
-    return false;
+    return "registrar_unauthorized";
   }
   if (reg.identityClass !== "principal-class") {
-    return false;
+    return "registrar_unauthorized";
   }
   if (reg.ed25519PublicKey.equals(Buffer.from(subjectFields.ed25519_public_key))) {
-    return false;
+    return "registrar_unauthorized";
   }
   const state = effectiveness(fold, reg.identity, reg.keyVersion, nowMs);
   if (state !== "active") {
-    return false;
+    return "registrar_unauthorized";
+  }
+  if (policy !== null) {
+    const required = policy.requiredProfile("registrar");
+    if (required !== undefined && reg.signatureProfile !== required) {
+      return "registrar_profile_policy_violation";
+    }
   }
   const decision = verifyPayload(reg.ed25519PublicKey.toString("hex"), registrarProof, {
     expectedProfile: reg.signatureProfile,
@@ -542,7 +603,10 @@ function verifyRegistrar(
     expectedSigner: reg.identity,
     expectedKeyVersion: reg.keyVersion,
   });
-  return decision.valid;
+  if (!decision.valid) {
+    return "registrar_unauthorized";
+  }
+  return null;
 }
 
 export interface TrustedGenesisConfiguration {

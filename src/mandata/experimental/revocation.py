@@ -33,6 +33,7 @@ from types import MappingProxyType
 from nacl.signing import VerifyKey
 
 from .artifacts import ArtifactError, decode_artifact, encode_artifact
+from .registry import TrustedRoleProfilePolicy
 from .registryschemas import ACT_SCHEMA, ACTS, registry_artifact_registry
 from .signatures import PROFILE_HYBRID, verify_payload
 from .store import MAX_TIME_MS, AuthoritativeStore
@@ -87,7 +88,7 @@ def encode_act(
     return encode_artifact(ACT_SCHEMA, candidate)
 
 
-def _verify_act_signature(fold, act_fields, proof_bytes, act_bytes, now_ms) -> str | None:
+def _verify_act_signature(fold, act_fields, proof_bytes, act_bytes, now_ms, policy=None) -> str | None:
     """Authorization of the act inside the transaction. Returns a refusal
     reason or None. Self-revocation is the one safe-direction exception to
     effectiveness requirements: a key signing its own revocation can only
@@ -123,6 +124,16 @@ def _verify_act_signature(fold, act_fields, proof_bytes, act_bytes, now_ms) -> s
         state = effectiveness(fold, signer_reg.identity, signer_reg.key_version, now_ms)
         if state != "active":
             return "actor_not_effective"
+        # Registrar and revoker actions exercise authority over other
+        # identities, so where the deployment imposes a profile requirement
+        # on the revoker role, the acting key's registered profile must
+        # satisfy it exactly. Self-revocation never reaches this check: it
+        # exercises no authority over others, and delaying compromise
+        # response is the more expensive failure.
+        if policy is not None:
+            required = policy.required_profile("revoker")
+            if required is not None and signer_reg.signature_profile != required:
+                return "actor_profile_policy_violation"
         purpose = PURPOSE_REVOCATION
 
     decision = verify_payload(
@@ -142,7 +153,7 @@ def _verify_act_signature(fold, act_fields, proof_bytes, act_bytes, now_ms) -> s
     return None
 
 
-def apply_act(store: AuthoritativeStore, act_bytes: bytes, proof_bytes: bytes, now_ms: int):
+def apply_act(store: AuthoritativeStore, act_bytes: bytes, proof_bytes: bytes, now_ms: int, role_profile_policy=None):
     """Apply an effectiveness act atomically: authorization, transition
     validity and mutation inside one transaction. Transitions are strict:
     every act must change state, because no-op acts are audit noise, and
@@ -155,6 +166,8 @@ def apply_act(store: AuthoritativeStore, act_bytes: bytes, proof_bytes: bytes, n
     idempotency check precedes position evaluation."""
     if not isinstance(act_bytes, bytes) or not isinstance(proof_bytes, bytes):
         raise TypeError("act and proof must be bytes")
+    if role_profile_policy is not None and not isinstance(role_profile_policy, TrustedRoleProfilePolicy):
+        raise TypeError("the role profile policy must be the trusted deployment configuration object")
     aschema, afields = decode_artifact(act_bytes, _REGISTRIES)
     if aschema != ACT_SCHEMA:
         raise RevocationError("not an effectiveness-act of the supported version")
@@ -192,7 +205,7 @@ def apply_act(store: AuthoritativeStore, act_bytes: bytes, proof_bytes: bytes, n
         elif act == "identity-revocation" and target in fold.identity_revoked:
             return "terminal_state_revoked"
 
-        refusal = _verify_act_signature(fold, afields, proof_bytes, act_bytes, now_ms)
+        refusal = _verify_act_signature(fold, afields, proof_bytes, act_bytes, now_ms, role_profile_policy)
         if refusal is not None:
             return refusal
         return None

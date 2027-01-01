@@ -54,12 +54,56 @@ export class AuthoritativeStore {
   private events: AppliedEvent[] = [];
   private byId = new Map<string, Buffer>();
   private maxObservedMs = 0;
+  // Reentrancy state. Authorization callbacks receive the exact snapshot
+  // they must evaluate; every store entry point refuses for the duration
+  // of that evaluation, because a recursive transact would mutate the very
+  // history the outer transaction commits against, and even recursive
+  // reads would confuse the snapshot the callback was given with live
+  // state it must not consult.
+  private authorizing = false;
+
+  private checkNotAuthorizing(): void {
+    if (this.authorizing) {
+      throw new StoreError(
+        "store entry points refuse during authorization evaluation: authorize callbacks " +
+          "must evaluate against the snapshot they receive, never recursively against the store",
+      );
+    }
+  }
+
+  // Deeply independent snapshots. JavaScript arrays, objects and Buffers
+  // are mutable, so a shallow copy shares everything that matters: a caller
+  // mutating a returned event buffer would rewrite authoritative history.
+  // Every event object, event buffer and proof buffer is copied into
+  // independent ownership at the snapshot boundary. Copying per snapshot is
+  // the honest cost of the contract in this runtime; backing stores with
+  // immutable structures may avoid it, but the contract is what the
+  // conformance suite pins: no mutation of a returned snapshot can alter
+  // authoritative history.
+  private snapshotEvents(events: readonly AppliedEvent[] = this.events): AppliedEvent[] {
+    return events.map((e) => {
+      const proofs: Record<string, Buffer | null> = {};
+      for (const [role, proof] of Object.entries(e.proofs)) {
+        proofs[role] = proof === null ? null : Buffer.from(proof);
+      }
+      return {
+        position: e.position,
+        eventId: e.eventId,
+        eventBytes: Buffer.from(e.eventBytes),
+        kind: e.kind,
+        proofs: Object.freeze(proofs),
+        appliedAtMs: e.appliedAtMs,
+      };
+    });
+  }
 
   headPosition(): number {
+    this.checkNotAuthorizing();
     return this.events.length;
   }
 
   checkClock(nowMs: number): void {
+    this.checkNotAuthorizing();
     validateTimeMs(nowMs);
     if (nowMs < this.maxObservedMs) {
       throw new StoreError(
@@ -77,6 +121,7 @@ export class AuthoritativeStore {
     // the two halves of what is supposed to be one observation. In this
     // single-threaded runtime atomicity is structural; the interface fixes
     // the discipline any concurrent backing store must provide.
+    this.checkNotAuthorizing();
     validateTimeMs(nowMs);
     if (nowMs < this.maxObservedMs) {
       throw new StoreError(
@@ -84,7 +129,7 @@ export class AuthoritativeStore {
       );
     }
     this.maxObservedMs = nowMs;
-    return this.events.slice();
+    return this.snapshotEvents();
   }
 
   transact(
@@ -98,6 +143,7 @@ export class AuthoritativeStore {
   ): TransactResult {
     // The single mutation path. expectedPosition is the signed value from
     // inside the artifact content, never a caller convenience read.
+    this.checkNotAuthorizing();
     validateTimeMs(nowMs);
     if (!Number.isInteger(expectedPosition) || expectedPosition < 0) {
       throw new StoreError("expected position must be a non-negative integer");
@@ -133,7 +179,13 @@ export class AuthoritativeStore {
     if (expectedPosition !== head) {
       return { committed: false, position: head, reason: "position_conflict" };
     }
-    const refusal = authorize(this.events.slice());
+    this.authorizing = true;
+    let refusal: string | null;
+    try {
+      refusal = authorize(this.snapshotEvents());
+    } finally {
+      this.authorizing = false;
+    }
     if (refusal !== null) {
       return { committed: false, position: head, reason: refusal };
     }
@@ -154,8 +206,9 @@ export class AuthoritativeStore {
     // beyond the head are contract violations, never silent clamping,
     // because a historical query answered for the wrong position is a
     // wrong answer delivered with confidence.
+    this.checkNotAuthorizing();
     if (position === undefined) {
-      return this.events.slice();
+      return this.snapshotEvents();
     }
     if (!Number.isInteger(position)) {
       throw new StoreError("positions must be integers");
@@ -163,7 +216,7 @@ export class AuthoritativeStore {
     if (position < 0 || position > this.events.length) {
       throw new StoreError("position outside the authoritative history");
     }
-    return this.events.slice(0, position);
+    return this.snapshotEvents(this.events.slice(0, position));
   }
 
   eventExists(eventId: string): boolean {

@@ -33,7 +33,14 @@ are either corruption or attack.
 
 Immutability. Applied events never change. Historical reconstruction is a
 fold over the event sequence to a declared position. Corrections are new
-events, never edits.
+events, never edits. Snapshots are deeply immutable by construction:
+AppliedEvent is frozen, event bytes and proof bytes are immutable Python
+bytes and the proofs mapping is an immutable proxy, so sharing the objects
+shares nothing mutable. The TypeScript runtime cannot rely on immutable
+bytes and instead copies every object and buffer into independent ownership
+at the snapshot boundary; the contract both implementations provide is
+identical: no mutation of a returned snapshot can alter authoritative
+history.
 
 Time. The store never reads wall-clock time itself. Callers supply trusted
 evaluation time explicitly, and every entry point validates it strictly:
@@ -119,15 +126,31 @@ class AuthoritativeStore:
         self._events: list[AppliedEvent] = []
         self._by_id: dict[str, bytes] = {}
         self._max_observed_ms = 0
+        # Thread-local reentrancy state. Authorization callbacks receive the
+        # exact snapshot they must evaluate; every store entry point refuses
+        # for the duration of that evaluation, because a recursive transact
+        # would mutate the very history the outer transaction commits
+        # against, and even recursive reads would confuse the snapshot the
+        # callback was given with live state it must not consult.
+        self._local = threading.local()
+
+    def _check_not_authorizing(self) -> None:
+        if getattr(self._local, "authorizing", False):
+            raise StoreError(
+                "store entry points refuse during authorization evaluation: authorize callbacks "
+                "must evaluate against the snapshot they receive, never recursively against the store"
+            )
 
     def head_position(self) -> int:
         """The current authoritative head. 0 means empty."""
+        self._check_not_authorizing()
         with self._lock:
             return len(self._events)
 
     def check_clock(self, now_ms: int) -> None:
         """Trusted-time discipline. Rollback is unavailability, and
         unavailability fails closed."""
+        self._check_not_authorizing()
         validate_time_ms(now_ms)
         with self._lock:
             if now_ms < self._max_observed_ms:
@@ -144,6 +167,7 @@ class AuthoritativeStore:
         capture through this path: a clock read and a history read under
         separate acquisitions can interleave a mutation between the two
         halves of what is supposed to be one observation."""
+        self._check_not_authorizing()
         validate_time_ms(now_ms)
         with self._lock:
             if now_ms < self._max_observed_ms:
@@ -178,6 +202,7 @@ class AuthoritativeStore:
         byte-identical content, the transaction reports idempotent success
         without re-evaluation. Conflicting content under the same identity
         refuses regardless of positions."""
+        self._check_not_authorizing()
         validate_time_ms(now_ms)
         if isinstance(expected_position, bool) or not isinstance(expected_position, int) or expected_position < 0:
             raise StoreError("expected position must be a non-negative integer")
@@ -206,7 +231,11 @@ class AuthoritativeStore:
             head = len(self._events)
             if expected_position != head:
                 return TransactResult(False, head, "position_conflict")
-            refusal = authorize(tuple(self._events))
+            self._local.authorizing = True
+            try:
+                refusal = authorize(tuple(self._events))
+            finally:
+                self._local.authorizing = False
             if refusal is not None:
                 return TransactResult(False, head, refusal)
             self._events.append(
@@ -228,6 +257,7 @@ class AuthoritativeStore:
         head are contract violations, never silent clamping, because a
         historical query answered for the wrong position is a wrong answer
         delivered with confidence."""
+        self._check_not_authorizing()
         with self._lock:
             if position is None:
                 return tuple(self._events)

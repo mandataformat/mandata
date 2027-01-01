@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+from types import MappingProxyType
 
 from nacl.signing import VerifyKey
 
@@ -45,6 +46,7 @@ from .registryschemas import (
     EVENT_TYPES,
     PROFILES,
     REGISTRATION_SCHEMA,
+    ROLES,
     registry_artifact_registry,
 )
 from .signatures import (
@@ -293,6 +295,53 @@ def verify_registered_signature(
     )
 
 
+class TrustedRoleProfilePolicy:
+    """The trusted deployment configuration boundary for cryptographic
+    profile requirements on authority-exercising roles.
+
+    Registrations record binding facts independently of operational
+    policy: a registered key's profile establishes its binding, and
+    whether that binding satisfies deployment policy is a separate
+    question answered where authority is exercised. Registrar and revoker
+    actions exercise authority over other identities, so their
+    authorization paths enforce whatever requirement the deployment
+    imposes through this object: the acting key's registered profile must
+    equal the required profile exactly, in either direction, or the
+    action refuses. Roles without an entry carry no requirement, and a
+    deployment imposing nothing needs no policy object at all, which is
+    how classical and mixed deployments remain supported.
+
+    Ownership discipline: deployment configuration constructs exactly one
+    instance, validates it at construction and freezes it. Ceremony
+    drivers obtain THAT instance from trusted configuration and pass it
+    to the application paths; the mapping is copied into an immutable
+    proxy, and there is no decision-time input through which a
+    requirement can be widened, narrowed or substituted per-call.
+    Construction input is deployment configuration, never request-scoped
+    data.
+
+    Self-revocation is the documented exception: a key signing its own
+    revocation exercises no authority over others, so this policy does
+    not constrain it, and delaying compromise response is the more
+    expensive failure."""
+
+    def __init__(self, requirements) -> None:
+        unknown = [r for r in requirements if r not in ROLES]
+        if unknown:
+            raise RegistryError("role profile requirements must name known roles")
+        captured = {}
+        for role, profile in requirements.items():
+            if profile not in PROFILES:
+                raise RegistryError("role profile requirements must be closed-vocabulary profiles")
+            captured[role] = profile
+        self._requirements = MappingProxyType(captured)
+
+    def required_profile(self, role: str):
+        """The exact profile the deployment requires of this role, or None
+        where the deployment imposes no requirement."""
+        return self._requirements.get(role)
+
+
 # --- registration ceremonies ---------------------------------------------------
 
 
@@ -344,6 +393,7 @@ def apply_registration_event(
     registrar_proof: bytes,
     continuity_proof: bytes | None,
     now_ms: int,
+    role_profile_policy=None,
 ) -> object:
     """Apply a registration event atomically. Every precondition evaluates
     inside the store transaction against the same authoritative position
@@ -356,6 +406,8 @@ def apply_registration_event(
 
     Returns the store's TransactResult, whose reason is machine-readable:
     committed, idempotent_redelivery, or the specific refusal."""
+    if role_profile_policy is not None and not isinstance(role_profile_policy, TrustedRoleProfilePolicy):
+        raise TypeError("the role profile policy must be the trusted deployment configuration object")
     efields, rfields = _decode_event(event_bytes)
     if efields["genesis_config_hash"] is not None:
         raise RegistryError("config commitments belong to genesis events only: no other event may carry one")
@@ -459,9 +511,9 @@ def apply_registration_event(
         hints = inspect_hints(registrar_proof)
         if hints["signer"] == identity:
             return "self_authorization"
-        if not _verify_registrar(fold, registrar_proof, event_bytes, efields["trust_domain"], now_ms, identity, rfields):
-            return "registrar_unauthorized"
-        return None
+        return _verify_registrar(
+            fold, registrar_proof, event_bytes, efields["trust_domain"], now_ms, identity, rfields, role_profile_policy
+        )
 
     return store.transact(
         efields["expected_position"],
@@ -478,33 +530,43 @@ def apply_registration_event(
     )
 
 
-def _verify_registrar(fold, registrar_proof, event_bytes, domain, now_ms, subject_identity, subject_fields) -> bool:
+def _verify_registrar(fold, registrar_proof, event_bytes, domain, now_ms, subject_identity, subject_fields, policy=None):
     """The registrar must hold an active, correctly scoped registrar
     binding at the transaction's own position: not suspended, not revoked,
-    not expired, and never the subject of the registration itself."""
+    not expired, never the subject of the registration itself, and where
+    the deployment imposes a profile requirement on the registrar role,
+    registered under exactly the required profile. Returns None when the
+    authorization is valid, otherwise a machine-readable refusal reason.
+    Pre-existing failure modes collapse to registrar_unauthorized exactly
+    as before; the policy violation is distinct because it is a deployment
+    configuration outcome, not an artifact defect."""
     try:
         hints = inspect_hints(registrar_proof)
     except ArtifactError:
-        return False
+        return "registrar_unauthorized"
     reg = fold.registration(hints["signer"], hints["key_version"])
     if reg is None or reg.trust_domain != domain:
-        return False
+        return "registrar_unauthorized"
     if reg.role != "registrar":
-        return False
+        return "registrar_unauthorized"
     # Registrar scope: the registrar must be eligible for the class and
     # role being registered. Stage 1 deploys domain-wide registrars as a
     # documented trust decision; the matrix constraint enforced here is
     # that registrars are principal-class, so the class/role space they
     # can grant is the whole matrix. Finer scoping is a declared extension.
     if reg.identity_class != "principal-class":
-        return False
+        return "registrar_unauthorized"
     # No self-grant at key granularity either: the registrar's own keys
     # cannot appear in the registration being authorized.
     if reg.ed25519_public_key == bytes(subject_fields["ed25519_public_key"]):
-        return False
+        return "registrar_unauthorized"
     state = effectiveness(fold, reg.identity, reg.key_version, now_ms)
     if state != "active":
-        return False
+        return "registrar_unauthorized"
+    if policy is not None:
+        required = policy.required_profile("registrar")
+        if required is not None and reg.signature_profile != required:
+            return "registrar_profile_policy_violation"
     decision = verify_payload(
         VerifyKey(reg.ed25519_public_key),
         registrar_proof,
@@ -515,7 +577,9 @@ def _verify_registrar(fold, registrar_proof, event_bytes, domain, now_ms, subjec
         expected_signer=reg.identity,
         expected_key_version=reg.key_version,
     )
-    return decision.valid
+    if not decision.valid:
+        return "registrar_unauthorized"
+    return None
 
 
 @dataclasses.dataclass(frozen=True)

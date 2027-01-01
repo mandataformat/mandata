@@ -4,7 +4,7 @@ import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { generateKeyPairSync, sign as cryptoSign, createPrivateKey, createHash } from "node:crypto";
 
-import { AuthoritativeStore } from "../src/experimental/store";
+import { AuthoritativeStore, StoreError } from "../src/experimental/store";
 import {
   PURPOSE_AUTHORIZATION,
   PURPOSE_CONTINUITY,
@@ -14,6 +14,8 @@ import {
   encodeRegistration,
   initializeGenesis,
   makeGenesisConfiguration,
+  makeRoleProfilePolicy,
+  type TrustedRoleProfilePolicy,
   resolveKeyset,
   verifyRegisteredSignature,
 } from "../src/experimental/registry";
@@ -162,6 +164,7 @@ class Harness {
       registrarKv?: number;
       controlKey?: ReturnType<typeof freshKey>;
       eid?: string;
+      policy?: TrustedRoleProfilePolicy | null;
     } = {},
   ) {
     const sk = opts.sk ?? this.newKey();
@@ -191,7 +194,7 @@ class Harness {
       cont = this.sign(opts.continuityKey, PURPOSE_CONTINUITY, ev, identity, kv - 1);
     }
     this.tick(1);
-    const r = applyRegistrationEvent(this.store, ev, control, regproof, cont, this.clock);
+    const r = applyRegistrationEvent(this.store, ev, control, regproof, cont, this.clock, opts.policy ?? null);
     return { r, sk, ev };
   }
 
@@ -201,7 +204,7 @@ class Harness {
     signerSk: ReturnType<typeof freshKey>,
     signerIdentity: string,
     signerKv: number,
-    opts: { kv?: number | null; actId?: string; position?: number } = {},
+    opts: { kv?: number | null; actId?: string; position?: number; policy?: TrustedRoleProfilePolicy | null } = {},
   ) {
     const kv = opts.kv ?? null;
     const actBytes = encodeAct(
@@ -218,7 +221,7 @@ class Harness {
         : "revocation-act";
     const proof = this.sign(signerSk, purpose, actBytes, signerIdentity, signerKv);
     this.tick(1);
-    return { r: applyAct(this.store, actBytes, proof, this.clock), actBytes };
+    return { r: applyAct(this.store, actBytes, proof, this.clock, opts.policy ?? null), actBytes };
   }
 
   setupRevoker(): void {
@@ -1285,6 +1288,162 @@ describe("finding 6: domain pinning and evidence retention", () => {
     );
     assert.throws(() => initializeGenesis(h.store, hybridConfig, ev, control, genproof, h.clock));
     assert.equal(h.store.headPosition(), 0);
+  });
+});
+
+describe("role profile policy", () => {
+  test("construction validation", () => {
+    assert.throws(() => makeRoleProfilePolicy({ "not-a-role": PROFILE_ED25519 }));
+    assert.throws(() => makeRoleProfilePolicy({ registrar: "not-a-profile" }));
+    const policy = makeRoleProfilePolicy({ registrar: PROFILE_ED25519 });
+    assert.equal(policy.requiredProfile("registrar"), PROFILE_ED25519);
+    assert.equal(policy.requiredProfile("revoker"), undefined);
+  });
+
+  test("hybrid-required refuses a classical registrar", () => {
+    const h = new Harness();
+    const policy = makeRoleProfilePolicy({ registrar: "ed25519+mldsa87-hybrid-v1" });
+    const { r } = h.register("agent-7", "agent-presentation", "agent-class", { policy });
+    assert.equal(r.committed, false);
+    assert.equal(r.reason, "registrar_profile_policy_violation");
+    // positive control: the same registration commits without the policy
+    const { r: r2 } = h.register("agent-7", "agent-presentation", "agent-class");
+    assert.equal(r2.committed, true);
+  });
+
+  test("classical-required policy accepts a classical registrar", () => {
+    const h = new Harness();
+    const policy = makeRoleProfilePolicy({ registrar: PROFILE_ED25519 });
+    const { r } = h.register("agent-7", "agent-presentation", "agent-class", { policy });
+    assert.equal(r.committed, true);
+  });
+
+  test("policy source mutation has no effect", () => {
+    const h = new Harness();
+    const requirements: Record<string, string> = { registrar: "ed25519+mldsa87-hybrid-v1" };
+    const policy = makeRoleProfilePolicy(requirements);
+    requirements.registrar = PROFILE_ED25519; // too late: frozen at construction
+    const { r } = h.register("agent-7", "agent-presentation", "agent-class", { policy });
+    assert.equal(r.committed, false);
+    assert.equal(r.reason, "registrar_profile_policy_violation");
+  });
+
+  test("hybrid-required refuses a classical revoker", () => {
+    const h = new Harness();
+    h.setupRevoker();
+    h.setupAgent();
+    const policy = makeRoleProfilePolicy({ revoker: "ed25519+mldsa87-hybrid-v1" });
+    const { r } = h.act("identity-suspension", "agent-7", h.revokerSk, "revoker-1", 1, { policy });
+    assert.equal(r.committed, false);
+    assert.equal(r.reason, "actor_profile_policy_violation");
+    // positive control: without the policy the same act commits
+    const { r: r2 } = h.act("identity-suspension", "agent-7", h.revokerSk, "revoker-1", 1);
+    assert.equal(r2.committed, true);
+  });
+
+  test("self-revocation is exempt from revoker policy", () => {
+    const h = new Harness();
+    h.setupRevoker();
+    const sk = h.setupAgent();
+    const policy = makeRoleProfilePolicy({ revoker: "ed25519+mldsa87-hybrid-v1" });
+    // the agent's own classical key signing its own revocation exercises no
+    // authority over others: the policy does not constrain it
+    const { r } = h.act("key-revocation", "agent-7", sk, "agent-7", 1, { kv: 1, policy });
+    assert.equal(r.committed, true, `self-revocation must remain available: ${r.reason}`);
+  });
+});
+
+describe("store reentrancy and snapshot immutability", () => {
+  test("entry points refuse during authorization", () => {
+    const store = new AuthoritativeStore();
+    const observed: string[] = [];
+    const authorize = (_history: readonly import("../src/experimental/store").AppliedEvent[]): string | null => {
+      const attempts: Array<[string, () => unknown]> = [
+        ["transact", () => store.transact(0, "inner", Buffer.from("x"), "registration-event", NOW, () => null)],
+        ["observeHistory", () => store.observeHistory(NOW)],
+        ["eventsTo", () => store.eventsTo()],
+        ["checkClock", () => store.checkClock(NOW)],
+        ["headPosition", () => store.headPosition()],
+      ];
+      for (const [name, call] of attempts) {
+        assert.throws(call, StoreError);
+        observed.push(name);
+      }
+      return null;
+    };
+    const r = store.transact(0, "outer", Buffer.from("event-bytes"), "registration-event", NOW, authorize);
+    assert.equal(r.committed, true, "the outer transaction must still commit after refused reentry attempts");
+    assert.equal(observed.length, 5);
+    assert.equal(store.headPosition(), 1);
+  });
+
+  test("recursive transact cannot corrupt ordering", () => {
+    const store = new AuthoritativeStore();
+    const authorize = (): string | null => {
+      // without the guard this recursive mutation would append ahead of the
+      // outer event and invert their ordering
+      assert.throws(
+        () => store.transact(0, "inner", Buffer.from("inner-bytes"), "registration-event", NOW, () => null),
+        StoreError,
+      );
+      return null;
+    };
+    const r = store.transact(0, "outer", Buffer.from("outer-bytes"), "registration-event", NOW, authorize);
+    assert.equal(r.committed, true);
+    const events = store.eventsTo();
+    assert.equal(events.length, 1);
+    assert.equal(events[0].eventId, "outer");
+  });
+
+  test("mutating a returned snapshot cannot alter authoritative history", () => {
+    const h = new Harness();
+    h.setupAgent();
+    const before = h.store.eventsTo();
+    const originalBytes = Buffer.from(before[0].eventBytes);
+    const originalPosition = before[0].position;
+    // mutate everything the snapshot hands out: object fields, event buffer
+    // contents and proof buffer contents
+    const snap = h.store.observeHistory(h.clock);
+    (snap[0] as { position: number }).position = 999;
+    snap[0].eventBytes[0] = snap[0].eventBytes[0] ^ 0xff;
+    const proof = snap[0].proofs.control;
+    if (proof !== null && proof !== undefined) {
+      proof[0] = proof[0] ^ 0xff;
+    }
+    const after = h.store.eventsTo();
+    assert.equal(after[0].position, originalPosition);
+    assert.equal(after[0].eventBytes.equals(originalBytes), true, "event bytes must be independent copies");
+    const resolution = resolveKeyset(h.store, DOMAIN, "agent-7", 1);
+    assert.equal(resolution.found, true, "resolution must be unaffected by snapshot mutation");
+  });
+
+  test("mutating the authorization snapshot cannot alter committed history", () => {
+    const h = new Harness();
+    h.setupAgent();
+    const originalBytes = Buffer.from(h.store.eventsTo()[0].eventBytes);
+    const head = h.store.headPosition();
+    // an authorize callback that tampers with every object in the snapshot
+    // it receives before answering: the tampering must have no effect on
+    // authoritative history, because the snapshot is independently owned
+    const authorize = (history: readonly import("../src/experimental/store").AppliedEvent[]): string | null => {
+      for (const e of history) {
+        e.eventBytes[0] = e.eventBytes[0] ^ 0xff;
+        (e as { position: number }).position = 999;
+        for (const proof of Object.values(e.proofs)) {
+          if (proof !== null) proof[0] = proof[0] ^ 0xff;
+        }
+      }
+      return "refused_for_test";
+    };
+    const r = h.store.transact(head, "probe", Buffer.from("probe"), "registration-event", h.clock, authorize);
+    assert.equal(r.committed, false);
+    assert.equal(r.reason, "refused_for_test");
+    const after = h.store.eventsTo();
+    assert.equal(after[0].eventBytes.equals(originalBytes), true, "authoritative bytes must be unaffected");
+    assert.equal(after[0].position, 1);
+    // resolution still works: the registry state is intact
+    const resolution = resolveKeyset(h.store, DOMAIN, "agent-7", 1);
+    assert.equal(resolution.found, true);
   });
 });
 

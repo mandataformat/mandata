@@ -14,6 +14,7 @@ import { PROFILE_HYBRID, verifyPayload } from "./signatures";
 import { MAX_TIME_MS } from "./store";
 import type { AuthoritativeStore, TransactResult } from "./store";
 import { bindingKey, effectiveness, foldEvents, foldRegistration, latestVersion } from "./trustfold";
+import type { TrustedRoleProfilePolicy } from "./registry";
 
 const REGISTRIES = registryArtifactRegistry();
 
@@ -80,6 +81,7 @@ function verifyActSignature(
   proofBytes: Buffer,
   actBytes: Buffer,
   nowMs: number,
+  policy: TrustedRoleProfilePolicy | null,
 ): string | null {
   // Self-revocation is the one safe-direction exception to effectiveness
   // requirements. All other acts require a currently effective revoker.
@@ -114,6 +116,18 @@ function verifyActSignature(
     if (state !== "active") {
       return "actor_not_effective";
     }
+    // Registrar and revoker actions exercise authority over other
+    // identities, so where the deployment imposes a profile requirement on
+    // the revoker role, the acting key's registered profile must satisfy it
+    // exactly. Self-revocation never reaches this check: it exercises no
+    // authority over others, and delaying compromise response is the more
+    // expensive failure.
+    if (policy !== null) {
+      const required = policy.requiredProfile("revoker");
+      if (required !== undefined && signerReg.signatureProfile !== required) {
+        return "actor_profile_policy_violation";
+      }
+    }
     purpose = PURPOSE_REVOCATION;
   }
 
@@ -134,7 +148,13 @@ function verifyActSignature(
   return null;
 }
 
-export function applyAct(store: AuthoritativeStore, actBytes: Buffer, proofBytes: Buffer, nowMs: number): TransactResult {
+export function applyAct(
+  store: AuthoritativeStore,
+  actBytes: Buffer,
+  proofBytes: Buffer,
+  nowMs: number,
+  roleProfilePolicy: TrustedRoleProfilePolicy | null = null,
+): TransactResult {
   // Apply an effectiveness act atomically. The position the mutation claims
   // is the act's own signed expected_position: the revoker authorized this
   // act against a specific predecessor state, and it applies against exactly
@@ -190,7 +210,7 @@ export function applyAct(store: AuthoritativeStore, actBytes: Buffer, proofBytes
       return "terminal_state_revoked";
     }
 
-    const refusal = verifyActSignature(fold, af, proofBytes, actBytes, nowMs);
+    const refusal = verifyActSignature(fold, af, proofBytes, actBytes, nowMs, roleProfilePolicy);
     if (refusal !== null) {
       return refusal;
     }

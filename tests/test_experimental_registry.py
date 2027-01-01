@@ -6,6 +6,7 @@ may be authorized by a key the registry does not bind for that role. These
 tests exercise the two primitives together because neither accepts alone.
 """
 
+import dataclasses
 from hashlib import sha256
 from typing import ClassVar
 
@@ -18,6 +19,7 @@ from mandata.experimental.registry import (
     PURPOSE_CONTROL,
     RegistryError,
     TrustedGenesisConfiguration,
+    TrustedRoleProfilePolicy,
     apply_registration_event,
     encode_event,
     encode_registration,
@@ -101,7 +103,8 @@ class Harness:
     def register(self, identity, role, klass, sk=None, kv=1, pred="", rel="none",
                  etype="first-registration", continuity_key=None, retires=None, vf=None, vu=None,
                  registrar_key=None, control_key=None, registrar_kv=1, registrar_identity="registrar-1",
-                 eid=None):
+                 eid=None,
+                 policy=None):
         sk = sk or SigningKey.generate()
         self.keys[identity] = sk
         reg = self.registration(identity, role, klass, sk, kv=kv, pred=pred, rel=rel, vf=vf, vu=vu)
@@ -115,16 +118,16 @@ class Harness:
         if continuity_key is not None:
             cont = self.sign(continuity_key, PURPOSE_CONTINUITY, ev, identity, kv - 1)
         self.tick(1)
-        r = apply_registration_event(self.store, ev, control, regproof, cont, self.clock)
+        r = apply_registration_event(self.store, ev, control, regproof, cont, self.clock, policy)
         return r, sk, ev
 
-    def act(self, act_type, target, signer_sk, signer_identity, signer_kv, kv=None, act_id=None, position=None):
+    def act(self, act_type, target, signer_sk, signer_identity, signer_kv, kv=None, act_id=None, position=None, policy=None):
         pos = position if position is not None else self.store.head_position()
         act_bytes = encode_act(DOMAIN, act_type, act_id or f"act-{act_type}-{target}-{self.clock}", target, kv, pos)
         purpose = "self-revocation" if (act_type == "key-revocation" and signer_identity == target and signer_kv == kv) else "revocation-act"
         proof = self.sign(signer_sk, purpose, act_bytes, signer_identity, signer_kv)
         self.tick(1)
-        return apply_act(self.store, act_bytes, proof, self.clock), act_bytes
+        return apply_act(self.store, act_bytes, proof, self.clock, policy), act_bytes
 
     def setup_revoker(self):
         r, _sk, _ = self.register("revoker-1", "revoker", "principal-class", sk=self.revoker_sk)
@@ -1085,6 +1088,123 @@ class TestTimeDiscipline:
         for t in threads:
             t.join()
         assert not errors
+
+
+class TestStoreReentrancyAndImmutability:
+    """The store contract: authorization evaluates only the snapshot it
+    receives, and snapshots share nothing mutable with authoritative history."""
+
+    def test_entry_points_refuse_during_authorization(self):
+        store = AuthoritativeStore()
+        observed = {}
+
+        def authorize(history):
+            for name, call in [
+                ("transact", lambda: store.transact(0, "inner", b"x", "registration-event", NOW, lambda h: None)),
+                ("observe_history", lambda: store.observe_history(NOW)),
+                ("events_to", lambda: store.events_to()),
+                ("check_clock", lambda: store.check_clock(NOW)),
+                ("head_position", lambda: store.head_position()),
+            ]:
+                with pytest.raises(StoreError):
+                    call()
+                observed[name] = True
+
+        r = store.transact(0, "outer", b"event-bytes", "registration-event", NOW, authorize)
+        assert r.committed, "the outer transaction must still commit after refused reentry attempts"
+        assert len(observed) == 5
+        assert store.head_position() == 1
+
+    def test_recursive_transact_cannot_corrupt_ordering(self):
+        store = AuthoritativeStore()
+
+        def authorize(history):
+            # without the guard this recursive mutation would append ahead of
+            # the outer event and invert their ordering
+            with pytest.raises(StoreError):
+                store.transact(0, "inner", b"inner-bytes", "registration-event", NOW, lambda h: None)
+
+        r = store.transact(0, "outer", b"outer-bytes", "registration-event", NOW, authorize)
+        assert r.committed
+        events = store.events_to()
+        assert len(events) == 1 and events[0].event_id == "outer"
+
+    def test_python_snapshots_are_deeply_immutable(self, h):
+        h.setup_agent()
+        events = h.store.events_to()
+        first = events[0]
+        # frozen dataclass: attribute reassignment refuses
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            first.position = 999
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            first.event_bytes = b"tampered"
+        # bytes objects are immutable: there is no mutation API to test, and
+        # the proofs mapping is an immutable proxy
+        with pytest.raises(TypeError):
+            first.proofs["control"] = b"tampered"
+        # authoritative history is whatever it was; resolution still works
+        res = resolve_keyset(h.store, DOMAIN, "agent-7", 1)
+        assert res.found
+
+
+class TestRoleProfilePolicy:
+    """Registrar and revoker actions exercise authority over others, so the
+    deployment's profile requirements enforce in their authorization paths.
+    Self-revocation is exempt: it exercises no authority over others."""
+
+    def test_construction_validation(self):
+        with pytest.raises(RegistryError):
+            TrustedRoleProfilePolicy({"not-a-role": PROFILE_ED25519})
+        with pytest.raises(RegistryError):
+            TrustedRoleProfilePolicy({"registrar": "not-a-profile"})
+        policy = TrustedRoleProfilePolicy({"registrar": PROFILE_ED25519})
+        assert policy.required_profile("registrar") == PROFILE_ED25519
+        assert policy.required_profile("revoker") is None
+
+    def test_hybrid_required_refuses_classical_registrar(self, h):
+        policy = TrustedRoleProfilePolicy({"registrar": "ed25519+mldsa87-hybrid-v1"})
+        r, _sk, _ = h.register("agent-7", "agent-presentation", "agent-class", policy=policy)
+        assert not r.committed and r.reason == "registrar_profile_policy_violation"
+        # positive control: the same registration commits without the policy
+        r2, _sk2, _ = h.register("agent-7", "agent-presentation", "agent-class")
+        assert r2.committed
+
+    def test_classical_required_policy_accepts_classical_registrar(self, h):
+        policy = TrustedRoleProfilePolicy({"registrar": PROFILE_ED25519})
+        r, _sk, _ = h.register("agent-7", "agent-presentation", "agent-class", policy=policy)
+        assert r.committed
+
+    def test_policy_source_mutation_has_no_effect(self, h):
+        requirements = {"registrar": "ed25519+mldsa87-hybrid-v1"}
+        policy = TrustedRoleProfilePolicy(requirements)
+        requirements["registrar"] = PROFILE_ED25519  # too late: frozen at construction
+        r, _sk, _ = h.register("agent-7", "agent-presentation", "agent-class", policy=policy)
+        assert not r.committed and r.reason == "registrar_profile_policy_violation"
+
+    def test_policy_type_check(self, h):
+        with pytest.raises(TypeError):
+            h.register("agent-7", "agent-presentation", "agent-class", policy={"registrar": PROFILE_ED25519})
+
+    def test_hybrid_required_refuses_classical_revoker(self, h):
+        h.setup_revoker()
+        h.setup_agent()
+        policy = TrustedRoleProfilePolicy({"revoker": "ed25519+mldsa87-hybrid-v1"})
+        r, _ = h.act("identity-suspension", "agent-7", h.revoker_sk, "revoker-1", 1, policy=policy)
+        assert not r.committed and r.reason == "actor_profile_policy_violation"
+        head = h.store.head_position()
+        # positive control: without the policy the same act commits
+        r2, _ = h.act("identity-suspension", "agent-7", h.revoker_sk, "revoker-1", 1)
+        assert r2.committed
+        assert h.store.head_position() == head + 1
+
+    def test_self_revocation_exempt_from_revoker_policy(self, h):
+        h.setup_revoker()
+        sk = h.setup_agent()
+        policy = TrustedRoleProfilePolicy({"revoker": "ed25519+mldsa87-hybrid-v1"})
+        # the agent's own classical key signing its own revocation exercises
+        # no authority over others: the policy does not constrain it
+        r, _ = h.act("key-revocation", "agent-7", sk, "agent-7", 1, kv=1, policy=policy)
+        assert r.committed, f"self-revocation must remain available: {r.reason}"
 
 
 class TestGenesisDomainBinding:
