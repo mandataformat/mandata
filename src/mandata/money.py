@@ -4,6 +4,20 @@ The gate compares and sums integers only: no binary floating point ever
 reaches an authorization decision. Conversion from decimal major-unit
 values happens at the edge (adapters), here, and refuses — never rounds —
 values with more precision than the currency's minor unit.
+
+The input-type contract is explicit runtime validation, not coercion:
+canonical decimal strings, integers and Decimal are accepted subject to
+exactness and range checks; floats (including integral-valued floats),
+booleans, arrays, mappings and null are rejected. The TypeScript port
+accepts string, integer-valued number and bigint, because JavaScript
+cannot distinguish 100.0 from 100 after parsing: that is a limitation of
+the runtime representation, and the converse caveat matters for security.
+A fractional JSON number can round to an integer during JavaScript
+parsing, so Number.isInteger() can never prove the original wire value
+was an exact integer. For untrusted monetary input, integrations should
+pass the canonical decimal string from the rail, or validate the original
+numeric representation through lossless parsing, rather than trusting a
+parsed number's type or integrality.
 """
 
 from __future__ import annotations

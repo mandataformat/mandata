@@ -5,6 +5,18 @@
  * reaches an authorization decision. Conversion from decimal major-unit
  * values happens at the edge (adapters), here, and refuses — never rounds —
  * values with more precision than the currency's minor unit.
+ *
+ * The input-type contract is explicit runtime validation, not coercion:
+ * canonical decimal strings, integer-valued numbers and bigint are accepted
+ * subject to exactness and range checks; fractional numbers, booleans,
+ * arrays, objects and null are rejected. One representational caveat matters
+ * for security: JavaScript cannot distinguish 100.0 from 100 after parsing,
+ * and a fractional JSON number can round to an integer during parsing, so
+ * Number.isInteger() can never prove the original wire value was an exact
+ * integer. For untrusted monetary input, integrations should pass the
+ * canonical decimal string from the rail, or validate the original numeric
+ * representation through lossless parsing, rather than trusting a parsed
+ * number's type or integrality.
  */
 
 import { ValueError } from "./errors";

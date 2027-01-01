@@ -19,6 +19,20 @@ operations (which honour the process arithmetic context and could corrupt
 valid conversions, verified in #94), and magnitude is checked before any
 power of ten is constructed, so hostile scientific exponents and long inputs
 are decided in bounded work (#96). Zero times any exponent is exactly zero.
+
+Input types are validated explicitly before any conversion to string:
+arrays, mappings, booleans, null and fractional floats reject in both
+implementations, and Python additionally rejects integral-valued floats
+under its stricter API contract. One representational caveat is documented
+in both modules because it matters for security: JavaScript cannot
+distinguish `100.0` from `100` after parsing, and a fractional JSON number
+can round to an integer during parsing, so `Number.isInteger()` can never
+prove the original wire value was an exact integer. For untrusted monetary
+input, pass the canonical decimal string from the rail or validate the
+original representation through lossless parsing. The differential-testing
+result for this work is zero divergence across the supported shared runtime
+input corpus; it is not a claim of equivalence across every possible raw
+JSON representation, which the runtimes themselves cannot express.
 Cross-language agreement is no longer pinned only by the vector corpus: the
 differential harness (`tools/differential_money_*.py`) generates adversarial
 inputs across the grammar shape space and requires byte-identical outcomes
