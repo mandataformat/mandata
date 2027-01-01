@@ -2,7 +2,7 @@
 
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { generateKeyPairSync, sign as cryptoSign, createPrivateKey } from "node:crypto";
+import { generateKeyPairSync, sign as cryptoSign, createPrivateKey, createHash } from "node:crypto";
 
 import { AuthoritativeStore } from "../src/experimental/store";
 import {
@@ -107,7 +107,14 @@ class Harness {
 
   genesis(): void {
     const reg = this.registration("registrar-1", "registrar", "principal-class", this.registrarSk);
-    const ev = this.event("first-registration", "ev-genesis", reg);
+    const ev = encodeEvent(
+      DOMAIN,
+      "first-registration",
+      "ev-genesis",
+      reg,
+      false,
+      createHash("sha256").update(Buffer.from("config")).digest(),
+    );
     const control = this.sign(this.registrarSk, PURPOSE_CONTROL, ev, "registrar-1", 1);
     const genproof = signPayload(this.genesisSk, {
       profile: PROFILE_ED25519,
@@ -586,5 +593,48 @@ describe("historical queries and freshness", () => {
     h.tick(10 ** 8);
     const obs2 = observeEffectiveness(h.store, "agent-7", 1, h.clock);
     assert.equal(assessFreshness(obs2, h.clock, 1000), true);
+  });
+});
+
+describe("genesis config commitment", () => {
+  test("genesis event must commit to the deployment config", () => {
+    const h = Object.create(Harness.prototype) as Harness;
+    h.store = new AuthoritativeStore();
+    h.clock = NOW;
+    h.genesisSk = freshKey(1);
+    h.registrarSk = freshKey(2);
+    h.keys = new Map();
+    const reg = h.registration("registrar-1", "registrar", "principal-class", h.registrarSk);
+    const ev = encodeEvent(
+      DOMAIN,
+      "first-registration",
+      "ev-genesis",
+      reg,
+      false,
+      createHash("sha256").update(Buffer.from("some-other-config")).digest(),
+    );
+    const control = h.sign(h.registrarSk, PURPOSE_CONTROL, ev, "registrar-1", 1);
+    const genproof = signPayload(h.genesisSk, {
+      profile: PROFILE_ED25519,
+      purpose: PURPOSE_AUTHORIZATION,
+      signer: "genesis",
+      keyVersion: 1,
+      payloadBytes: ev,
+    });
+    assert.throws(() =>
+      initializeGenesis(h.store, Buffer.from("config"), ev, control, genproof, publicKeyHex(h.genesisSk), h.clock),
+    );
+    assert.equal(h.store.headPosition(), 0);
+  });
+
+  test("non-genesis event carrying a config commitment refuses", () => {
+    const h = new Harness();
+    const sk = freshKey(9);
+    const reg = h.registration("agent-x", "agent-presentation", "agent-class", sk);
+    const ev = encodeEvent(DOMAIN, "first-registration", "ev-bad-commit", reg, false, Buffer.alloc(32));
+    const control = h.sign(sk, PURPOSE_CONTROL, ev, "agent-x", 1);
+    const regproof = h.sign(h.registrarSk, PURPOSE_AUTHORIZATION, ev, "registrar-1", 1);
+    h.tick(1);
+    assert.throws(() => applyRegistrationEvent(h.store, ev, control, regproof, null, h.clock));
   });
 });

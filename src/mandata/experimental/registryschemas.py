@@ -41,6 +41,7 @@ EVENT_SCHEMA = ArtifactSchema(
         ("event_id", "string"),
         ("registration", "bytes"),
         ("retires_predecessor", "bool"),
+        ("genesis_config_hash", "bytes?"),
     ),
 )
 

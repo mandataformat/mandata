@@ -7,6 +7,7 @@ security outcomes are never divergent.
 """
 
 import json
+from hashlib import sha256
 from pathlib import Path
 
 from nacl.signing import SigningKey
@@ -64,7 +65,10 @@ def test_scenario_replays_byte_exact():
     for step in SCENARIO["steps"]:
         if step["step"] == "genesis":
             reg = registration("registrar-1", "registrar", "principal-class", KEYS["registrar"])
-            ev = encode_event(DOMAIN, "first-registration", "ev-001-genesis", reg, False)
+            ev = encode_event(
+                DOMAIN, "first-registration", "ev-001-genesis", reg, False,
+                genesis_config_hash=sha256(b"conformance-config").digest(),
+            )
             assert ev.hex() == step["event_hex"], "genesis event bytes diverge"
             control = sign(KEYS["registrar"], PURPOSE_CONTROL, ev, "registrar-1", 1)
             genproof = sign(KEYS["genesis"], PURPOSE_AUTHORIZATION, ev, "genesis", 1)

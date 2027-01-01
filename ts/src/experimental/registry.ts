@@ -7,6 +7,7 @@
  * is never consulted.
  */
 
+import { createHash } from "node:crypto";
 import { ArtifactError, decodeArtifact, encodeArtifact } from "./artifacts";
 import {
   CLASS_ROLE_MATRIX,
@@ -81,9 +82,13 @@ export function encodeEvent(
   eventId: string,
   registrationBytes: Buffer,
   retiresPredecessor: boolean,
+  genesisConfigHash: Buffer | null = null,
 ): Buffer {
   if (!EVENT_TYPES.includes(eventType)) {
     throw new RegistryError("unknown registration event type");
+  }
+  if (genesisConfigHash !== null && genesisConfigHash.length !== 32) {
+    throw new RegistryError("a genesis config commitment is exactly the sha256 of the configuration excerpt");
   }
   return encodeArtifact(EVENT_SCHEMA, {
     trust_domain: trustDomain,
@@ -91,6 +96,7 @@ export function encodeEvent(
     event_id: eventId,
     registration: Buffer.from(registrationBytes),
     retires_predecessor: retiresPredecessor,
+    genesis_config_hash: genesisConfigHash,
   } as never);
 }
 
@@ -281,6 +287,9 @@ export function applyRegistrationEvent(
   if (ef.trust_domain !== rf.trust_domain) {
     throw new RegistryError("event and registration domains differ: domain binding must be unambiguous");
   }
+  if (ef.genesis_config_hash !== null) {
+    throw new RegistryError("config commitments belong to genesis events only: no other event may carry one");
+  }
   const rfields = rf as unknown as RegFields;
 
   const authorize = (history: readonly import("./store").AppliedEvent[]): string | null => {
@@ -404,6 +413,13 @@ export function initializeGenesis(
   validateRegistrationFields(rf);
   if (rf.role !== "registrar" || rf.identity_class !== "principal-class" || rf.key_version !== 1) {
     throw new RegistryError("genesis must register a principal-class registrar at key version 1");
+  }
+  const commitment = createHash("sha256").update(Buffer.from(genesisConfigBytes)).digest();
+  const recorded = ef.genesis_config_hash;
+  if (!Buffer.isBuffer(recorded) || !recorded.equals(commitment)) {
+    throw new RegistryError(
+      "genesis event does not commit to this deployment's configuration: the event must record the sha256 of the exact configuration excerpt authorizing it",
+    );
   }
 
   const authorize = (history: readonly import("./store").AppliedEvent[]): string | null => {

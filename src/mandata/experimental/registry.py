@@ -29,6 +29,7 @@ not currently hold.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 
 from nacl.signing import VerifyKey
 
@@ -102,10 +103,17 @@ def _validate_registration_fields(fields: dict) -> None:
 
 
 def encode_event(
-    trust_domain: str, event_type: str, event_id: str, registration_bytes: bytes, retires_predecessor: bool
+    trust_domain: str,
+    event_type: str,
+    event_id: str,
+    registration_bytes: bytes,
+    retires_predecessor: bool,
+    genesis_config_hash: bytes | None = None,
 ) -> bytes:
     if event_type not in EVENT_TYPES:
         raise RegistryError("unknown registration event type")
+    if genesis_config_hash is not None and len(genesis_config_hash) != 32:
+        raise RegistryError("a genesis config commitment is exactly the sha256 of the configuration excerpt")
     return encode_artifact(
         EVENT_SCHEMA,
         {
@@ -114,6 +122,7 @@ def encode_event(
             "event_id": event_id,
             "registration": bytes(registration_bytes),
             "retires_predecessor": bool(retires_predecessor),
+            "genesis_config_hash": genesis_config_hash,
         },
     )
 
@@ -281,6 +290,8 @@ def apply_registration_event(
     _validate_registration_fields(rfields)
     if efields["trust_domain"] != rfields["trust_domain"]:
         raise RegistryError("event and registration domains differ: domain binding must be unambiguous")
+    if efields["genesis_config_hash"] is not None:
+        raise RegistryError("config commitments belong to genesis events only: no other event may carry one")
 
     def authorize(history) -> str | None:
         fold = fold_events(history)
@@ -452,6 +463,12 @@ def initialize_genesis(
     _validate_registration_fields(rfields)
     if rfields["role"] != "registrar" or rfields["identity_class"] != "principal-class" or rfields["key_version"] != 1:
         raise RegistryError("genesis must register a principal-class registrar at key version 1")
+    commitment = hashlib.sha256(bytes(genesis_config_bytes)).digest()
+    if efields["genesis_config_hash"] != commitment:
+        raise RegistryError(
+            "genesis event does not commit to this deployment's configuration: the event must "
+            "record the sha256 of the exact configuration excerpt authorizing it"
+        )
 
     def authorize(history) -> str | None:
         if len(history) != 0:

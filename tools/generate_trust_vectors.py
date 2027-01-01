@@ -11,6 +11,7 @@ never divergent.
 
 import json
 import sys
+from hashlib import sha256
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
@@ -33,6 +34,7 @@ from mandata.experimental.store import AuthoritativeStore
 NOW = 1_700_000_000_000
 WINDOW = 10**9
 DOMAIN = "conformance-domain"
+CONFIG = b"conformance-config"
 
 
 def key(seed_byte: int) -> SigningKey:
@@ -82,10 +84,13 @@ def main() -> None:
 
     # 1. genesis
     reg = registration("registrar-1", "registrar", "principal-class", KEYS["registrar"])
-    ev = encode_event(DOMAIN, "first-registration", "ev-001-genesis", reg, False)
+    ev = encode_event(
+        DOMAIN, "first-registration", "ev-001-genesis", reg, False,
+        genesis_config_hash=sha256(CONFIG).digest(),
+    )
     control = sign(KEYS["registrar"], PURPOSE_CONTROL, ev, "registrar-1", 1)
     genproof = sign(KEYS["genesis"], PURPOSE_AUTHORIZATION, ev, "genesis", 1)
-    r = initialize_genesis(store, b"conformance-config", ev, control, genproof, bytes(KEYS["genesis"].verify_key), clock)
+    r = initialize_genesis(store, CONFIG, ev, control, genproof, bytes(KEYS["genesis"].verify_key), clock)
     record(
         "genesis",
         event_hex=ev.hex(),

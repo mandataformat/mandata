@@ -6,6 +6,8 @@ may be authorized by a key the registry does not bind for that role. These
 tests exercise the two primitives together because neither accepts alone.
 """
 
+from hashlib import sha256
+
 import pytest
 from nacl.signing import SigningKey
 
@@ -13,6 +15,7 @@ from mandata.experimental.registry import (
     PURPOSE_AUTHORIZATION,
     PURPOSE_CONTINUITY,
     PURPOSE_CONTROL,
+    RegistryError,
     apply_registration_event,
     encode_event,
     encode_registration,
@@ -72,7 +75,7 @@ class Harness:
 
     def _genesis(self):
         reg = self.registration("registrar-1", "registrar", "principal-class", self.registrar_sk)
-        ev = self.event("first-registration", "ev-genesis", reg)
+        ev = encode_event(DOMAIN, "first-registration", "ev-genesis", reg, False, genesis_config_hash=sha256(b"config").digest())
         control = self.sign(self.registrar_sk, PURPOSE_CONTROL, ev, "registrar-1", 1)
         genproof = sign_payload(self.genesis_sk, PROFILE_ED25519, PURPOSE_AUTHORIZATION, "genesis", 1, ev)
         r = initialize_genesis(
@@ -495,3 +498,42 @@ class TestFreshness:
         h.tick(10**8)
         obs = observe_effectiveness(h.store, "agent-7", 1, h.clock)
         assert assess_freshness(obs, h.clock, 1000)
+
+
+class TestGenesisConfigCommitment:
+    def test_genesis_event_must_commit_to_deployment_config(self):
+        """A genesis event whose config commitment does not match the
+        deployment's actual configuration refuses before any state change:
+        evidence consumers must be able to verify what was authorized."""
+        from hashlib import sha256
+
+        env = Harness.__new__(Harness)
+        env.store = AuthoritativeStore()
+        env.clock = NOW
+        env.genesis_sk = SigningKey.generate()
+        env.registrar_sk = SigningKey.generate()
+        env.keys = {}
+        reg = env.registration("registrar-1", "registrar", "principal-class", env.registrar_sk)
+        ev = encode_event(
+            DOMAIN, "first-registration", "ev-genesis", reg, False,
+            genesis_config_hash=sha256(b"some-other-config").digest(),
+        )
+        control = env.sign(env.registrar_sk, PURPOSE_CONTROL, ev, "registrar-1", 1)
+        genproof = sign_payload(env.genesis_sk, PROFILE_ED25519, PURPOSE_AUTHORIZATION, "genesis", 1, ev)
+        with pytest.raises(RegistryError):
+            initialize_genesis(env.store, b"config", ev, control, genproof, bytes(env.genesis_sk.verify_key), env.clock)
+        assert env.store.head_position() == 0
+
+    def test_non_genesis_event_carrying_config_commitment_refuses(self):
+        env = Harness()
+        sk = SigningKey.generate()
+        reg = env.registration("agent-x", "agent-presentation", "agent-class", sk)
+        ev = encode_event(
+            DOMAIN, "first-registration", "ev-bad-commit", reg, False,
+            genesis_config_hash=b"\x00" * 32,
+        )
+        control = env.sign(sk, PURPOSE_CONTROL, ev, "agent-x", 1)
+        regproof = env.sign(env.registrar_sk, PURPOSE_AUTHORIZATION, ev, "registrar-1", 1)
+        env.tick(1)
+        with pytest.raises(RegistryError):
+            apply_registration_event(env.store, ev, control, regproof, None, env.clock)

@@ -28,6 +28,7 @@ export const EVENT_SCHEMA = makeSchema("registration-event", 1, [
   ["event_id", "string"],
   ["registration", "bytes"],
   ["retires_predecessor", "bool"],
+  ["genesis_config_hash", "bytes?"],
 ]);
 
 export const ACT_SCHEMA = makeSchema("effectiveness-act", 1, [

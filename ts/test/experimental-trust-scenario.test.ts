@@ -8,6 +8,7 @@
  */
 
 import { test } from "node:test";
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -84,7 +85,14 @@ test("scenario replays byte-exact with identical outcomes", () => {
   for (const step of SCENARIO.steps) {
     if (step.step === "genesis") {
       const reg = registration("registrar-1", "registrar", "principal-class", key("registrar"));
-      const ev = encodeEvent(DOMAIN, "first-registration", "ev-001-genesis", reg, false);
+      const ev = encodeEvent(
+        DOMAIN,
+        "first-registration",
+        "ev-001-genesis",
+        reg,
+        false,
+        createHash("sha256").update(Buffer.from("conformance-config")).digest(),
+      );
       assert.equal(ev.toString("hex"), step.event_hex, "genesis event bytes diverge across languages");
       const control = sign(key("registrar"), PURPOSE_CONTROL, ev, "registrar-1", 1);
       const genproof = sign(key("genesis"), PURPOSE_AUTHORIZATION, ev, "genesis", 1);
