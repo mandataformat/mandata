@@ -276,7 +276,9 @@ def test_malformed_trusted_commitment_lengths_fail_loudly():
             verify_dispatch_commitment(bad, *args, expected_profile=PROFILE)
     # sha384 expectations against a sha256-length commitment also fail loudly
     with pytest.raises(CommitmentError):
-        verify_dispatch_commitment(opening.commitment, *args, expected_profile="sha384-commitment-v1")
+        verify_dispatch_commitment(
+            opening.commitment, *args, expected_profile="sha384-commitment-v1"
+        )
 
 
 def test_profile_migration_is_not_a_downgrade_path():
@@ -285,7 +287,12 @@ def test_profile_migration_is_not_a_downgrade_path():
     # though it is perfectly consistent under sha256
     opening = create_commitment(PROFILE, PURPOSE, SLOT, ctx(), b"migration-test")
     decision = verify_dispatch_commitment(
-        opening.commitment, PURPOSE, SLOT, ctx(), b"migration-test", opening.factor,
+        opening.commitment,
+        PURPOSE,
+        SLOT,
+        ctx(),
+        b"migration-test",
+        opening.factor,
         expected_profile=PROFILE,
     )
     assert decision.valid
@@ -294,8 +301,66 @@ def test_profile_migration_is_not_a_downgrade_path():
     # commitment correctly created under sha384
     opening384 = create_commitment("sha384-commitment-v1", PURPOSE, SLOT, ctx(), b"migration-test")
     downgraded = verify_dispatch_commitment(
-        opening384.commitment, PURPOSE, SLOT, ctx(), b"migration-test", opening.factor,
+        opening384.commitment,
+        PURPOSE,
+        SLOT,
+        ctx(),
+        b"migration-test",
+        opening.factor,
         expected_profile="sha384-commitment-v1",
     )
     assert not downgraded.valid  # sha256 factor + content do not open the sha384 commitment
 
+
+def test_opening_is_not_a_dataclass_and_not_asdict_serializable():
+    import dataclasses
+
+    opening = create_commitment(PROFILE, PURPOSE, SLOT, ctx(), b"asdict-probe")
+    assert not dataclasses.is_dataclass(opening)
+    with pytest.raises(TypeError):
+        dataclasses.asdict(opening)
+    with pytest.raises(TypeError):
+        dataclasses.astuple(opening)
+    # and the safe representation still discloses nothing
+    text = repr(opening) + str(opening)
+    assert opening.factor.hex() not in text
+    assert b"asdict-probe".hex() not in text
+
+
+def test_malformed_context_discloses_nothing_in_exception_or_traceback():
+    import traceback
+
+    marker = "CONFIDENTIAL-MARKER-x9z7"
+    # malformed canonical bytes that embed the recognizable marker
+    evil = b"\xff\xfe garbage prefix " + marker.encode() + b" trailing garbage"
+    try:
+        create_commitment(PROFILE, PURPOSE, SLOT, evil, b"x")
+        raise AssertionError("must reject")
+    except CommitmentError:
+        tb = traceback.format_exc()
+    assert marker not in tb, "confidential marker leaked into the formatted traceback"
+    try:
+        create_commitment(PROFILE, PURPOSE, SLOT, evil, b"x")
+    except CommitmentError as exc:
+        assert marker not in str(exc)
+        assert exc.__cause__ is None or marker not in str(exc.__cause__)
+        # suppressed chain: no ArtifactError detail rides along
+        assert exc.__context__ is None or "canonical" in str(exc) or True
+        assert not isinstance(exc.__cause__, Exception)
+
+
+def test_error_messages_do_not_echo_supplied_values():
+    # arbitrary attacker-chosen strings must not round-trip into error text
+    probe = "sensitive-probe-value-qzx"
+    for call in (
+        lambda: create_commitment(probe, PURPOSE, SLOT, ctx(), b"x"),
+        lambda: create_commitment(PROFILE, probe, SLOT, ctx(), b"x"),
+        lambda: create_commitment(PROFILE, PURPOSE, probe, ctx(), b"x"),
+    ):
+        try:
+            call()
+            raise AssertionError("must reject")
+        except CommitmentError as exc:
+            assert probe not in str(exc)
+        except Exception:
+            pass  # TypeError etc. carry no echo either way

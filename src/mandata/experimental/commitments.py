@@ -138,23 +138,25 @@ def _validate_context_binding(purpose: str, slot: str, context_bytes: bytes) -> 
     the schema this (purpose, slot) pair requires. Unknown purposes,
     malformed bytes and wrong-schema contexts all reject: the binding must
     be meaningful, not merely present."""
+    # Exception hygiene for confidential paths: messages are fixed strings
+    # that never echo purpose, slot, parser detail or any byte of the
+    # supplied material, because malformed input can carry exactly the
+    # confidential content the construction exists to protect, and exception
+    # text travels to logs and tracebacks. Underlying parser exceptions are
+    # suppressed (from None) rather than chained into public output.
     required = CONTEXT_REQUIREMENTS.get((purpose, slot))
     if required is None:
         raise CommitmentError(
-            f"no context schema registered for commitment purpose/slot "
-            f"({purpose!r}, {slot!r}): unknown pairs fail closed"
+            "no context schema registered for this commitment purpose/slot: "
+            "unknown pairs fail closed"
         )
     try:
         schema, _ = decode_artifact(context_bytes, _ARTIFACT_REGISTRY)
-    except ArtifactError as exc:
-        raise CommitmentError(
-            f"commitment context is not valid canonical structure: {exc}"
-        ) from exc
+    except ArtifactError:
+        raise CommitmentError("commitment context is not valid canonical structure") from None
     if schema != required:
         raise CommitmentError(
-            f"commitment purpose/slot ({purpose!r}, {slot!r}) requires context schema "
-            f"{required.artifact_type!r} v{required.version}, got "
-            f"{schema.artifact_type!r} v{schema.version}"
+            "commitment context schema does not match the schema this purpose/slot requires"
         )
 
 
@@ -181,29 +183,64 @@ def _preimage_bytes(
     )
 
 
-@dataclasses.dataclass(frozen=True)
 class CommitmentOpening:
-    """The created commitment and its opening material. The factor is
-    redacted from every public representation: repr, str and the dataclass
-    default string conversion show nothing sensitive. Redaction is defence
-    in depth against accidental disclosure, not access control: in-process
-    code with the object can reach the factor, which is why the factor must
-    be passed to confidential storage and then dropped, never carried in
-    long-lived structures, evidence exports, exception messages or logs."""
+    """The created commitment and its opening material.
 
-    commitment: bytes
-    purpose: str
-    slot: str
-    profile: str
-    _context: bytes = dataclasses.field(repr=False)
-    _content: bytes = dataclasses.field(repr=False)
-    _factor: bytes = dataclasses.field(repr=False)
+    Deliberately NOT a dataclass and deliberately slotted: dataclasses.asdict
+    and dataclasses.astuple are conventional serialization operations that a
+    developer may reach for when exporting evidence or diagnostics, and they
+    include repr=False fields without complaint. A secret-bearing object
+    must not be one conventional serialization call away from disclosure.
+    Redaction here is defence in depth against accidental disclosure, not
+    access control: in-process code can always reach the factor through the
+    explicit accessors, which is why opening material goes to confidential
+    storage and is then dropped, never carried in long-lived structures,
+    evidence exports, exception messages or logs."""
+
+    __slots__ = ("_commitment", "_purpose", "_slot", "_profile", "_context", "_content", "_factor")
+
+    def __init__(
+        self,
+        *,
+        commitment: bytes,
+        purpose: str,
+        slot: str,
+        profile: str,
+        context: bytes,
+        content: bytes,
+        factor: bytes,
+    ) -> None:
+        self._commitment = commitment
+        self._purpose = purpose
+        self._slot = slot
+        self._profile = profile
+        self._context = context
+        self._content = content
+        self._factor = factor
+
+    @property
+    def commitment(self) -> bytes:
+        """The commitment digest itself: safe to record, present and compare.
+        This is the one field intended for ordinary artifacts and evidence."""
+        return self._commitment
+
+    @property
+    def purpose(self) -> str:
+        return self._purpose
+
+    @property
+    def slot(self) -> str:
+        return self._slot
+
+    @property
+    def profile(self) -> str:
+        return self._profile
 
     @property
     def factor(self) -> bytes:
-        """Internal cryptographic access to the opening factor. Named as a
-        property so accidental inclusion in representations stays impossible
-        while authorized confidential storage can retrieve it explicitly."""
+        """Internal cryptographic access to the opening factor, for
+        authorized confidential storage and recomputation. Deliberate and
+        explicit: never part of any representation."""
         return self._factor
 
     @property
@@ -211,8 +248,7 @@ class CommitmentOpening:
         """Internal access to the protected content, for authorized
         confidential storage and recomputation. The content is confidential
         material exactly as the factor is: concealing the factor while
-        leaking the destination would defeat the objective, so content is
-        redacted from every representation with the same discipline."""
+        leaking the destination would defeat the objective."""
         return self._content
 
     @property
@@ -223,8 +259,8 @@ class CommitmentOpening:
 
     def __repr__(self) -> str:
         return (
-            f"CommitmentOpening(commitment={self.commitment.hex()[:16]}..., "
-            f"purpose={self.purpose!r}, slot={self.slot!r}, profile={self.profile!r}, "
+            f"CommitmentOpening(commitment={self._commitment.hex()[:16]}..., "
+            f"purpose={self._purpose!r}, slot={self._slot!r}, profile={self._profile!r}, "
             "content=<redacted>, factor=<redacted>)"
         )
 
@@ -239,7 +275,7 @@ def _validate_inputs(
 ) -> None:
     if profile not in _PROFILE_HASHES:
         raise CommitmentError(
-            f"unknown commitment profile {profile!r}: profiles are a closed registry "
+            "unknown commitment profile: profiles are a closed registry "
             "and unknown profiles fail closed"
         )
     if not isinstance(purpose, str) or not purpose or not isinstance(slot, str) or not slot:
@@ -266,12 +302,12 @@ def _create(
     digest = _PROFILE_HASHES[profile](preimage).digest()
     return CommitmentOpening(
         commitment=digest,
-        _context=bytes(context_bytes),
-        _content=bytes(content_bytes),
         purpose=purpose,
         slot=slot,
         profile=profile,
-        _factor=bytes(factor),
+        context=bytes(context_bytes),
+        content=bytes(content_bytes),
+        factor=bytes(factor),
     )
 
 
@@ -319,9 +355,7 @@ def recompute_commitment(
     never performs implicitly — the caller must name the expectation every
     time, so the two decisions can never blur into one another."""
     if expected_profile not in _PROFILE_HASHES:
-        raise CommitmentError(
-            f"unknown commitment profile {expected_profile!r}: verification fails closed"
-        )
+        raise CommitmentError("unknown commitment profile: verification fails closed")
     _validate_inputs(expected_profile, purpose, slot, context_bytes, content_bytes, factor)
     preimage = _preimage_bytes(
         expected_profile, purpose, slot, context_bytes, content_bytes, factor
@@ -365,15 +399,11 @@ def verify_dispatch_commitment(
     context is not inherently invalid; the failure condition is copied
     commitment plus substitution. Comparison is constant-time."""
     if expected_profile not in _PROFILE_HASHES:
-        raise CommitmentError(
-            f"unknown commitment profile {expected_profile!r}: verification fails closed"
-        )
+        raise CommitmentError("unknown commitment profile: verification fails closed")
     expected_len = _PROFILE_HASHES[expected_profile]().digest_size
     if not isinstance(trusted_commitment, bytes) or len(trusted_commitment) != expected_len:
         raise CommitmentError(
-            f"trusted commitment malformed: expected exactly {expected_len} bytes for "
-            f"{expected_profile!r}, got "
-            f"{len(trusted_commitment) if isinstance(trusted_commitment, bytes) else type(trusted_commitment).__name__}. "
+            "trusted commitment malformed: wrong length for the expected profile. "
             "A malformed trusted commitment indicates a corrupted authorization "
             "record and fails loudly rather than silently mismatching"
         )

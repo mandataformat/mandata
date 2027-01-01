@@ -273,3 +273,45 @@ test("profile migration is not a downgrade path", () => {
     false,
   );
 });
+
+test("malformed context discloses nothing in exception output", () => {
+  const marker = "CONFIDENTIAL-MARKER-x9z7";
+  const evil = Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(" garbage "), Buffer.from(marker)]);
+  assert.throws(() => createCommitment(PROFILE, PURPOSE, SLOT, evil, Buffer.from("x")), (e: Error) => {
+    assert.ok(!e.message.includes(marker), "marker leaked into exception message");
+    assert.ok(!(e.stack ?? "").includes(marker), "marker leaked into stack trace");
+    return true;
+  });
+});
+
+test("error messages do not echo supplied values", () => {
+  const probe = "sensitive-probe-value-qzx";
+  for (const call of [
+    () => createCommitment(probe, PURPOSE, SLOT, ctx(), Buffer.from("x")),
+    () => createCommitment(PROFILE, probe, SLOT, ctx(), Buffer.from("x")),
+    () => createCommitment(PROFILE, PURPOSE, probe, ctx(), Buffer.from("x")),
+  ]) {
+    try {
+      call();
+      assert.fail("must reject");
+    } catch (e) {
+      assert.ok(!(e as Error).message.includes(probe));
+    }
+  }
+});
+
+test("opening material absent from all serialization paths", () => {
+  const opening = createCommitment(PROFILE, PURPOSE, SLOT, ctx(), Buffer.from("ser-probe"));
+  const forms = [
+    JSON.stringify(opening),
+    JSON.stringify({ ...opening }),
+    String(opening),
+    Object.keys(opening).join(","),
+  ];
+  for (const form of forms) {
+    assert.ok(!form.includes("ser-probe"));
+    assert.ok(!form.includes(opening.factor().toString("hex")));
+  }
+  assert.ok(!Object.keys(opening).includes("factor"));
+  assert.ok(!Object.keys(opening).includes("content"));
+});

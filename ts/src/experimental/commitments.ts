@@ -70,27 +70,25 @@ export function encodeContext(
 }
 
 function validateContextBinding(purpose: string, slot: string, contextBytes: Buffer): void {
+  // Exception hygiene mirrors the Python module: fixed messages that never
+  // echo purpose, slot, parser detail or any supplied byte, because
+  // malformed input can carry the very content this construction protects.
   const required = CONTEXT_REQUIREMENTS.get(`${purpose}\x00${slot}`);
   if (required === undefined) {
     throw new CommitmentError(
-      `no context schema registered for commitment purpose/slot ` +
-        `(${purpose}, ${slot}): unknown pairs fail closed`,
+      "no context schema registered for this commitment purpose/slot: unknown pairs fail closed",
     );
   }
   let decoded: [ArtifactSchema, Record<string, never>];
   try {
     decoded = decodeArtifact(contextBytes, ARTIFACT_REGISTRY) as typeof decoded;
-  } catch (e) {
-    throw new CommitmentError(
-      `commitment context is not valid canonical structure: ${(e as Error).message}`,
-    );
+  } catch {
+    throw new CommitmentError("commitment context is not valid canonical structure");
   }
   const [schema] = decoded;
   if (schema.artifactType !== required.artifactType || schema.version !== required.version) {
     throw new CommitmentError(
-      `commitment purpose/slot (${purpose}, ${slot}) requires context schema ` +
-        `${required.artifactType} v${required.version}, got ` +
-        `${schema.artifactType} v${schema.version}`,
+      "commitment context schema does not match the schema this purpose/slot requires",
     );
   }
 }
@@ -196,8 +194,7 @@ function validateInputs(
 ): void {
   if (!(profile in PROFILE_HASHES)) {
     throw new CommitmentError(
-      `unknown commitment profile ${profile}: profiles are a closed registry ` +
-        "and unknown profiles fail closed",
+      "unknown commitment profile: profiles are a closed registry and unknown profiles fail closed",
     );
   }
   if (!purpose || !slot) {
@@ -279,7 +276,7 @@ export function recomputeCommitment(
   expectedProfile: string,
 ): Buffer {
   if (!(expectedProfile in PROFILE_HASHES)) {
-    throw new CommitmentError(`unknown commitment profile ${expectedProfile}: verification fails closed`);
+    throw new CommitmentError("unknown commitment profile: verification fails closed");
   }
   validateInputs(expectedProfile, purpose, slot, contextBytes, contentBytes, factor);
   return createHash(PROFILE_HASHES[expectedProfile])
@@ -307,14 +304,14 @@ export function verifyDispatchCommitment(
   expectedProfile: string,
 ): VerifyDecision {
   if (!(expectedProfile in PROFILE_HASHES)) {
-    throw new CommitmentError(`unknown commitment profile ${expectedProfile}: verification fails closed`);
+    throw new CommitmentError("unknown commitment profile: verification fails closed");
   }
   const expectedLen = createHash(PROFILE_HASHES[expectedProfile]).digest().length;
   if (!Buffer.isBuffer(trustedCommitment) || trustedCommitment.length !== expectedLen) {
     throw new CommitmentError(
-      `trusted commitment malformed: expected exactly ${expectedLen} bytes for ` +
-        `${expectedProfile}. A malformed trusted commitment indicates a corrupted ` +
-        "authorization record and fails loudly rather than silently mismatching",
+      "trusted commitment malformed: wrong length for the expected profile. " +
+        "A malformed trusted commitment indicates a corrupted authorization " +
+        "record and fails loudly rather than silently mismatching",
     );
   }
   const recomputed = recomputeCommitment(
