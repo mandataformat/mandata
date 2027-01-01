@@ -1,0 +1,644 @@
+{
+ "chain_heads": {
+  "credential_enforcement": "3e56af65fd036bb957bb2ddd9842786a8b9eecc459637c87f08779a0bf260297",
+  "delegation": "20df963004fdb78657cdf2053141b53801654b07583e4ef73c4eba4120b496c5",
+  "enforcement": "f3146248e3d1aa282c38d966ff7fd3c40b62395a1efe181ccb8fac9dc86e62c4",
+  "revalidation": "6ceb352f7690724055f1f5d7a93e0597eea70d288f68704b851e8b9c9f5f84e0",
+  "scope": "6f3b90ad228991261bf32867935f8b6534b2add1ca35001282ebff71598baf95"
+ },
+ "enforcement_chain": [
+  {
+   "check": "WITHIN",
+   "event": "DECISION",
+   "hash": "f159f8dd1c0f7ede9ee04a6bcf03853989d6a920797377154a8da78eee25b688",
+   "status": "AUTHORIZED",
+   "tx_id": "bl-t01"
+  },
+  {
+   "check": "CAP_EXCEEDED",
+   "event": "DECISION",
+   "hash": "3e3a63ed3e2caa2da3cd92f82327d9874cf5fbd0955a89a0418728d9cf82b411",
+   "status": "DENIED",
+   "tx_id": "bl-t02"
+  },
+  {
+   "check": "PAYEE",
+   "event": "DECISION",
+   "hash": "2826477a8f5cdb449c2c591f5096b1c10048a380befae664840ed31b86c0f580",
+   "status": "DENIED",
+   "tx_id": "bl-t03"
+  },
+  {
+   "check": "WITHIN",
+   "event": "DECISION",
+   "hash": "a8485ed793987411156670d07602b0345524edcaaf4924046d77ee7b38e41bc1",
+   "status": "AUTHORIZED",
+   "tx_id": "bl-t04"
+  },
+  {
+   "check": "WITHIN",
+   "event": "REPLAY",
+   "hash": "4cbc173d15cb52ab06e5402f1506e534d481ddd045b014021e39b2f49d5438e7",
+   "status": "AUTHORIZED",
+   "tx_id": "bl-t01"
+  },
+  {
+   "check": "TX_CONFLICT",
+   "event": "DECISION",
+   "hash": "ed8d001c4cfdfaf8da5b2705352362fad83c21b26aa92529a7dd60cb5605beaf",
+   "status": "DENIED",
+   "tx_id": "bl-t01"
+  },
+  {
+   "check": "WITHIN",
+   "event": "DECISION",
+   "hash": "ee6ad95ee468693e95cdfedc3f012a21aa0893fbc20038aa253060d57545ebf5",
+   "status": "AUTHORIZED",
+   "tx_id": "bl-t05"
+  },
+  {
+   "check": "VELOCITY",
+   "event": "DECISION",
+   "hash": "e3c677cced2c51d176e113f849dee80b3c31b83581f3ff6dc148b64fd02003c9",
+   "status": "DENIED",
+   "tx_id": "bl-t06"
+  },
+  {
+   "check": "WITHIN",
+   "event": "CLAIM",
+   "hash": "3c8c3b841e41ca9e4c9a234ad724499a18eb927e9ccfbbdc6f19c2312e362644",
+   "status": "CLAIMED",
+   "tx_id": "bl-t01"
+  },
+  {
+   "check": "WITHIN",
+   "event": "SETTLE",
+   "hash": "484ee92c0e9625df31e7701c40d95a45b85b6d7aa8b7b5ed726403bb3c08ac16",
+   "status": "SETTLED",
+   "tx_id": "bl-t01"
+  },
+  {
+   "check": "WITHIN",
+   "event": "VOID",
+   "hash": "7f8762d3a9b6e93e0e7ab58fdb9b32e2c374156eb45e5d58746c4b58f6dff0c8",
+   "status": "VOIDED",
+   "tx_id": "bl-t04"
+  },
+  {
+   "check": "SETTLE:STATUS",
+   "event": "REJECTED",
+   "hash": "bd5f9ff3624877883f6c674da15f51bbbf14bf38ee14fe1372a5811356623336",
+   "status": "",
+   "tx_id": "bl-t04"
+  },
+  {
+   "check": "CLAIM:UNKNOWN_TX",
+   "event": "REJECTED",
+   "hash": "224767f81d675ea0c68d96b6ef9a24eb324ac1e00022543b261c9126f35ff26a",
+   "status": "",
+   "tx_id": "bl-t99"
+  },
+  {
+   "check": "VELOCITY",
+   "event": "DECISION",
+   "hash": "2121abaa0157ae482d5f7868389d57db34aa00f1c3ec7689e2a48ccbe4102403",
+   "status": "DENIED",
+   "tx_id": "bl-t07"
+  },
+  {
+   "check": "CLAIM:STATUS",
+   "event": "REJECTED",
+   "hash": "b51d00470ccfe87eb9c77d039843e8c4845ca80b407082886e89e8fa118e371f",
+   "status": "",
+   "tx_id": "bl-t07"
+  },
+  {
+   "check": "SETTLE:STATUS",
+   "event": "REJECTED",
+   "hash": "e40afb6793f9135cd4512aae10f4c8c81e58ed1c8a3193c8ee420e4887db992e",
+   "status": "",
+   "tx_id": "bl-t07"
+  },
+  {
+   "check": "VELOCITY",
+   "event": "DECISION",
+   "hash": "e85b671a25bfed7314f9ccea5b1e18131dc28bca1bec5cd6bdb4a5b3ecd57f6d",
+   "status": "DENIED",
+   "tx_id": "bl-t08"
+  },
+  {
+   "check": "REFUND",
+   "event": "REFUND",
+   "hash": "4dd68908f1903f30d2cd6828bd86d716a618a35d60095f8f15e67fa6a64e350a",
+   "status": "SETTLED",
+   "tx_id": "bl-t01"
+  },
+  {
+   "check": "DISPUTE:STATUS",
+   "event": "REJECTED",
+   "hash": "c5e4ca9314f7333fda9345b5cf4b07b023deae27b873c290c0bbc414ebd6bed0",
+   "status": "",
+   "tx_id": "bl-t07"
+  },
+  {
+   "check": "DISPUTE:DISPUTE",
+   "event": "REJECTED",
+   "hash": "7a3079f65db01faaaa504e6b65276ff4a62f391e579173ba10787b2d51b9397f",
+   "status": "",
+   "tx_id": "bl-t07"
+  },
+  {
+   "check": "EXPIRED",
+   "event": "DECISION",
+   "hash": "f3146248e3d1aa282c38d966ff7fd3c40b62395a1efe181ccb8fac9dc86e62c4",
+   "status": "DENIED",
+   "tx_id": "bl-t09"
+  }
+ ],
+ "implementation": "python",
+ "record_counts": {
+  "credential_enforcement": 1,
+  "delegation": 6,
+  "enforcement": 21,
+  "revalidation": 4,
+  "scope": 5
+ },
+ "sections": {
+  "credentials": [
+   {
+    "bounds_hash": "49b7085f1b4cd714530e334cf082e5214d06a97b7b4ba4fbea175c5ed7fbe6a1",
+    "expires_at_ms": 2593000000,
+    "op": "issue",
+    "public_key": "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8",
+    "signature": "834e136e4dcb0cd26cac1268e1dd5ccce215fa57457393b68d8873a8f377de5b7a18337e00eccfd11d90e693f2648c8d5a3bdb9f41cb95875b510416a939050a"
+   },
+   {
+    "detail": "credential valid",
+    "op": "verify-honest",
+    "valid": true
+   },
+   {
+    "detail": "credential expired",
+    "op": "verify-expired",
+    "valid": false
+   },
+   {
+    "detail": "credential signed by unexpected key",
+    "op": "verify-wrong-key",
+    "valid": false
+   },
+   {
+    "detail": "credential is for a different mandate",
+    "op": "verify-wrong-mandate",
+    "valid": false
+   },
+   {
+    "allowed": true,
+    "check": "WITHIN",
+    "clamped": false,
+    "op": "enforce-credentialed",
+    "replayed": false,
+    "status": "AUTHORIZED"
+   }
+  ],
+  "delegation": [
+   {
+    "allowed": true,
+    "check": "WITHIN",
+    "clamped": false,
+    "op": "child-within",
+    "replayed": false,
+    "status": "AUTHORIZED"
+   },
+   {
+    "allowed": false,
+    "check": "CAP_EXCEEDED",
+    "clamped": false,
+    "op": "child-exceeds-narrowed",
+    "replayed": false,
+    "status": "DENIED"
+   },
+   {
+    "allowed": false,
+    "check": "PAYEE",
+    "clamped": false,
+    "op": "child-payee-not-narrowed-in",
+    "replayed": false,
+    "status": "DENIED"
+   },
+   {
+    "allowed": false,
+    "check": "REVOKED",
+    "clamped": false,
+    "op": "child-after-parent-revoked",
+    "replayed": false,
+    "status": "DENIED"
+   },
+   {
+    "allowed": true,
+    "check": "WITHIN",
+    "clamped": false,
+    "op": "registry-pre-revocation",
+    "replayed": false,
+    "status": "AUTHORIZED"
+   },
+   {
+    "allowed": false,
+    "check": "REVOKED_REGISTRY",
+    "clamped": false,
+    "op": "registry-post-revocation",
+    "replayed": false,
+    "status": "DENIED"
+   }
+  ],
+  "enforcement": [
+   {
+    "allowed": true,
+    "check": "WITHIN",
+    "clamped": false,
+    "op": "enforce-allow",
+    "replayed": false,
+    "status": "AUTHORIZED"
+   },
+   {
+    "allowed": false,
+    "check": "CAP_EXCEEDED",
+    "clamped": false,
+    "op": "enforce-cap-deny",
+    "replayed": false,
+    "status": "DENIED"
+   },
+   {
+    "allowed": false,
+    "check": "PAYEE",
+    "clamped": false,
+    "op": "enforce-payee-deny",
+    "replayed": false,
+    "status": "DENIED"
+   },
+   {
+    "allowed": true,
+    "check": "WITHIN",
+    "clamped": false,
+    "op": "enforce-second-allow",
+    "replayed": false,
+    "status": "AUTHORIZED"
+   },
+   {
+    "allowed": true,
+    "check": "WITHIN",
+    "clamped": false,
+    "op": "enforce-replay",
+    "replayed": true,
+    "status": "AUTHORIZED"
+   },
+   {
+    "allowed": false,
+    "check": "TX_CONFLICT",
+    "clamped": false,
+    "op": "enforce-conflict",
+    "replayed": false,
+    "status": "DENIED"
+   },
+   {
+    "allowed": true,
+    "check": "WITHIN",
+    "clamped": false,
+    "op": "enforce-velocity-3",
+    "replayed": false,
+    "status": "AUTHORIZED"
+   },
+   {
+    "allowed": false,
+    "check": "VELOCITY",
+    "clamped": false,
+    "op": "enforce-velocity-4",
+    "replayed": false,
+    "status": "DENIED"
+   },
+   {
+    "op": "claim-t01",
+    "result": "ok",
+    "status": "CLAIMED"
+   },
+   {
+    "op": "settle-t01",
+    "result": "ok",
+    "status": "SETTLED"
+   },
+   {
+    "op": "settle-t01-again",
+    "result": "ok",
+    "status": "SETTLED"
+   },
+   {
+    "op": "void-t04",
+    "result": "ok",
+    "status": "VOIDED"
+   },
+   {
+    "op": "settle-voided",
+    "result": "LifecycleError"
+   },
+   {
+    "op": "claim-unknown",
+    "result": "LifecycleError"
+   },
+   {
+    "allowed": false,
+    "check": "VELOCITY",
+    "clamped": false,
+    "op": "enforce-big-allow",
+    "replayed": false,
+    "status": "DENIED"
+   },
+   {
+    "op": "claim-t07",
+    "result": "LifecycleError"
+   },
+   {
+    "op": "settle-t07",
+    "result": "LifecycleError"
+   },
+   {
+    "allowed": false,
+    "check": "VELOCITY",
+    "clamped": false,
+    "op": "enforce-budget-edge",
+    "replayed": false,
+    "status": "DENIED"
+   },
+   {
+    "op": "refund-t01",
+    "result": "ok",
+    "status": "SETTLED"
+   },
+   {
+    "op": "dispute-t07",
+    "result": "LifecycleError"
+   },
+   {
+    "op": "resolve-t07",
+    "result": "LifecycleError"
+   },
+   {
+    "allowed": false,
+    "check": "EXPIRED",
+    "clamped": false,
+    "op": "enforce-expired",
+    "replayed": false,
+    "status": "DENIED"
+   }
+  ],
+  "money": [
+   {
+    "input": "0",
+    "minor": 0,
+    "result": "ok"
+   },
+   {
+    "input": "0.00",
+    "minor": 0,
+    "result": "ok"
+   },
+   {
+    "input": "1",
+    "minor": 100,
+    "result": "ok"
+   },
+   {
+    "input": "1.00",
+    "minor": 100,
+    "result": "ok"
+   },
+   {
+    "input": "49.99",
+    "minor": 4999,
+    "result": "ok"
+   },
+   {
+    "input": "100.00",
+    "minor": 10000,
+    "result": "ok"
+   },
+   {
+    "input": "0.01",
+    "minor": 1,
+    "result": "ok"
+   },
+   {
+    "input": "999999999.99",
+    "minor": 99999999999,
+    "result": "ok"
+   },
+   {
+    "input": "1e2",
+    "minor": 10000,
+    "result": "ok"
+   },
+   {
+    "input": "1E2",
+    "minor": 10000,
+    "result": "ok"
+   },
+   {
+    "input": "1e-2",
+    "minor": 1,
+    "result": "ok"
+   },
+   {
+    "input": "0.1e3",
+    "minor": 10000,
+    "result": "ok"
+   },
+   {
+    "input": "+5",
+    "minor": 500,
+    "result": "ok"
+   },
+   {
+    "input": "-5",
+    "minor": -500,
+    "result": "ok"
+   },
+   {
+    "input": "007",
+    "minor": 700,
+    "result": "ok"
+   },
+   {
+    "input": "1_000",
+    "result": "ValueError"
+   },
+   {
+    "input": " 100",
+    "result": "ValueError"
+   },
+   {
+    "input": "100 ",
+    "result": "ValueError"
+   },
+   {
+    "input": "\u0661\u0662\u0663",
+    "result": "ValueError"
+   },
+   {
+    "input": "\uff11\uff12\uff13",
+    "result": "ValueError"
+   },
+   {
+    "input": "1.5e1",
+    "minor": 1500,
+    "result": "ok"
+   },
+   {
+    "input": "12345678901234567890",
+    "result": "ValueError"
+   },
+   {
+    "input": "0.0001",
+    "result": "ValueError"
+   },
+   {
+    "input": "5.",
+    "minor": 500,
+    "result": "ok"
+   },
+   {
+    "input": ".5",
+    "minor": 50,
+    "result": "ok"
+   },
+   {
+    "input": "1.0000000000000000001",
+    "result": "ValueError"
+   },
+   {
+    "input": "1e1000",
+    "result": "ValueError"
+   },
+   {
+    "input": "1e-1000",
+    "result": "ValueError"
+   },
+   {
+    "input": "99999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999",
+    "result": "ValueError"
+   },
+   {
+    "input": "float-frac",
+    "result": "TypeError"
+   },
+   {
+    "input": "float-int",
+    "result": "TypeError"
+   },
+   {
+    "input": "bool",
+    "result": "TypeError"
+   },
+   {
+    "input": "null",
+    "result": "TypeError"
+   },
+   {
+    "input": "list",
+    "result": "TypeError"
+   },
+   {
+    "input": "dict",
+    "result": "TypeError"
+   },
+   {
+    "input": "int-large",
+    "minor": 100000000000000,
+    "result": "ok"
+   },
+   {
+    "input": "roundtrip",
+    "result": "49.99"
+   },
+   {
+    "input": "JPY-zero-decimals",
+    "minor": 1000,
+    "result": "ok"
+   },
+   {
+    "input": "JPY-fractional",
+    "result": "ValueError"
+   }
+  ],
+  "revalidation": [
+   {
+    "allowed": true,
+    "check": "WITHIN",
+    "clamped": false,
+    "op": "within-window",
+    "replayed": false,
+    "status": "AUTHORIZED"
+   },
+   {
+    "allowed": false,
+    "check": "REVALIDATION_REQUIRED",
+    "clamped": false,
+    "op": "past-window",
+    "replayed": false,
+    "status": "DENIED"
+   },
+   {
+    "op": "revalidate",
+    "result": "ok"
+   },
+   {
+    "allowed": true,
+    "check": "WITHIN",
+    "clamped": false,
+    "op": "after-revalidation",
+    "replayed": false,
+    "status": "AUTHORIZED"
+   }
+  ],
+  "scope": [
+   {
+    "allowed": true,
+    "check": "WITHIN",
+    "clamped": false,
+    "op": "scope-honest",
+    "replayed": false,
+    "status": "AUTHORIZED"
+   },
+   {
+    "allowed": false,
+    "check": "CATEGORY",
+    "clamped": false,
+    "op": "scope-wrong-mcc",
+    "replayed": false,
+    "status": "DENIED"
+   },
+   {
+    "allowed": false,
+    "check": "GEO",
+    "clamped": false,
+    "op": "scope-wrong-geo",
+    "replayed": false,
+    "status": "DENIED"
+   },
+   {
+    "allowed": false,
+    "check": "ACTION_KIND",
+    "clamped": false,
+    "op": "scope-wrong-action",
+    "replayed": false,
+    "status": "DENIED"
+   },
+   {
+    "allowed": false,
+    "check": "SCOPE_UNVERIFIED",
+    "clamped": false,
+    "op": "scope-missing-context",
+    "replayed": false,
+    "status": "DENIED"
+   }
+  ]
+ }
+}

@@ -1,0 +1,18 @@
+{
+ "artifact_hashes": {
+  "npm:mandataformat-mandata-0.6.0.tgz": "sha256:55efd741700d924e85ab3a53382313e9aad34e32d7dbcc0f91506cb6a1734780",
+  "pypi:mandata-0.6.0-py3-none-any.whl": "32c546d1db4abcbb7558d4786c970559b2bd1d6eecf5bfd9f87917dee5bceaa9",
+  "pypi:mandata-0.6.0.tar.gz": "7f627b435bff35a97935f9b38b671940a30036153b71768a49715c21ee5a60c0"
+ },
+ "captured": "2027-01-01",
+ "fixtures": {
+  "legacy-v050-chain.json": "evidence chain exported by the same v0.5.0 run",
+  "legacy-v050.db": "SQLite store created by published mandata==0.5.0 via tools/baseline_fixture_gen.py"
+ },
+ "intentional_divergences": {
+  "sections.money[30]": "integral-float input: Python rejects under its stricter API contract; JavaScript cannot distinguish 100.0 from 100 after parsing. Documented in both money modules and the v0.6.0 release notes."
+ },
+ "release_commit": "6103ac9fbd35845bc34be375762bdb8f74347b8d",
+ "tag": "v0.6.0",
+ "version": "0.6.0"
+}
