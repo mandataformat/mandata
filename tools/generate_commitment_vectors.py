@@ -14,12 +14,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent / "src"))
 
 from mandata.experimental._conformance import create_commitment_for_vectors
+from mandata.experimental.artifacts import encode_artifact
 from mandata.experimental.commitments import (
     DISPATCH_CONTEXT_SCHEMA,
     PREIMAGE_SCHEMA,
     encode_context,
 )
-from mandata.experimental.artifacts import encode_artifact
 
 DISPATCH_VALUES = {
     "mandate_id": "mandate-0001",
