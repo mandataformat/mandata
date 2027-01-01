@@ -25,7 +25,16 @@ A hash chain alone cannot establish that its entire history was not rewritten: a
 | authenticity of individual evidence sources | the signature and identity verification of the evidence design, per record |
 | completeness of the recorded history | the anchoring regime's coverage: what was checkpointed, when, and under whose control |
 
-Authenticated integrity assurance is therefore always subject to its verification keys, its anchors, its cryptographic assumptions and its coverage boundary. The property preserved unconditionally is narrower and still strong: historical verification never requires confidential opening material, so the integrity tier is available to every authorized chain reader without any disclosure decision, forever, for as long as the anchors themselves remain verifiable. Deployments are required to state their anchoring regime: what signs or checkpoints chain states, at what cadence, held by whom, because an unanchored chain's consistency is evidence only about the chain as presented, not about the history it claims.
+Authenticated integrity assurance is therefore always subject to its verification keys, its anchors, its cryptographic assumptions and its coverage boundary. The property preserved unconditionally is narrower and still strong: historical verification never requires confidential opening material, so the integrity tier is available to every authorized chain reader without any disclosure decision, forever, for as long as the anchors themselves remain verifiable. Assurance claims are bound to deployment posture exactly:
+
+| deployment posture | permitted assurance claim |
+| --- | --- |
+| unanchored hash chain | internal record consistency |
+| authenticated signed records | attribution subject to signature and key trust |
+| independently retained, authenticated checkpoints | historical integrity relative to the verified checkpoints |
+| independently authenticated rail evidence | settlement observations subject to the attesting authority's trust boundary |
+
+The minimum verification requirement: a deployment claiming independently verifiable historical integrity must operate an authenticated, independently retained checkpoint or equivalent trusted anchoring mechanism. Checkpoint frequency is deployment policy and this architecture mandates no universal cadence, because cadence trades exposure window against operational cost and both are local facts; what is not local is the rule that the claim made may never exceed the posture operated. Deployments state their anchoring regime, what signs or checkpoints chain states, at what cadence, held by whom, and the stated regime is itself part of the custody posture, because an unanchored chain's consistency is evidence only about the chain as presented, not about the history it claims.
 
 ## 2. The commitment construction: selection and justification
 
