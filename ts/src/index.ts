@@ -48,6 +48,17 @@ export {
   toMinor,
 } from "./money";
 export { railIdempotencyKey } from "./railkey";
+export {
+  artifactDigestFor,
+  instructionFromJson,
+  instructionJson,
+  PROFILE_REVALIDATION,
+  RevalidationInstruction,
+  revalidationIdFor,
+  revalidationPayload,
+  signRevalidation,
+  verifyRevalidationSignature,
+} from "./revalidation";
 export { HTTPRegistry, InMemoryRegistry } from "./revocation";
 export type { RevocationRegistry } from "./revocation";
 export { SQLiteStore } from "./sqlite";
