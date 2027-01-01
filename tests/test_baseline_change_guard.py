@@ -43,14 +43,40 @@ class TestNameStatusZParsing:
         assert g.parse_name_status_z("") == []
 
     def test_truncated_rename_rejected(self):
-        # rename status with only one path field before end of input
-        try:
+        import pytest
+        with pytest.raises(ValueError):
             g.parse_name_status_z("R100\0only-one-path\0")
-        except ValueError:
-            return
-        # a dangling single path with no following field must not silently parse
-        entries = g.parse_name_status_z("R100\0only-one-path\0")
-        raise AssertionError(f"truncated rename parsed without error: {entries}")
+
+    def test_missing_terminal_nul_rejected(self):
+        import pytest
+        with pytest.raises(ValueError):
+            g.parse_name_status_z("M\0a.txt")
+
+    def test_unknown_status_rejected(self):
+        import pytest
+        with pytest.raises(ValueError):
+            g.parse_name_status_z("Q\0a.txt\0")
+
+    def test_empty_status_field_rejected(self):
+        import pytest
+        with pytest.raises(ValueError):
+            g.parse_name_status_z("\0M\0a.txt\0")
+
+    def test_empty_rename_destination_rejected(self):
+        import pytest
+        with pytest.raises(ValueError):
+            g.parse_name_status_z("R100\0a.txt\0\0")
+
+    def test_empty_path_rejected(self):
+        import pytest
+        with pytest.raises(ValueError):
+            g.parse_name_status_z("M\0\0")
+
+    def test_git_real_output_accepted(self):
+        # representative real git output shape including score suffixes
+        raw = "M\0src/x.py\0R093\0old name.py\0new name.py\0D\0gone\0A\0new\0"
+        entries = g.parse_name_status_z(raw)
+        assert len(entries) == 4
 
 
 class TestProtectedClassification:

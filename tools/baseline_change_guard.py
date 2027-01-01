@@ -72,6 +72,7 @@ PROTECTED_FILES = {
     "tools/baseline_change_guard.py",
     ".github/workflows/verify.yml",
     ".github/CODEOWNERS",
+    "tests/test_baseline_change_guard.py",
 }
 REVIEWER_IDS = {88972430}  # ashedrack: the designated baseline reviewer
 REQUIRED_ASSOCIATIONS = {"OWNER", "MEMBER", "COLLABORATOR"}
@@ -84,34 +85,41 @@ def is_protected(path):
     return path in PROTECTED_FILES or path.startswith(PROTECTED_PREFIXES)
 
 
+VALID_STATUS_RE = re.compile(r"^[ACDMRTUXB][0-9]*$")
+
+
 def parse_name_status_z(raw):
-    """Parse NUL-delimited --name-status -z -M output.
+    """Parse NUL-delimited --name-status -z -M output, strictly.
 
     Layout: entries are sequences of NUL-terminated fields. A rename or
     copy status (Rnnn/Cnnn) is followed by two paths, every other status
     by one. Filenames may contain any byte sequence except NUL, which is
-    exactly why the NUL-delimited form is required.
+    exactly why the NUL-delimited form is required. Anything malformed
+    is rejected rather than repaired: unknown status codes, empty or
+    missing paths, missing terminal NUL and wrong field counts all raise,
+    because a parser that guesses is a parser that can be confused into
+    silence.
     """
+    if raw == "":
+        return []
+    if not raw.endswith("\0"):
+        raise ValueError("output does not end with a NUL terminator")
     fields = raw.split("\0")
-    if fields and fields[-1] == "":
-        fields.pop()
+    fields.pop()  # the terminal empty field after the final NUL
     entries = []
     i = 0
     while i < len(fields):
         status = fields[i]
-        if not status:
-            i += 1
-            continue
-        if status[0] in ("R", "C"):
-            if i + 2 >= len(fields):
-                raise ValueError(f"truncated rename entry at field {i}")
-            entries.append((status, [fields[i + 1], fields[i + 2]]))
-            i += 3
-        else:
-            if i + 1 >= len(fields):
-                raise ValueError(f"truncated entry at field {i}")
-            entries.append((status, [fields[i + 1]]))
-            i += 2
+        if not VALID_STATUS_RE.match(status):
+            raise ValueError(f"invalid status code at field {i}: {status!r}")
+        arity = 2 if status[0] in ("R", "C") else 1
+        paths = fields[i + 1 : i + 1 + arity]
+        if len(paths) != arity:
+            raise ValueError(f"truncated entry at field {i}")
+        if any(p == "" for p in paths):
+            raise ValueError(f"empty path in entry at field {i}")
+        entries.append((status, paths))
+        i += 1 + arity
     return entries
 
 
@@ -121,18 +129,22 @@ def parse_attestation(body):
     return (m.group(1), m.group(2)) if m else None
 
 
+def fetch_json(url, token):
+    req = urllib.request.Request(url, headers={
+        "Authorization": f"Bearer {token}",
+        "Accept": "application/vnd.github+json",
+        "X-GitHub-Api-Version": "2022-11-28",
+    })
+    with urllib.request.urlopen(req) as resp:
+        return json.loads(resp.read())
+
+
 def fetch_comments(repo, number, token):
     comments = []
     page = 1
     while True:
         url = f"https://api.github.com/repos/{repo}/issues/{number}/comments?per_page=100&page={page}"
-        req = urllib.request.Request(url, headers={
-            "Authorization": f"Bearer {token}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        })
-        with urllib.request.urlopen(req) as resp:
-            batch = json.loads(resp.read())
+        batch = fetch_json(url, token)
         if not batch:
             return comments
         comments.extend(batch)
@@ -149,6 +161,32 @@ def main() -> int:
         event = json.load(fh)
     pr = event["pull_request"]
     base, head, number = pr["base"]["sha"], pr["head"]["sha"], pr["number"]
+    token = os.environ.get("GITHUB_TOKEN", "")
+    if not token:
+        print("no GITHUB_TOKEN available to verify pull request state; failing closed")
+        return 1
+    repo = event["repository"]["full_name"]
+    # The event payload is a snapshot from the original trigger. A rerun reuses it
+    # even if the pull request has moved since, so the current state must be
+    # queried live and any mismatch refuses: the attestation, the diff and the
+    # merge decision must all describe the same candidate.
+    try:
+        live = fetch_json(f"https://api.github.com/repos/{repo}/pulls/{number}", token)
+    except Exception as exc:  # noqa: BLE001 - any API failure must fail closed
+        print(f"could not query current pull request state ({exc}); failing closed")
+        return 1
+    live_base = live.get("base", {}).get("sha", "")
+    live_head = live.get("head", {}).get("sha", "")
+    if live_base != base or live_head != head:
+        print(
+            "BLOCKED: the event snapshot does not match the pull request's current "
+            "state. This run is working from stale inputs.\n"
+            f"  event: base {base[:12]} head {head[:12]}\n"
+            f"  live:  base {live_base[:12]} head {live_head[:12]}\n"
+            "A rerun reuses the original event; trigger a fresh run against the "
+            "current candidate instead."
+        )
+        return 1
     proc = subprocess.run(  # noqa: PLW1510 - returncode is checked immediately below
         ["git", "diff", "--name-status", "-z", "-M", f"{base}...{head}"],
         capture_output=True, text=True,
@@ -168,12 +206,8 @@ def main() -> int:
     print("protected paths touched:")
     for status, path in hits:
         print(f"  {status} {path}")
-    token = os.environ.get("GITHUB_TOKEN", "")
-    if not token:
-        print("no GITHUB_TOKEN available to verify attestation; failing closed")
-        return 1
     try:
-        comments = fetch_comments(event["repository"]["full_name"], number, token)
+        comments = fetch_comments(repo, number, token)
     except Exception as exc:  # noqa: BLE001 - any API failure must fail closed
         print(f"could not retrieve attestation comments ({exc}); failing closed")
         return 1
