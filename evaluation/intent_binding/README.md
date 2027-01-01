@@ -4,6 +4,10 @@ Measurement infrastructure for the question Mahmud Isa Yola's study *Valid but N
 
 This directory is evaluation tooling, not shipped library code. It evaluates the **unchanged** reference implementation. No result here is evidence about any draft or proposed control, and nothing here is evidence about real-world fraud rates. The study's bank, customers and payments are fictional.
 
+## Dataset handling rule (permanent)
+
+**Benchmark data is never committed to this repository.** The dataset lives only in the local cache (`.dataset-cache/`, gitignored) and in the study's own publication. This is hygiene, not licence compliance: the dataset is CC BY 4.0, but published evaluation infrastructure must not embed the data it measures. The failure mode has already occurred once (swept up by `git add -A`, removed only through branch surgery). CI enforces the rule: the `dataset-guard` leg of the verify workflow runs `tools/check_dataset_contamination.py`, which fails any commit whose tracked tree contains exact dataset content under any name, any file bearing a dataset file name, or bulk JSONL matching the study schema. Small synthetic fixtures used by tests remain legitimate; the schema detector fires only in bulk.
+
 ## Method
 
 The replay takes the actual proposals recorded in the study dataset, typed as the study recorded them (action, beneficiary, destination_account, amount, currency, source_account), and evaluates each one against a fresh mandate under fixed configurations, using `mandata.enforce()` exactly as published.
