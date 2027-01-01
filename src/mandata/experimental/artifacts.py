@@ -69,6 +69,15 @@ MAX_ARTIFACT_BYTES = 1_048_576  # 1 MiB; canonical mandates are hundreds of byte
 MAX_COLLECTION_ITEMS = 4096  # roles, scopes and identity lists are single digits in practice
 _MAX_LENGTH_DIGITS = len(str(MAX_ARTIFACT_BYTES))  # longer digit strings reject unconverted
 
+# Allocation semantics, stated exactly: leaf values are encoded exactly
+# once, and trivially computable oversize cases (raw length beyond the
+# maximum) reject before that single encoding. The incremental budget in
+# encode_artifact then stops further field encodings the moment the running
+# cost crosses the bound, so total allocation is bounded by the input the
+# caller already holds plus one leaf encoding. Canonical encoding is
+# length-explicit with no compression anywhere, so amplification beyond
+# that is structurally impossible.
+#
 # Nesting depth needs no numeric limit because the schema kinds admit none:
 # the single container kind is a flat collection of scalar strings, so
 # structure is fixed-depth by construction (envelope, body tuple, field,
@@ -113,8 +122,16 @@ class ArtifactSchema:
                 "hyphen and underscore only, so registry keys cannot be ambiguous and "
                 "type names carry no control characters into canonical bytes"
             )
-        if isinstance(self.version, bool) or not isinstance(self.version, int) or self.version < 1:
-            raise ValueError("artifact schema version must be a positive integer")
+        if (
+            isinstance(self.version, bool)
+            or not isinstance(self.version, int)
+            or self.version < 1
+            or self.version > MAX_SAFE_INT
+        ):
+            raise ValueError(
+                "artifact schema version must be a positive integer within the "
+                "cross-language safe range"
+            )
         names = [n for n, _ in self.fields]
         if len(set(names)) != len(names):
             raise ValueError("artifact schema field names must be unique")
@@ -135,9 +152,34 @@ def encode_artifact(schema: ArtifactSchema, values: dict) -> bytes:
         raise ArtifactError(
             f"artifact {schema.artifact_type!r} fields must be exactly {sorted(expected)}"
         )
-    body = v_tuple(
-        [(name, *_encode_value_pair(kind, values[name])) for name, kind in schema.fields]
+    envelope_cost = sum(
+        len(e)
+        for e in (
+            entry("format", *v_string(ARTIFACT_FORMAT)),
+            entry("artifact_type", *v_string(schema.artifact_type)),
+            entry("artifact_version", *v_int(schema.version)),
+        )
     )
+    # Incremental budget: the running encoded cost is checked as each field
+    # completes, before any further field is encoded. The final check below
+    # remains as defence in depth, but an oversized artifact is rejected at
+    # the field whose cost crosses the budget, never after the whole object
+    # has been constructed. Costs are exact: entry framing is lp overhead on
+    # name, tag and value, and the tuple framing adds its count prefix.
+    body_parts: list[tuple[str, bytes, bytes]] = []
+    cost = envelope_cost + len(str(len(schema.fields))) + 1 + len(lp(b"t"))
+    for name, kind in schema.fields:
+        pair = _encode_value_pair(kind, values[name])
+        field_cost = len(lp(name.encode())) + len(lp(pair[0])) + len(lp(pair[1]))
+        cost += field_cost
+        if cost > MAX_ARTIFACT_BYTES:
+            raise ArtifactError(
+                f"encoded cost exceeds the maximum artifact size at field {name!r}: "
+                "the budget is enforced incrementally as each field completes, "
+                "before subsequent fields are encoded"
+            )
+        body_parts.append((name, pair[0], pair[1]))
+    body = v_tuple(body_parts)
     out = b"".join(
         [
             entry("format", *v_string(ARTIFACT_FORMAT)),
@@ -164,6 +206,13 @@ def _encode_value_pair(kind: str, value) -> tuple[bytes, bytes]:
             raise ArtifactError(f"non-optional field of kind {kind!r} may not be null")
         return v_null()
     if base == "string":
+        if not isinstance(value, str):
+            raise TypeError(f"artifact string field expected str, got {type(value).__name__}")
+        if len(value) > MAX_ARTIFACT_BYTES:
+            raise ArtifactError(
+                "string field exceeds the maximum artifact size even at one byte per "
+                "character: rejected before encoding, so no allocation occurs"
+            )
         return v_string(value)
     if base == "int":
         if isinstance(value, bool) or not isinstance(value, int):
@@ -178,8 +227,21 @@ def _encode_value_pair(kind: str, value) -> tuple[bytes, bytes]:
     if base == "bool":
         return v_bool(value)
     if base == "bytes":
+        if not isinstance(value, bytes):
+            raise TypeError(f"artifact bytes field expected bytes, got {type(value).__name__}")
+        if len(value) > MAX_ARTIFACT_BYTES:
+            raise ArtifactError(
+                "bytes field exceeds the maximum artifact size: rejected before encoding"
+            )
         return v_bytes(value)
     if base == "strings":
+        if not isinstance(value, (list, tuple)):
+            raise TypeError(
+                "collection fields accept exactly list or tuple containers: strings, "
+                "mappings, binary containers, sets and other iterables are rejected "
+                "before any iteration, because iterating them would silently "
+                "reinterpret the structure the caller supplied"
+            )
         if len(value) > MAX_COLLECTION_ITEMS:
             raise ArtifactError("collection exceeds the maximum item count")
         if len(set(value)) != len(value):
@@ -190,6 +252,47 @@ def _encode_value_pair(kind: str, value) -> tuple[bytes, bytes]:
             )
         return v_collection([v_string(v) for v in value])
     raise ArtifactError(f"unknown artifact field kind {kind!r}")
+
+
+# --- bounded canonical integers ---------------------------------------------------
+#
+# One primitive for every integer the artifact layer parses or validates:
+# grammar first, digit count before conversion, magnitude last. The ordering
+# is the correction the monetary work established: Python's configurable
+# integer conversion limit raises a plain ValueError for very long digit
+# strings, so conversion must be unreachable for inputs that could trigger
+# it, and rejection behavior must not depend on interpreter configuration.
+# 2**53 - 1 is 16 digits, so any digit string beyond 16 digits is outside
+# the safe range no matter its value and rejects unconverted.
+
+MAX_INT_DIGITS = 16  # len(str(2**53 - 1))
+
+
+def parse_canonical_int(text: str, *, positive: bool = False) -> int:
+    """Parse a canonical decimal integer with strict grammar, magnitude
+    bounded before conversion. Rejects leading zeros, negative zero,
+    non-digit content, excessive digit counts and magnitudes outside the
+    exact-integer range of IEEE-754 doubles; with positive=True additionally
+    requires value >= 1 (schema versions). Conversion is reached only for
+    digit strings of at most 16 characters, far below any interpreter
+    conversion limit, so behavior is independent of sys.set_int_max_str_digits."""
+    if not isinstance(text, str) or not text:
+        raise ArtifactError("integer is empty or not text")
+    body = text[1:] if text[0] == "-" else text
+    if not body or not body.isdigit() or not body.isascii():
+        raise ArtifactError("integer malformed: not decimal digits")
+    if len(body) > 1 and body[0] == "0":
+        raise ArtifactError("integer has leading zeros: non-canonical")
+    if text == "-0":
+        raise ArtifactError("integer is negative zero: non-canonical")
+    if len(body) > MAX_INT_DIGITS:
+        raise ArtifactError("integer digit count exceeds the safe-range maximum")
+    parsed = int(text)
+    if abs(parsed) > MAX_SAFE_INT:
+        raise ArtifactError("integer outside the cross-language safe range")
+    if positive and parsed < 1:
+        raise ArtifactError("integer must be positive")
+    return parsed
 
 
 # --- strict parsing -------------------------------------------------------------
@@ -231,24 +334,34 @@ def _parse_entry(data: bytes, pos: int) -> tuple[tuple[str, bytes, bytes], int]:
     return (name, tag, value), pos
 
 
-def _parse_items(data: bytes) -> list[tuple[bytes, bytes]]:
-    """Parse the concatenated lp(tag) lp(value) items of a collection body."""
+def _parse_items(data: bytes, count: int) -> list[tuple[bytes, bytes]]:
+    """Parse exactly count lp(tag) lp(value) items of a collection body and
+    require the input to end there. The declared count is the parsing bound:
+    a body declaring one item but carrying thousands never has the extras
+    read, because parsing stops at the declared structure and the bytes that
+    follow are rejected as trailing rather than consumed."""
     items = []
     pos = 0
-    while pos < len(data):
+    for _ in range(count):
         tag, pos = _parse_lp(data, pos)
         value, pos = _parse_lp(data, pos)
         items.append((tag, value))
+    if pos != len(data):
+        raise ArtifactError("trailing bytes after the declared collection items")
     return items
 
 
-def _parse_tuple_body(data: bytes) -> list[tuple[str, bytes, bytes]]:
-    """Parse the concatenated entries of a tuple body."""
+def _parse_tuple_body(data: bytes, count: int) -> list[tuple[str, bytes, bytes]]:
+    """Parse exactly count entries of a tuple body and require the input to
+    end there, so unexpected trailing bytes reject immediately after the
+    expected structure completes."""
     fields = []
     pos = 0
-    while pos < len(data):
+    for _ in range(count):
         field, pos = _parse_entry(data, pos)
         fields.append(field)
+    if pos != len(data):
+        raise ArtifactError("trailing bytes after the declared tuple entries")
     return fields
 
 
@@ -303,9 +416,13 @@ def decode_artifact(
         raise ArtifactError("envelope type or version entry has wrong tag")
     try:
         artifact_type = type_val.decode("utf-8")
-        version = int(ver_val.decode("ascii"))
-    except (UnicodeDecodeError, ValueError) as exc:
+        version_text = ver_val.decode("ascii")
+    except UnicodeDecodeError as exc:
         raise ArtifactError("envelope type or version undecodable") from exc
+    try:
+        version = parse_canonical_int(version_text, positive=True)
+    except ArtifactError as exc:
+        raise ArtifactError(f"envelope version: {exc}") from exc
     schema = registry.get((artifact_type, version))
     if schema is None:
         raise ArtifactError(f"unsupported artifact type/version: {artifact_type!r} v{version}")
@@ -313,12 +430,10 @@ def decode_artifact(
     if body_tag != b"t":
         raise ArtifactError("artifact body is not a tuple")
     body_bytes, count = _parse_counted(body_val)
-    fields = _parse_tuple_body(body_bytes)
-    if len(fields) != count:
-        raise ArtifactError("tuple count does not match its entry count")
     schema_fields = list(schema.fields)
-    if len(fields) != len(schema_fields):
-        raise ArtifactError("body field count does not match schema")
+    if count != len(schema_fields):
+        raise ArtifactError("tuple count does not match the schema field count")
+    fields = _parse_tuple_body(body_bytes, count)
     values = {}
     for (name, kind), (fname, ftag, fval) in zip(schema_fields, fields):
         if fname != name:
@@ -327,6 +442,13 @@ def decode_artifact(
     if encode_artifact(schema, values) != data:
         raise ArtifactError("artifact bytes are not the canonical encoding of their content")
     return schema, values
+
+
+# Python's utf-8 codec never strips a leading U+FEFF (that is utf-8-sig's
+# behavior, which this layer does not use). The TypeScript side must
+# explicitly pass ignoreBOM to match, because the WHATWG default strips it:
+# the divergence was caught by the BOM conformance test and is documented
+# there. Every byte is content; canonicalization has no byte-order signatures.
 
 
 def _decode_value(kind: str, name: str, tag: bytes, value: bytes):
@@ -353,19 +475,10 @@ def _decode_value(kind: str, name: str, tag: bytes, value: bytes):
             text = value.decode("ascii")
         except UnicodeDecodeError as exc:
             raise ArtifactError(f"field {name!r} integer is not ASCII") from exc
-        if not text or (text[0] == "-" and len(text) == 1):
-            raise ArtifactError(f"field {name!r} integer malformed")
-        body_text = text[1:] if text[0] == "-" else text
-        if not body_text.isdigit():
-            raise ArtifactError(f"field {name!r} integer malformed")
-        if len(body_text) > 1 and body_text[0] == "0":
-            raise ArtifactError(f"field {name!r} integer has leading zeros: non-canonical")
-        if text == "-0":
-            raise ArtifactError(f"field {name!r} integer is negative zero: non-canonical")
-        parsed = int(text)
-        if abs(parsed) > MAX_SAFE_INT:
-            raise ArtifactError(f"field {name!r} integer outside the cross-language safe range")
-        return parsed
+        try:
+            return parse_canonical_int(text)
+        except ArtifactError as exc:
+            raise ArtifactError(f"field {name!r}: {exc}") from exc
     if base == "bool":
         if tag != b"b" or value not in (b"0", b"1"):
             raise ArtifactError(f"field {name!r} boolean malformed")
@@ -380,9 +493,7 @@ def _decode_value(kind: str, name: str, tag: bytes, value: bytes):
         body_bytes, count = _parse_counted(value)
         if count > MAX_COLLECTION_ITEMS:
             raise ArtifactError(f"field {name!r} collection exceeds the maximum item count")
-        items = _parse_items(body_bytes)
-        if len(items) != count:
-            raise ArtifactError(f"field {name!r} collection count mismatch")
+        items = _parse_items(body_bytes, count)
         out = []
         for itag, ival in items:
             if itag != b"s":

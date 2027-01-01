@@ -105,6 +105,15 @@ POSITIVE_VALUES = [
         "external_ref": "",
         "roles": ["", "a"],
     },
+    {
+        # leading U+FEFF is content, never a byte-order signature: Python's
+        # utf-8 codec preserves it and the TypeScript decoder requires
+        # ignoreBOM to do the same. This vector pins byte-exact preservation
+        # against the WHATWG TextDecoder default, which would strip it.
+        "identity": "\ufeffbom-leading",
+        "revoked_at_ms": 3,
+        "reason": "trailing\ufeff and interior \ufeff marks",
+    },
 ]
 
 
@@ -124,7 +133,7 @@ def tagged(v):
     raise TypeError(type(v))
 
 
-POSITIVE_SCHEMA = [0, 0, 1, 1, 1, 0]
+POSITIVE_SCHEMA = [0, 0, 1, 1, 1, 0, 1]
 
 positives = []
 for i, vals in enumerate(POSITIVE_VALUES):

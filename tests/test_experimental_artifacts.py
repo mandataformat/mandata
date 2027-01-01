@@ -11,10 +11,13 @@ from pathlib import Path
 import pytest
 
 from mandata.experimental.artifacts import (
+    MAX_ARTIFACT_BYTES,
+    MAX_COLLECTION_ITEMS,
     ArtifactError,
     ArtifactSchema,
     decode_artifact,
     encode_artifact,
+    parse_canonical_int,
 )
 
 VECTORS = json.loads(
@@ -208,3 +211,183 @@ def test_roundtrip_both_directions_on_corpus():
         schema_out, back = decode_artifact(encoded, REGISTRY)
         assert back == vals
         assert encode_artifact(schema_out, back) == encoded
+
+
+# --- mandatory regression battery: resource bounds, counts, integer conversion ----
+
+
+def test_collection_exactly_at_maximum_accepted():
+    s = ArtifactSchema("capped", 1, (("roles", "strings"),))
+    vals = {"roles": [f"r{i:04d}" for i in range(MAX_COLLECTION_ITEMS)]}
+    _, back = decode_artifact(encode_artifact(s, vals), {("capped", 1): s})
+    assert back == vals
+
+
+def test_collection_one_beyond_maximum_rejected():
+    s = ArtifactSchema("capped", 1, (("roles", "strings"),))
+    vals = {"roles": [f"r{i:04d}" for i in range(MAX_COLLECTION_ITEMS + 1)]}
+    with pytest.raises(ArtifactError):
+        encode_artifact(s, vals)
+
+
+def test_oversized_individual_string_field_rejected_before_encoding():
+    s = ArtifactSchema("bigstr", 1, (("note", "string"),))
+    with pytest.raises(ArtifactError):
+        encode_artifact(s, {"note": "x" * (MAX_ARTIFACT_BYTES + 1)})
+
+
+def test_oversized_individual_bytes_field_rejected_before_encoding():
+    s = ArtifactSchema("bigbin", 1, (("blob", "bytes"),))
+    with pytest.raises(ArtifactError):
+        encode_artifact(s, {"blob": b"\x00" * (MAX_ARTIFACT_BYTES + 1)})
+
+
+def test_individually_valid_fields_combined_oversize_rejected_incrementally():
+    s = ArtifactSchema("combo", 1, (("a", "string"), ("b", "string"), ("c", "string")))
+    third = MAX_ARTIFACT_BYTES // 3
+    vals = {"a": "x" * third, "b": "y" * third, "c": "z" * third}
+    with pytest.raises(ArtifactError):
+        encode_artifact(s, vals)
+
+
+def test_artifact_integer_of_five_thousand_digits_rejected_unconverted():
+    s = ArtifactSchema("bigint", 1, (("n", "int"),))
+    huge = b"9" * 5000
+    env = _frame_artifact("bigint", 1, [("n", b"i", huge)])
+    with pytest.raises(ArtifactError):
+        decode_artifact(env, {("bigint", 1): s})
+
+
+def test_integer_conversion_independent_of_interpreter_limit():
+    import sys
+
+    if not hasattr(sys, "set_int_max_str_digits"):
+        pytest.skip("interpreter without configurable int conversion limit")
+    old = sys.get_int_max_str_digits()
+    sys.set_int_max_str_digits(640)
+    try:
+        # a 700-digit integer exceeds the reduced conversion limit: direct
+        # conversion would raise a plain ValueError, but the artifact
+        # primitive rejects at 16 digits before conversion is ever reached,
+        # so behavior is identical under any configured limit
+        with pytest.raises(ArtifactError):
+            parse_canonical_int("9" * 700)
+        # and a valid in-range integer parses fine under the reduced limit
+        assert parse_canonical_int("42") == 42
+        with pytest.raises(ArtifactError):
+            parse_canonical_int(str(2**53))
+        with pytest.raises(ValueError):
+            int("9" * 700)  # confirms the interpreter limit is genuinely active
+    finally:
+        sys.set_int_max_str_digits(old)
+
+
+def test_unsafe_schema_version_rejected():
+    with pytest.raises(ValueError):
+        ArtifactSchema("vertest", 2**53, (("n", "int"),))
+    with pytest.raises(ValueError):
+        ArtifactSchema("vertest", 2**53 + 1000000, (("n", "int"),))
+    s = ArtifactSchema("vertest", 2**53 - 1, (("n", "int"),))
+    assert s.version == 2**53 - 1
+
+
+def test_collection_supplied_as_string_rejected():
+    s = ArtifactSchema("colltest", 1, (("roles", "strings"),))
+    with pytest.raises(TypeError):
+        encode_artifact(s, {"roles": "ab"})
+
+
+def test_collection_supplied_as_mapping_rejected():
+    s = ArtifactSchema("colltest", 1, (("roles", "strings"),))
+    with pytest.raises(TypeError):
+        encode_artifact(s, {"roles": {"a": 1, "b": 2}})
+
+
+def test_collection_supplied_as_bytes_rejected():
+    s = ArtifactSchema("colltest", 1, (("roles", "strings"),))
+    with pytest.raises(TypeError):
+        encode_artifact(s, {"roles": b"ab"})
+
+
+def _frame_artifact(type_name, version, fields):
+    from mandata.canon import entry
+
+    body_parts = []
+    for fname, tag, val in fields:
+        body_parts.append(
+            bytes(str(len(fname)), "ascii")
+            + b":"
+            + fname.encode()
+            + bytes(str(len(tag)), "ascii")
+            + b":"
+            + tag
+            + bytes(str(len(val)), "ascii")
+            + b":"
+            + val
+        )
+    tup = bytes(str(len(fields)), "ascii") + b":" + b"".join(body_parts)
+    return b"".join(
+        [
+            entry("format", b"s", b"MMF-EXP-ARTIFACT-v1"),
+            entry("artifact_type", b"s", type_name.encode()),
+            entry("artifact_version", b"i", str(version).encode()),
+            entry("body", b"t", tup),
+        ]
+    )
+
+
+def test_collection_declaring_one_item_carrying_more_rejected():
+    s = ArtifactSchema("collx", 1, (("roles", "strings"),))
+    item = b"1:s4:role"
+    coll = b"1:" + item + item  # declares 1, carries 2
+    env = _frame_artifact("collx", 1, [("roles", b"l", coll)])
+    with pytest.raises(ArtifactError):
+        decode_artifact(env, {("collx", 1): s})
+
+
+def test_body_declaring_field_count_inconsistent_with_schema_rejected():
+    s = ArtifactSchema("twofield", 1, (("a", "string"), ("b", "string")))
+    env = _frame_artifact("twofield", 1, [("a", b"s", b"x")])  # count 1 vs schema 2
+    with pytest.raises(ArtifactError):
+        decode_artifact(env, {("twofield", 1): s})
+
+
+def test_artifact_exactly_at_maximum_size_accepted():
+    s = ArtifactSchema("maxsz", 1, (("pad", "bytes"),))
+
+    def try_size(n):
+        try:
+            return len(encode_artifact(s, {"pad": b"\x00" * n}))
+        except ArtifactError:
+            return None
+
+    # binary search the largest pad size whose encoding is exactly within budget
+    lo, hi = 0, MAX_ARTIFACT_BYTES
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        result = try_size(mid)
+        if result is not None and result <= MAX_ARTIFACT_BYTES:
+            lo = mid
+        else:
+            hi = mid - 1
+    vals = {"pad": b"\x00" * lo}
+    enc = encode_artifact(s, vals)
+    assert len(enc) == MAX_ARTIFACT_BYTES, f"exact-boundary artifact exists (got {len(enc)})"
+    _, back = decode_artifact(enc, {("maxsz", 1): s})
+    assert back == vals
+    # one byte beyond the maximum rejects at decode
+    with pytest.raises(ArtifactError):
+        decode_artifact(enc + b"\x00", {("maxsz", 1): s})
+    # and a pad one byte larger fails at encode
+    result = try_size(lo + 1)
+    assert result is None or result > MAX_ARTIFACT_BYTES
+
+
+def test_unicode_bom_preserved_byte_exactly():
+    s = ArtifactSchema("bomt", 1, (("note", "string"),))
+    vals = {"note": "\ufeffleading-bom"}
+    enc = encode_artifact(s, vals)
+    assert enc.find(b"\xef\xbb\xbf") != -1
+    _, back = decode_artifact(enc, {("bomt", 1): s})
+    assert back == vals
+    assert back["note"].startswith("\ufeff")

@@ -39,6 +39,39 @@ export class ArtifactError extends Error {
   }
 }
 
+export const MAX_INT_DIGITS = 16;
+
+/** Parse a canonical decimal integer with strict grammar, magnitude bounded
+ * before conversion: leading zeros, negative zero, non-digit content,
+ * excessive digit counts and out-of-range magnitudes all reject. Mirrors
+ * the Python primitive decision for decision. */
+export function parseCanonicalInt(text: string, positive = false): number {
+  if (typeof text !== "string" || text.length === 0) {
+    throw new ArtifactError("integer is empty or not text");
+  }
+  const body = text.startsWith("-") ? text.slice(1) : text;
+  if (body.length === 0 || !/^\d+$/.test(body)) {
+    throw new ArtifactError("integer malformed: not decimal digits");
+  }
+  if (body.length > 1 && body[0] === "0") {
+    throw new ArtifactError("integer has leading zeros: non-canonical");
+  }
+  if (text === "-0") {
+    throw new ArtifactError("integer is negative zero: non-canonical");
+  }
+  if (body.length > MAX_INT_DIGITS) {
+    throw new ArtifactError("integer digit count exceeds the safe-range maximum");
+  }
+  const parsed = Number(text);
+  if (!Number.isInteger(parsed) || Math.abs(parsed) > MAX_SAFE_INT) {
+    throw new ArtifactError("integer outside the cross-language safe range");
+  }
+  if (positive && parsed < 1) {
+    throw new ArtifactError("integer must be positive");
+  }
+  return parsed;
+}
+
 export interface ArtifactSchema {
   readonly artifactType: string;
   readonly version: number;
@@ -60,8 +93,10 @@ export function makeSchema(
         "type names carry no control characters into canonical bytes",
     );
   }
-  if (!Number.isInteger(version) || version < 1) {
-    throw new Error("artifact schema version must be a positive integer");
+  if (!Number.isInteger(version) || version < 1 || version > MAX_SAFE_INT) {
+    throw new Error(
+      "artifact schema version must be a positive integer within the cross-language safe range",
+    );
   }
   const names = fields.map(([n]) => n);
   if (new Set(names).size !== names.length) {
@@ -86,7 +121,18 @@ function encodeValuePair(kind: string, value: ArtifactValue): [Buffer, Buffer] {
     }
     return vNull();
   }
-  if (base === "string") return vString(value);
+  if (base === "string") {
+    if (typeof value !== "string") {
+      throw new TypeError(`artifact string field expected string, got ${typeof value}`);
+    }
+    if (value.length > MAX_ARTIFACT_BYTES) {
+      throw new ArtifactError(
+        "string field exceeds the maximum artifact size even at one byte per " +
+          "character: rejected before encoding, so no allocation occurs",
+      );
+    }
+    return vString(value);
+  }
   if (base === "int") {
     if (typeof value !== "number" || !Number.isInteger(value)) {
       throw new TypeError(`artifact int field expected integer, got ${typeof value}`);
@@ -101,7 +147,17 @@ function encodeValuePair(kind: string, value: ArtifactValue): [Buffer, Buffer] {
     return vInt(value);
   }
   if (base === "bool") return vBool(value);
-  if (base === "bytes") return vBytes(value);
+  if (base === "bytes") {
+    if (!Buffer.isBuffer(value)) {
+      throw new TypeError(`artifact bytes field expected Buffer, got ${typeof value}`);
+    }
+    if (value.length > MAX_ARTIFACT_BYTES) {
+      throw new ArtifactError(
+        "bytes field exceeds the maximum artifact size: rejected before encoding",
+      );
+    }
+    return vBytes(value);
+  }
   if (base === "strings") {
     if (!Array.isArray(value)) {
       throw new TypeError(`artifact strings field expected array, got ${typeof value}`);
@@ -132,12 +188,30 @@ export function encodeArtifact(
       `artifact ${schema.artifactType} fields must be exactly ${expected.join(",")}`,
     );
   }
-  const body = vTuple(
-    schema.fields.map(([name, kind]) => {
-      const [tag, value] = encodeValuePair(kind, values[name]);
-      return [name, tag, value] as [string, Buffer, Buffer];
-    }),
-  );
+  // Incremental budget, mirroring the Python implementation exactly: the
+  // running cost is checked as each field completes, before any further
+  // field is encoded, so an oversized artifact rejects at the crossing
+  // field rather than after full construction. The final check remains as
+  // defence in depth.
+  const envelopeCost =
+    entry("format", ...vString(ARTIFACT_FORMAT)).length +
+    entry("artifact_type", ...vString(schema.artifactType)).length +
+    entry("artifact_version", ...vInt(schema.version)).length;
+  const bodyParts: [string, Buffer, Buffer][] = [];
+  let cost = envelopeCost + String(schema.fields.length).length + 1 + lp(Buffer.from("t")).length;
+  for (const [name, kind] of schema.fields) {
+    const [tag, value] = encodeValuePair(kind, values[name]);
+    cost += lp(Buffer.from(name, "utf8")).length + lp(tag).length + lp(value).length;
+    if (cost > MAX_ARTIFACT_BYTES) {
+      throw new ArtifactError(
+        `encoded cost exceeds the maximum artifact size at field ${name}: ` +
+          "the budget is enforced incrementally as each field completes, " +
+          "before subsequent fields are encoded",
+      );
+    }
+    bodyParts.push([name, tag, value]);
+  }
+  const body = vTuple(bodyParts);
   const out = Buffer.concat([
     entry("format", ...vString(ARTIFACT_FORMAT)),
     entry("artifact_type", ...vString(schema.artifactType)),
@@ -181,7 +255,13 @@ function parseLp(data: Buffer, pos: number): [Buffer, number] {
   return [data.subarray(start, start + length), start + length];
 }
 
-const utf8Strict = new TextDecoder("utf-8", { fatal: true });
+// ignoreBOM is load-bearing, not cosmetic: the WHATWG default strips a
+// leading U+FEFF as a byte-order signature, while Python's utf-8 codec never
+// does. Without this flag the two languages would decode the same canonical
+// bytes to different strings, and the re-encode check would reject a valid
+// artifact carrying a leading BOM. Canonicalization has no byte-order
+// signatures: every byte is content.
+const utf8Strict = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 function strictUtf8(data: Buffer, what: string): string {
   try {
@@ -199,25 +279,33 @@ function parseEntry(data: Buffer, pos: number): [[string, Buffer, Buffer], numbe
   return [[name, tag, value], p3];
 }
 
-function parseItems(data: Buffer): [Buffer, Buffer][] {
+function parseItems(data: Buffer, count: number): [Buffer, Buffer][] {
+  // Parse exactly count items and require the input to end there: bytes
+  // beyond the declared structure reject as trailing rather than consuming.
   const items: [Buffer, Buffer][] = [];
   let pos = 0;
-  while (pos < data.length) {
+  for (let i = 0; i < count; i++) {
     const [tag, p1] = parseLp(data, pos);
     const [value, p2] = parseLp(data, p1);
     items.push([tag, value]);
     pos = p2;
   }
+  if (pos !== data.length) {
+    throw new ArtifactError("trailing bytes after the declared collection items");
+  }
   return items;
 }
 
-function parseTupleBody(data: Buffer): [string, Buffer, Buffer][] {
+function parseTupleBody(data: Buffer, count: number): [string, Buffer, Buffer][] {
   const fields: [string, Buffer, Buffer][] = [];
   let pos = 0;
-  while (pos < data.length) {
+  for (let i = 0; i < count; i++) {
     const [field, p] = parseEntry(data, pos);
     fields.push(field);
     pos = p;
+  }
+  if (pos !== data.length) {
+    throw new ArtifactError("trailing bytes after the declared tuple entries");
   }
   return fields;
 }
@@ -265,21 +353,11 @@ function decodeValue(kind: string, name: string, tag: Buffer, value: Buffer): Ar
     } catch {
       throw new ArtifactError(`field ${name} integer is not ASCII`);
     }
-    const bodyText = text.startsWith("-") ? text.slice(1) : text;
-    if (!/^\d+$/.test(bodyText) || bodyText.length === 0) {
-      throw new ArtifactError(`field ${name} integer malformed`);
+    try {
+      return parseCanonicalInt(text);
+    } catch (e) {
+      throw new ArtifactError(`field ${name}: ${(e as Error).message}`);
     }
-    if (bodyText.length > 1 && bodyText[0] === "0") {
-      throw new ArtifactError(`field ${name} integer has leading zeros: non-canonical`);
-    }
-    if (text === "-0") {
-      throw new ArtifactError(`field ${name} integer is negative zero: non-canonical`);
-    }
-    const parsed = Number(text);
-    if (Math.abs(parsed) > MAX_SAFE_INT) {
-      throw new ArtifactError(`field ${name} integer outside the cross-language safe range`);
-    }
-    return parsed;
   }
   if (base === "bool") {
     const zero = Buffer.from("0");
@@ -303,10 +381,7 @@ function decodeValue(kind: string, name: string, tag: Buffer, value: Buffer): Ar
     if (count > MAX_COLLECTION_ITEMS) {
       throw new ArtifactError(`field ${name} collection exceeds the maximum item count`);
     }
-    const items = parseItems(bodyBytes);
-    if (items.length !== count) {
-      throw new ArtifactError(`field ${name} collection count mismatch`);
-    }
+    const items = parseItems(bodyBytes, count);
     const out: string[] = [];
     const encoded: Buffer[] = [];
     for (const [itag, ival] of items) {
@@ -380,10 +455,12 @@ export function decodeArtifact(
   }
   const artifactType = strictUtf8(typeVal, "envelope type");
   const verText = verVal.toString("ascii");
-  if (!/^-?\d+$/.test(verText)) {
-    throw new ArtifactError("envelope type or version undecodable");
+  let version: number;
+  try {
+    version = parseCanonicalInt(verText, true);
+  } catch (e) {
+    throw new ArtifactError(`envelope version: ${(e as Error).message}`);
   }
-  const version = Number(verText);
   const schema = registry.get(`${artifactType}\x00${version}`);
   if (schema === undefined) {
     throw new ArtifactError(`unsupported artifact type/version: ${artifactType} v${version}`);
@@ -393,13 +470,10 @@ export function decodeArtifact(
     throw new ArtifactError("artifact body is not a tuple");
   }
   const [bodyBytes, count] = parseCounted(bodyVal);
-  const fields = parseTupleBody(bodyBytes);
-  if (fields.length !== count) {
-    throw new ArtifactError("tuple count does not match its entry count");
+  if (count !== schema.fields.length) {
+    throw new ArtifactError("tuple count does not match the schema field count");
   }
-  if (fields.length !== schema.fields.length) {
-    throw new ArtifactError("body field count does not match schema");
-  }
+  const fields = parseTupleBody(bodyBytes, count);
   const values: Record<string, ArtifactValue> = {};
   for (let i = 0; i < schema.fields.length; i++) {
     const [name, kind] = schema.fields[i];

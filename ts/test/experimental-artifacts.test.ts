@@ -10,9 +10,12 @@ import path from "node:path";
 
 import {
   ArtifactError,
+  MAX_ARTIFACT_BYTES,
+  MAX_COLLECTION_ITEMS,
   decodeArtifact,
   encodeArtifact,
   makeSchema,
+  parseCanonicalInt,
   type ArtifactSchema,
   type ArtifactValue,
 } from "../src/experimental/artifacts";
@@ -180,4 +183,153 @@ test("round-trip both directions across positive and corpus", () => {
     const [schemaOut, back] = decodeArtifact(encoded, REGISTRY);
     assert.ok(encodeArtifact(schemaOut, back).equals(encoded));
   }
+});
+
+/** Hand-framed artifact bytes, mirroring the Python test helper exactly. */
+function frameArtifact(
+  typeName: string,
+  version: number,
+  fields: [string, Buffer, Buffer][],
+): Buffer {
+  const lpOf = (b: Buffer) => Buffer.concat([Buffer.from(String(b.length) + ":"), b]);
+  const body = Buffer.concat(
+    fields.map(([name, tag, val]) =>
+      Buffer.concat([lpOf(Buffer.from(name, "utf8")), lpOf(tag), lpOf(val)]),
+    ),
+  );
+  const tup = Buffer.concat([Buffer.from(String(fields.length) + ":"), body]);
+  const ent = (n: string, tag: string, v: Buffer) =>
+    Buffer.concat([lpOf(Buffer.from(n)), lpOf(Buffer.from(tag)), lpOf(v)]);
+  return Buffer.concat([
+    ent("format", "s", Buffer.from("MMF-EXP-ARTIFACT-v1")),
+    ent("artifact_type", "s", Buffer.from(typeName)),
+    ent("artifact_version", "i", Buffer.from(String(version))),
+    ent("body", "t", tup),
+  ]);
+}
+
+test("collection exactly at the maximum accepted, one beyond rejected", () => {
+  const s = makeSchema("capped", 1, [["roles", "strings"]]);
+  const atMax = {
+    roles: Array.from({ length: MAX_COLLECTION_ITEMS }, (_, i) => "r" + String(i).padStart(4, "0")),
+  };
+  const enc = encodeArtifact(s, atMax);
+  const [, back] = decodeArtifact(enc, new Map([["capped\x001", s]]));
+  assert.deepEqual(back, atMax);
+  const beyond = { roles: [...atMax.roles, "extra"] };
+  assert.throws(() => encodeArtifact(s, beyond), ArtifactError);
+});
+
+test("oversized individual string and bytes fields rejected before encoding", () => {
+  const ss = makeSchema("bigstr", 1, [["note", "string"]]);
+  assert.throws(
+    () => encodeArtifact(ss, { note: "x".repeat(MAX_ARTIFACT_BYTES + 1) }),
+    ArtifactError,
+  );
+  const sb = makeSchema("bigbin", 1, [["blob", "bytes"]]);
+  assert.throws(
+    () => encodeArtifact(sb, { blob: Buffer.alloc(MAX_ARTIFACT_BYTES + 1) }),
+    ArtifactError,
+  );
+});
+
+test("individually valid fields combining past the budget reject incrementally", () => {
+  const s = makeSchema("combo", 1, [["a", "string"], ["b", "string"], ["c", "string"]]);
+  const third = Math.floor(MAX_ARTIFACT_BYTES / 3);
+  assert.throws(
+    () => encodeArtifact(s, { a: "x".repeat(third), b: "y".repeat(third), c: "z".repeat(third) }),
+    ArtifactError,
+  );
+});
+
+test("artifact integer of five thousand digits rejects unconverted", () => {
+  const s = makeSchema("bigint", 1, [["n", "int"]]);
+  const env = frameArtifact("bigint", 1, [["n", Buffer.from("i"), Buffer.from("9".repeat(5000))]]);
+  assert.throws(() => decodeArtifact(env, new Map([["bigint\x001", s]])), ArtifactError);
+});
+
+test("parseCanonicalInt bounds digits before conversion and matches python decisions", () => {
+  assert.equal(parseCanonicalInt("42"), 42);
+  assert.equal(parseCanonicalInt("-42"), -42);
+  assert.throws(() => parseCanonicalInt("9".repeat(700)), ArtifactError);
+  assert.throws(() => parseCanonicalInt(String(2 ** 53)), ArtifactError);
+  assert.equal(parseCanonicalInt(String(2 ** 53 - 1)), 2 ** 53 - 1);
+  assert.throws(() => parseCanonicalInt("007"), ArtifactError);
+  assert.throws(() => parseCanonicalInt("-0"), ArtifactError);
+  assert.throws(() => parseCanonicalInt(""), ArtifactError);
+  assert.throws(() => parseCanonicalInt("0", true), ArtifactError);
+  assert.equal(parseCanonicalInt("1", true), 1);
+});
+
+test("unsafe schema versions rejected at construction", () => {
+  assert.throws(() => makeSchema("vertest", 2 ** 53, [["n", "int"]]));
+  assert.throws(() => makeSchema("vertest", 2 ** 53 + 1000000, [["n", "int"]]));
+  const ok = makeSchema("vertest", 2 ** 53 - 1, [["n", "int"]]);
+  assert.equal(ok.version, 2 ** 53 - 1);
+});
+
+test("collection supplied as string, object or buffer rejects at runtime", () => {
+  const s = makeSchema("colltest", 1, [["roles", "strings"]]);
+  assert.throws(() => encodeArtifact(s, { roles: "ab" as unknown as ArtifactValue }), TypeError);
+  assert.throws(
+    () => encodeArtifact(s, { roles: { a: 1 } as unknown as ArtifactValue }),
+    TypeError,
+  );
+  assert.throws(
+    () => encodeArtifact(s, { roles: Buffer.from("ab") as unknown as ArtifactValue }),
+    TypeError,
+  );
+});
+
+test("collection declaring one item carrying more rejects", () => {
+  const s = makeSchema("collx", 1, [["roles", "strings"]]);
+  const item = Buffer.from("1:s4:role");
+  const coll = Buffer.concat([Buffer.from("1:"), item, item]);
+  const env = frameArtifact("collx", 1, [["roles", Buffer.from("l"), coll]]);
+  assert.throws(() => decodeArtifact(env, new Map([["collx\x001", s]])), ArtifactError);
+});
+
+test("body declaring field count inconsistent with schema rejects", () => {
+  const s = makeSchema("twofield", 1, [["a", "string"], ["b", "string"]]);
+  const env = frameArtifact("twofield", 1, [["a", Buffer.from("s"), Buffer.from("x")]]);
+  assert.throws(() => decodeArtifact(env, new Map([["twofield\x001", s]])), ArtifactError);
+});
+
+test("artifact exactly at maximum size accepted, one byte beyond rejected", () => {
+  const s = makeSchema("maxsz", 1, [["pad", "bytes"]]);
+  const trySize = (n: number): number | null => {
+    try {
+      return encodeArtifact(s, { pad: Buffer.alloc(n) }).length;
+    } catch {
+      return null;
+    }
+  };
+  let lo = 0;
+  let hi = MAX_ARTIFACT_BYTES;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi + 1) / 2);
+    const r = trySize(mid);
+    if (r !== null && r <= MAX_ARTIFACT_BYTES) lo = mid;
+    else hi = mid - 1;
+  }
+  const vals = { pad: Buffer.alloc(lo) };
+  const enc = encodeArtifact(s, vals);
+  assert.equal(enc.length, MAX_ARTIFACT_BYTES);
+  const [, back] = decodeArtifact(enc, new Map([["maxsz\x001", s]]));
+  assert.deepEqual(back, vals);
+  assert.throws(
+    () => decodeArtifact(Buffer.concat([enc, Buffer.from([0])]), new Map([["maxsz\x001", s]])),
+    ArtifactError,
+  );
+  const bigger = trySize(lo + 1);
+  assert.ok(bigger === null || bigger > MAX_ARTIFACT_BYTES);
+});
+
+test("leading unicode BOM preserved byte-exactly", () => {
+  const s = makeSchema("bomt", 1, [["note", "string"]]);
+  const vals = { note: "\ufeffleading-bom" };
+  const enc = encodeArtifact(s, vals);
+  assert.ok(enc.includes(Buffer.from([0xef, 0xbb, 0xbf])));
+  const [, back] = decodeArtifact(enc, new Map([["bomt\x001", s]]));
+  assert.deepEqual(back, vals);
 });
