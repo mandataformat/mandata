@@ -45,6 +45,20 @@ v0.6.0 behavior cannot merge. An intentional change to frozen behavior
 requires re-capture from the published artifacts of a NEW release into a NEW
 baseline directory; this directory is never edited after freezing.
 
+## Scrutiny note for reviewers
+
+The gate is a drift detector, not a proof of execution: in principle a
+runner could be rewritten to emit the frozen output without performing
+the operations. The structural mitigations are that the battery runners
+are small and mirrored, that the full test suite and vector corpus
+independently cover the same behavior, and that capture always comes
+from registry artifacts rather than the tree. The review consequence:
+a PR touching `tools/baseline_run.py`, `tools/baseline_run.js`,
+`tools/baseline_check.py` or anything in this directory warrants the
+same scrutiny as a PR touching the CI workflow itself, and the diff
+should be read with the question "could this make the gate pass without
+the behavior being true" in mind.
+
 ## Independent reproduction
 
 ```
