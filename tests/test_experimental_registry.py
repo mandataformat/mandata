@@ -1236,7 +1236,7 @@ class TestPolicyOwnership:
         sig = inspect.signature(TrustedFreshnessPolicy.assess)
         # no parameter accepts a policy or a limit mapping: nothing can be
         # substituted at decision time
-        for name in sig.parameters.keys():
+        for name in sig.parameters:
             assert name in ("self", "observation", "now_ms", "requirement_class", "identity", "key_version")
         # there is no module-level enforcement function accepting a policy instance
         import mandata.experimental.revocation as rev
