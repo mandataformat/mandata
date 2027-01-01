@@ -75,10 +75,28 @@ jobs:
       - run: cd ts && npm ci && npx tsc
       - run: python tools/differential_money_ci.py --budget-seconds 120
 
+  baseline-guard:
+    # Frozen v0.6.0 regression baseline: the current tree must reproduce the
+    # behavior captured from the published artifacts byte-exactly, read the
+    # v0.5.0 SQLite fixture and recompute the v0.5.0 evidence chain hashes.
+    # Experimental mechanisms must disable into byte-exact v0.6.0 behavior.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "24"
+      - run: pip install -e .
+      - run: cd ts && npm ci && npx tsc
+      - run: python tools/baseline_check.py
+
   verify-complete:
     # Single aggregating check context: branch protection requires this one
     # job, which is green only when every leg of the matrix is green.
     runs-on: ubuntu-latest
-    needs: [test, test-pq, test-ts, dataset-guard, money-differential]
+    needs: [test, test-pq, test-ts, dataset-guard, money-differential, baseline-guard]
     steps:
       - run: echo "all verification legs green"
