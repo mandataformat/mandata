@@ -32,3 +32,41 @@ export {
   verifyPayload,
 } from "./signatures";
 export type { SignParams, VerifyParams, VerifyDecision as SignatureVerifyDecision } from "./signatures";
+export { AuthoritativeStore, StoreError, eventIdFor } from "./store";
+export type { AppliedEvent, TransactResult } from "./store";
+export {
+  REGISTRATION_SCHEMA,
+  EVENT_SCHEMA,
+  ACT_SCHEMA,
+  ACTS,
+  ROLES,
+  CLASS_ROLE_MATRIX,
+} from "./registryschemas";
+export {
+  RegistryError,
+  PURPOSE_CONTROL,
+  PURPOSE_AUTHORIZATION,
+  PURPOSE_CONTINUITY,
+  encodeRegistration,
+  encodeEvent,
+  inspectHints,
+  resolveKeyset,
+  verifyRegisteredSignature,
+  applyRegistrationEvent,
+  initializeGenesis,
+} from "./registry";
+export type { VerifiedBinding } from "./registry";
+export {
+  RevocationError,
+  PURPOSE_REVOCATION,
+  PURPOSE_SELF_REVOCATION,
+  encodeAct,
+  applyAct,
+  observeEffectiveness,
+  assessFreshness,
+  eventStateAt,
+  effectivenessAt,
+  evaluateInTransaction,
+} from "./revocation";
+export type { Observation } from "./revocation";
+export { foldEvents, effectiveness } from "./trustfold";

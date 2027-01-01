@@ -106,7 +106,7 @@ class Harness:
         return apply_act(self.store, act_bytes, proof, self.clock), act_bytes
 
     def setup_revoker(self):
-        r, sk, _ = self.register("revoker-1", "revoker", "principal-class", sk=self.revoker_sk)
+        r, _sk, _ = self.register("revoker-1", "revoker", "principal-class", sk=self.revoker_sk)
         assert r.committed, f"revoker setup: {r.reason}"
 
     def setup_agent(self, identity="agent-7"):
@@ -122,7 +122,7 @@ def h():
 
 class TestCeremonies:
     def test_agent_registration_commits(self, h):
-        sk = h.setup_agent()
+        h.setup_agent()
         res = resolve_keyset(h.store, DOMAIN, "agent-7", 1)
         assert res.found and res.registration.role == "agent-presentation"
 
@@ -203,11 +203,8 @@ class TestCeremonies:
         assert not r.committed and r.reason in ("class_role_violation", "role_mutation")
 
     def test_idempotent_redelivery(self, h):
-        sk = h.setup_agent()
-        reg = h.registration("agent-r", "agent-presentation", "agent-class", SigningKey.generate())
-        ev = h.event("first-registration", "ev-redeliver", reg)
+        h.setup_agent()
         skr = SigningKey.generate()
-        # rebuild with matching control key
         reg2 = h.registration("agent-r", "agent-presentation", "agent-class", skr)
         ev2 = h.event("first-registration", "ev-redeliver", reg2)
         control = h.sign(skr, PURPOSE_CONTROL, ev2, "agent-r", 1)
