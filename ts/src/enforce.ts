@@ -18,6 +18,14 @@ import { LifecycleError } from "./errors";
 import { destinationCommitment, EvidenceLog } from "./evidence";
 import { Decision, isFiniteNumber, Mandate } from "./models";
 import { isMinorAmount, MAX_AMOUNT } from "./money";
+import {
+  artifactDigestFor,
+  instructionFromJson,
+  instructionJson,
+  RevalidationInstruction,
+  revalidationIdFor,
+  verifyRevalidationSignature,
+} from "./revalidation";
 import type { RevocationRegistry } from "./revocation";
 import {
   AUTHORIZED,
@@ -200,7 +208,7 @@ export function enforce(
     [allowed, check, detail, effAmount, effCap] = evaluate(
       mandate, chain, payee, amount, currency, at,
       opts.store, opts.registry, opts.credential, opts.principalKey,
-      opts.merchantCategory ?? null, opts.merchantGeo ?? null, ledger,
+      opts.merchantCategory ?? null, opts.merchantGeo ?? null, ledger, log,
       opts.actionKind ?? null, opts.destinationNamespace ?? null, opts.destinationAccount ?? null,
     );
     event = "DECISION";
@@ -317,6 +325,7 @@ function evaluate(
   merchantCategory: string | null,
   merchantGeo: string | null,
   ledger: StateStore,
+  log: EvidenceLog | undefined,
   actionKind: string | null = null,
   destinationNamespace: string | null = null,
   destinationAccount: string | null = null,
@@ -358,10 +367,19 @@ function evaluate(
     if (node.isExpired(at)) return [false, "EXPIRED", `${label(node, mandate)} expired`, amount, null];
   }
 
+  // Renewal state is recovered from the authenticated evidence chain, not
+  // process memory: after a restart the in-memory flag is gone, and a
+  // mandate renewed before the restart must keep the benefit of that
+  // renewal — while forged evidence raises rather than granting it.
+  const recovered = log !== undefined && key !== undefined ? recoveredSignals(chain, log, key) : new Map<string, number>();
+
   for (const node of chain) {
     const interval = node.bounds.revalidateAfterDays;
     if (interval !== null) {
-      const signal = node.revalidatedAt ?? node.issuedAt;
+      const signal = Math.max(
+        node.revalidatedAt ?? node.issuedAt,
+        recovered.get(node.mandateId) ?? 0.0,
+      );
       if (at > signal + interval * 86400) {
         return [
           false,
@@ -557,7 +575,10 @@ function evaluate(
   let effConfirmAbove = b.confirmAbove;
   let decayPeriods = 0;
   if (b.decayHalflifeDays !== null && b.confirmAbove !== null) {
-    const signal = mandate.revalidatedAt ?? mandate.issuedAt;
+    const signal = Math.max(
+      mandate.revalidatedAt ?? mandate.issuedAt,
+      recovered.get(mandate.mandateId) ?? 0.0,
+    );
     decayPeriods = Math.max(
       0,
       Math.floor((at - signal) / (b.decayHalflifeDays * 86400)),
@@ -668,6 +689,10 @@ export interface LifecycleOptions {
   at?: number;
   clock?: () => number;
   registry?: RevocationRegistry;
+  /** Verifier-pinned principal key (hex): enables revalidation-signal
+   * recovery from the authenticated evidence chain at the dispatch
+   * boundary, exactly as at decision time. */
+  principalKey?: string;
   /** Dispatch-time scope context: must equal the context the decision was
    * recorded under, exactly like the payee binding (request identity). */
   merchantCategory?: string | null;
@@ -815,11 +840,16 @@ export function claim(
       }
     }
     if (err === null) {
+      const recovered = opts.principalKey
+        ? recoveredSignals(chain, log, opts.principalKey)
+        : new Map<string, number>();
       for (const node of chain) {
         const interval = node.bounds.revalidateAfterDays;
         if (
           interval !== null &&
-          at > (node.revalidatedAt ?? node.issuedAt) + interval * 86400
+          at >
+            Math.max(node.revalidatedAt ?? node.issuedAt, recovered.get(node.mandateId) ?? 0.0) +
+              interval * 86400
         ) {
           err = `${label(node, mandate)} requires revalidation — cannot dispatch`;
           cause = "REVALIDATION";
@@ -1234,19 +1264,109 @@ function confirmTransition(
 }
 
 /**
- * Record a fresh principal signal on a mandate (MMF revalidation draft).
+ * Reconstruct and fully authenticate the signed instruction embedded in a
+ * REVALIDATED evidence record. The existence of the artifact commitment is
+ * not the verification of it: the embedded artifact must match the record's
+ * hashed reference and artifactDigest, and its signature must verify against
+ * the verifier-pinned principal key, before anything it says may influence an
+ * authority decision. Throws LifecycleError on any failure —
+ * unauthenticatable evidence is never silently treated as absent, because
+ * the rewind protection would then silently depend on the attacker not
+ * corrupting the store.
+ */
+function authenticateEvidenceArtifact(
+  rec: { detail: string; reference: string; mandateId: string; artifactDigest?: string },
+  key: string,
+): RevalidationInstruction {
+  const instr = instructionFromJson(rec.detail);
+  if (instr === null) {
+    throw new LifecycleError("unauthenticatable revalidation evidence: unparseable artifact");
+  }
+  if (
+    instr.revalidationId !==
+      revalidationIdFor(instr.mandateId, instr.principal, instr.revalidatedAt, instr.instructionExpiresAt) ||
+    rec.reference !== instr.revalidationId
+  ) {
+    throw new LifecycleError("unauthenticatable revalidation evidence: id commitment mismatch");
+  }
+  if (instr.mandateId !== rec.mandateId) {
+    throw new LifecycleError(
+      "unauthenticatable revalidation evidence: instruction is for a " +
+        "different mandate than the record carrying it",
+    );
+  }
+  if (artifactDigestFor(instr) !== (rec.artifactDigest ?? "")) {
+    throw new LifecycleError("unauthenticatable revalidation evidence: artifact commitment mismatch");
+  }
+  if (!verifyRevalidationSignature(instr, key)) {
+    throw new LifecycleError("unauthenticatable revalidation evidence: invalid signature");
+  }
+  return instr;
+}
+
+/**
+ * Newest authenticated principal signal per mandate in the authority chain
+ * being evaluated, from the evidence chain — the durable part of
+ * revalidation state. Records for mandates outside the chain are not theirs
+ * to judge: a shared log holds many principals' evidence, and authenticating
+ * a stranger's valid record against this key would reject genuine evidence
+ * and break isolation. Empty when no key is pinned, because no signed
+ * revalidation could ever have been applied.
+ */
+function recoveredSignals(
+  chain: Mandate[],
+  log: EvidenceLog,
+  key: string,
+): Map<string, number> {
+  const signals = new Map<string, number>();
+  if (!key) return signals;
+  const principals = new Map(chain.map((node) => [node.mandateId, node.principal]));
+  for (const rec of log.records) {
+    if (rec.event !== "REVALIDATED" || !principals.has(rec.mandateId)) continue;
+    const instr = authenticateEvidenceArtifact(rec, key);
+    if (instr.principal !== principals.get(rec.mandateId)) {
+      throw new LifecycleError(
+        "unauthenticatable revalidation evidence: instruction is from " +
+          "a different principal than the mandate it renews",
+      );
+    }
+    signals.set(
+      rec.mandateId,
+      Math.max(signals.get(rec.mandateId) ?? 0.0, instr.revalidatedAt),
+    );
+  }
+  return signals;
+}
+
+/**
+ * Apply a principal-signed revalidation instruction (draft §2.3.1).
  *
- * A mandate whose bounds set `revalidateAfterDays` stops authorizing —
- * and stops dispatching pending claims — once its last signal ages past
- * the interval; `decayHalflifeDays` shares the same clock. `revalidate()`
- * renews the signal and writes the REVALIDATED record that makes the
- * renewal auditable. The signal is mandate-local state like `revoked`:
- * persistence across restarts comes from the evidence chain, not the flag.
+ * Revalidation extends effective spending authority, so the renewal is an
+ * artifact signed by the principal, not a bare call. Seven checks run in the
+ * spec'd order; any failure raises `LifecycleError` with the stable reason
+ * string the draft names, and nothing is recorded — a rejected revalidation
+ * leaves no evidence because it changed no state.
+ *
+ * The signal is mandate-local state like `revoked`: persistence across
+ * restarts comes from the evidence chain, not the flag.
+ *
+ * Atomicity note: the Python gate serializes the state-dependent checks,
+ * the evidence append and the state update under the mandate lock because
+ * threads can preempt between them. Every statement of this function is
+ * synchronous JavaScript, so no other gate operation can interleave within
+ * it — the linearisation the lock provides is structural here.
  */
 export function revalidate(
   mandate: Mandate,
-  opts: { evidenceLog?: EvidenceLog; at?: number; clock?: () => number } = {},
+  instruction: RevalidationInstruction | null = null,
+  opts: {
+    expectedPublicKey?: string;
+    evidenceLog?: EvidenceLog;
+    at?: number;
+    clock?: () => number;
+  } = {},
 ): void {
+  const at = opts.at ?? (opts.clock ?? now)();
   if (
     mandate.bounds.revalidateAfterDays === null &&
     mandate.bounds.decayHalflifeDays === null
@@ -1256,18 +1376,109 @@ export function revalidate(
         "revalidate_after_days nor decay_halflife_days",
     );
   }
-  // Revalidation extends effective spending authority, so renewal must be
-  // an artifact signed by the principal, never a bare call: an
-  // unauthenticated renewal lets any holder of the mandate reference reset
-  // the revalidation clock and bypass the interval. Signed revalidation
-  // instructions are a Python-only draft capability in this release, so
-  // TypeScript fails closed: a mandate past its interval halts rather than
-  // renewing without authentication. Parity is tracked as a follow-up.
-  throw new LifecycleError(
-    "revalidation requires a principal-signed instruction, which is not " +
-      "implemented in the TypeScript gate in this release (Python-only draft " +
-      "capability); unsigned renewal is never permitted",
-  );
+  if (instruction === null) {
+    throw new LifecycleError(
+      "revalidation requires a principal-signed instruction (draft 2.3.1)",
+    );
+  }
+  const expectedPublicKey = opts.expectedPublicKey ?? "";
+
+  // 1. mandate live
+  if (mandate.revoked) throw new LifecycleError("mandate revoked");
+  if (at > mandate.expiresAt) {
+    throw new LifecycleError("mandate expired");
+  }
+  // 2. signature, against the verifier-pinned key only
+  if (!verifyRevalidationSignature(instruction, expectedPublicKey)) {
+    throw new LifecycleError("invalid revalidation signature");
+  }
+  // 3. binding — to this mandate, to this principal, and internally: the
+  // content-addressed id must be the digest of the content it names, or the
+  // evidence chain would commit to an identifier that says nothing about what
+  // was authorised.
+  if (instruction.mandateId !== mandate.mandateId) {
+    throw new LifecycleError("instruction is for a different mandate");
+  }
+  if (instruction.principal !== mandate.principal) {
+    throw new LifecycleError("instruction is from a different principal");
+  }
+  if (
+    instruction.revalidationId !==
+    revalidationIdFor(
+      instruction.mandateId,
+      instruction.principal,
+      instruction.revalidatedAt,
+      instruction.instructionExpiresAt,
+    )
+  ) {
+    throw new LifecycleError("revalidation id does not match instruction content");
+  }
+  // 4. no post-dating
+  if (instruction.revalidatedAt > at) {
+    throw new LifecycleError("revalidation post-dated");
+  }
+  // 5. freshness
+  if (at > instruction.instructionExpiresAt) {
+    throw new LifecycleError("revalidation instruction expired");
+  }
+  // One scan serves both state-dependent checks: the evidence chain is the
+  // replay registry AND the durable record of past signals. The in-memory
+  // revalidatedAt flag does not survive a restart; the chain does.
+  // Monotonicity is therefore measured against the later of the flag and the
+  // newest signal the chain carries — otherwise an older validly-signed
+  // instruction could rewind the clock across a restart.
+  const log = opts.evidenceLog ?? DEFAULT_LOG;
+  let replayed = false;
+  let chainSignal = 0.0;
+  for (const rec of log.records) {
+    if (rec.event !== "REVALIDATED" || rec.mandateId !== mandate.mandateId) continue;
+    if (rec.reference === instruction.revalidationId) {
+      replayed = true;
+      continue;
+    }
+    // Every other record's timestamp counts only after the embedded
+    // instruction is authenticated against its commitments and the pinned
+    // key — corruption raises rather than silently vanishing.
+    const instr = authenticateEvidenceArtifact(rec, expectedPublicKey);
+    if (instr.principal !== mandate.principal) {
+      throw new LifecycleError(
+        "unauthenticatable revalidation evidence: instruction is " +
+          "from a different principal than the mandate it renews",
+      );
+    }
+    chainSignal = Math.max(chainSignal, instr.revalidatedAt);
+  }
+  // 6. monotonicity
+  const currentSignal = Math.max(mandate.revalidatedAt ?? mandate.issuedAt, chainSignal);
+  if (instruction.revalidatedAt <= currentSignal) {
+    throw new LifecycleError("revalidation not newer than current signal");
+  }
+  // 7. uniqueness — the evidence chain is the replay registry. With
+  // content-addressed ids this fires only on a digest collision (or a
+  // non-conforming signer); exact re-application is already excluded by
+  // monotonicity. It stays as the collision backstop.
+  if (replayed) throw new LifecycleError("revalidation replayed");
+  // Evidence before state: if the append fails, nothing is applied and no
+  // authority is silently extended without its record. The reverse order
+  // could leave the mandate renewed with no evidence of who authorised it —
+  // the exact gap this design exists to close.
+  log.append({
+    mandateId: mandate.mandateId,
+    agent: mandate.agent,
+    payee: "",
+    amount: null,
+    allowed: true,
+    check: "REVALIDATED",
+    timestamp: at,
+    detail: instructionJson(instruction),
+    txId: "",
+    event: "REVALIDATED",
+    currency: "",
+    status: "",
+    reference: instruction.revalidationId,
+    artifactDigest: artifactDigestFor(instruction),
+  });
+  mandate.revalidatedAt = instruction.revalidatedAt;
 }
 
 export interface PostSettlementOptions extends LifecycleOptions {
