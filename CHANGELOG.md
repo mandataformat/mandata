@@ -1,3 +1,11 @@
+## [Unreleased] — maintenance: monetary exactness, TS revalidation parity, differential infrastructure
+
+**TypeScript signed-revalidation parity (#108).** The TypeScript gate now implements principal-signed revalidation instructions with byte-level cross-language conformance against the Python reference, closing the last signed-instruction capability gap between the implementations. Shared vector corpora pin issuance, verification, expiry binding, continuity and the negative cases in both languages.
+
+**Dataset contamination guard (#104).** CI now scans every tracked file for exact third-party benchmark dataset content, dataset file names and bulk study-schema JSONL, with the pinned dataset hash verifying the reference copy itself. The guard reduces accidental dataset contamination; it is not a universal detector of transformed or repackaged third-party data.
+
+**Security documentation.** SECURITY.md now states explicitly what the format does and does not cover regarding agent reporting honesty (#64): enforcement bounds what an agent can do, not what it says happened, and decision records do not independently establish that funds moved.
+
 ## [Unreleased] — exact monetary conversion, strict canonical grammar (#94, #96, #103)
 
 **Intentional compatibility change at the conversion edge.** `to_minor` now
