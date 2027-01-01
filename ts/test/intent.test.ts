@@ -17,13 +17,21 @@ import {
   confirm,
   dispute,
   enforce,
+  privateKeyFromSeedHex,
+  publicKeyHex,
   refund,
   reject,
   revalidate,
   resolveDispute,
   settle,
+  signRevalidation,
   void_,
 } from "../src/index";
+
+// Harness principal key material for signed revalidation instructions
+// (draft 2.3.1), identical to the Python conformance harness.
+const HARNESS_SEED = "01".repeat(32);
+const HARNESS_VK = publicKeyHex(privateKeyFromSeedHex(HARNESS_SEED));
 
 const DRAFT = path.resolve(__dirname, "../../../spec/drafts/vectors");
 const INTENT = JSON.parse(readFileSync(path.join(DRAFT, "intent-core.json"), "utf8")).vectors;
@@ -59,14 +67,6 @@ function buildMandate(spec: any): Mandate {
 const DECISION_KEYS = ["allowed", "check", "status", "replayed"];
 
 for (const v of INTENT) {
-  if ((v.requires ?? []).includes("signed-revalidation")) {
-    // Signed revalidation instructions are a Python-only draft capability
-    // in this release (MMF v0.6): the TypeScript gate fails closed rather
-    // than renewing authority without authentication, so the renewal
-    // vectors do not apply. The skip is explicit, never silent.
-    test.skip(`intent ${v.id}: ${v.desc} [requires signed-revalidation]`, () => {});
-    continue;
-  }
   test(`intent ${v.id}: ${v.desc}`, () => {
     const m = buildMandate(v.mandate);
     const log = new EvidenceLog();
@@ -113,7 +113,21 @@ for (const v of INTENT) {
         } else if ("reject" in step) {
           tx = reject(m, step.reject, { evidenceLog: log, at: step.at });
         } else if ("revalidate" in step) {
-          revalidate(m, { evidenceLog: log, at: step.at });
+          // draft 2.3.1: the harness principal signs an instruction for
+          // this exact step — revalidatedAt and a one-hour freshness window
+          // anchored at the step time, fixed test seed.
+          const instr = signRevalidation(
+            m.mandateId,
+            m.principal,
+            step.at,
+            step.at + 3600.0,
+            HARNESS_SEED,
+          );
+          revalidate(m, instr, {
+            expectedPublicKey: HARNESS_VK,
+            evidenceLog: log,
+            at: step.at,
+          });
         } else if ("refund" in step) {
           tx = refund(m, step.refund.tx_id, step.refund.amount, "", {
             evidenceLog: log, at: step.at,
@@ -149,13 +163,12 @@ for (const v of INTENT) {
 
 test("unsigned revalidation fails closed in TypeScript", () => {
   // Revalidation extends effective spending authority, so renewal must be a
-  // principal-signed artifact. The TypeScript gate has no signed-instruction
-  // support in this release and must never permit an unauthenticated renewal:
-  // the bare path throws rather than resetting the revalidation clock.
+  // principal-signed artifact: the bare path throws rather than resetting
+  // the revalidation clock.
   const m = new Mandate("u", "a", buildBounds({ max_amount: 1000, revalidate_after_days: 7 }), {
     issuedAt: 0,
   });
-  assert.throws(() => revalidate(m, { at: 1000 }), (e: unknown) => {
+  assert.throws(() => revalidate(m, null, { at: 1000 }), (e: unknown) => {
     assert.ok(e instanceof LifecycleError);
     assert.match((e as Error).message, /principal-signed instruction/);
     return true;
