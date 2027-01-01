@@ -120,7 +120,7 @@ def fold_events(events) -> TrustFold:
                 event_type=fields["event_type"],
                 retired=False,
             )
-            if fields["event_type"] == "rotation" and fields["retires_predecessor"]:
+            if fields["event_type"] in ("rotation", "replacement") and fields["retires_predecessor"]:
                 pred_kv = reg_fields["key_version"] - 1
                 pred_key = (reg_fields["identity"], pred_kv)
                 if pred_key in registrations:

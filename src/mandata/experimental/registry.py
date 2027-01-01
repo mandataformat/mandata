@@ -114,6 +114,7 @@ def encode_event(
         raise RegistryError("unknown registration event type")
     if genesis_config_hash is not None and len(genesis_config_hash) != 32:
         raise RegistryError("a genesis config commitment is exactly the sha256 of the configuration excerpt")
+    _validate_retirement_flag(event_type, retires_predecessor)
     return encode_artifact(
         EVENT_SCHEMA,
         {
@@ -125,6 +126,21 @@ def encode_event(
             "genesis_config_hash": genesis_config_hash,
         },
     )
+
+
+def _validate_retirement_flag(event_type: str, retires_predecessor: bool) -> None:
+    """Stage 1 key-overlap policy is deliberately narrow: one keyset
+    supersedes the previous keyset for the role. Rotation and replacement
+    therefore REQUIRE atomic explicit retirement of the predecessor, and
+    first or succession registrations must not carry retirement at all.
+    Overlapping validity may exist as a future independently authorized
+    policy; it is not an unrestricted ceremony option."""
+    if event_type in ("rotation", "replacement") and not retires_predecessor:
+        raise RegistryError(
+            "continuity ceremonies must retire the predecessor atomically: overlapping key authority is not a stage 1 option"
+        )
+    if event_type in ("first-registration", "succession-registration") and retires_predecessor:
+        raise RegistryError("first and succession registrations have no predecessor to retire")
 
 
 def inspect_hints(artifact_bytes: bytes) -> dict:
@@ -292,6 +308,7 @@ def apply_registration_event(
         raise RegistryError("event and registration domains differ: domain binding must be unambiguous")
     if efields["genesis_config_hash"] is not None:
         raise RegistryError("config commitments belong to genesis events only: no other event may carry one")
+    _validate_retirement_flag(efields["event_type"], efields["retires_predecessor"])
 
     def authorize(history) -> str | None:
         fold = fold_events(history)
@@ -364,8 +381,12 @@ def apply_registration_event(
             pred_state = effectiveness(fold, identity, latest, now_ms)
             if pred_state == "revoked":
                 return "continuity_from_revoked_key"
-            if not (pred_reg.valid_from_ms <= now_ms < pred_reg.valid_until_ms):
-                return "continuity_key_outside_validity"
+            # Continuity is an authority-bearing ceremony: the predecessor
+            # must be currently effective, not merely mathematically valid.
+            # Suspended, expired, retired and not-yet-valid predecessors all
+            # refuse; replacement is the recovery ceremony for those cases.
+            if pred_state != "active":
+                return "continuity_predecessor_not_effective"
             pred_fields = {
                 "signature_profile": pred_reg.signature_profile,
                 "ed25519_public_key": pred_reg.ed25519_public_key,

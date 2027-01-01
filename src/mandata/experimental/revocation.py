@@ -201,6 +201,24 @@ def observe_effectiveness(
     )
 
 
+REQUIREMENT_CLASSES = ("presentation", "approval", "dispatch", "attestation")
+
+
+def assess_requirement(observation: Observation, now_ms: int, requirement_class: str, freshness_policy) -> bool:
+    """The authoritative freshness enforcement interface. The freshness
+    limit comes ONLY from the trusted deployment policy mapping, keyed by
+    requirement class. There is deliberately no parameter through which a
+    caller can supply, widen or override the limit: an actor that can
+    loosen its own freshness constraint will. Unknown requirement classes
+    and classes the policy does not cover fail closed."""
+    limit = freshness_policy.get(requirement_class)
+    if limit is None:
+        return False
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 0:
+        raise RevocationError("freshness policy limits must be non-negative integer milliseconds")
+    return assess_freshness(observation, now_ms, limit)
+
+
 def assess_freshness(observation: Observation, now_ms: int, policy_max_age_ms: int) -> bool:
     """Whether an observation is fresh under policy. The policy limit comes
     from trusted deployment configuration or signed policy, passed by the

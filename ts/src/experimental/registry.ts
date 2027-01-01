@@ -76,6 +76,23 @@ export function encodeRegistration(fields: Record<string, unknown>): Buffer {
   return encodeArtifact(REGISTRATION_SCHEMA, fields as never);
 }
 
+export function validateRetirementFlag(eventType: string, retiresPredecessor: boolean): void {
+  // Stage 1 key-overlap policy is deliberately narrow: one keyset supersedes
+  // the previous keyset for the role. Rotation and replacement therefore
+  // REQUIRE atomic explicit retirement of the predecessor, and first or
+  // succession registrations must not carry retirement at all. Overlapping
+  // validity may exist as a future independently authorized policy; it is
+  // not an unrestricted ceremony option.
+  if ((eventType === "rotation" || eventType === "replacement") && !retiresPredecessor) {
+    throw new RegistryError(
+      "continuity ceremonies must retire the predecessor atomically: overlapping key authority is not a stage 1 option",
+    );
+  }
+  if ((eventType === "first-registration" || eventType === "succession-registration") && retiresPredecessor) {
+    throw new RegistryError("first and succession registrations have no predecessor to retire");
+  }
+}
+
 export function encodeEvent(
   trustDomain: string,
   eventType: string,
@@ -90,6 +107,7 @@ export function encodeEvent(
   if (genesisConfigHash !== null && genesisConfigHash.length !== 32) {
     throw new RegistryError("a genesis config commitment is exactly the sha256 of the configuration excerpt");
   }
+  validateRetirementFlag(eventType, retiresPredecessor);
   return encodeArtifact(EVENT_SCHEMA, {
     trust_domain: trustDomain,
     event_type: eventType,
@@ -290,6 +308,7 @@ export function applyRegistrationEvent(
   if (ef.genesis_config_hash !== null) {
     throw new RegistryError("config commitments belong to genesis events only: no other event may carry one");
   }
+  validateRetirementFlag(ef.event_type as string, ef.retires_predecessor as boolean);
   const rfields = rf as unknown as RegFields;
 
   const authorize = (history: readonly import("./store").AppliedEvent[]): string | null => {
@@ -360,9 +379,11 @@ export function applyRegistrationEvent(
       if (predReg === undefined) return "predecessor_violation";
       const predState = effectiveness(fold, identity, latest as number, nowMs);
       if (predState === "revoked") return "continuity_from_revoked_key";
-      if (!(predReg.validFromMs <= nowMs && nowMs < predReg.validUntilMs)) {
-        return "continuity_key_outside_validity";
-      }
+      // Continuity is an authority-bearing ceremony: the predecessor must be
+      // currently effective, not merely mathematically valid. Suspended,
+      // expired, retired and not-yet-valid predecessors all refuse;
+      // replacement is the recovery ceremony for those cases.
+      if (predState !== "active") return "continuity_predecessor_not_effective";
       if (
         !verifyProofAgainstKeyset(predReg, continuityProof, eventBytes, PURPOSE_CONTINUITY, identity, latest as number)
       ) {

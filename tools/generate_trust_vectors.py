@@ -231,7 +231,7 @@ def main() -> None:
         "agent-1", "agent-presentation", "agent-class", key(6),
         kv=3, pred="agent-1:2", rel="rotation",
     )
-    ev = encode_event(DOMAIN, "rotation", "ev-005-badrotation", reg, False)
+    ev = encode_event(DOMAIN, "rotation", "ev-005-badrotation", reg, True)
     control = sign(key(6), PURPOSE_CONTROL, ev, "agent-1", 3)
     regproof = sign(KEYS["registrar"], PURPOSE_AUTHORIZATION, ev, "registrar-1", 1)
     continuity = sign(KEYS["agent_rotated"], PURPOSE_CONTINUITY, ev, "agent-1", 2)

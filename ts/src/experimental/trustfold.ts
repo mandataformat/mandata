@@ -91,7 +91,7 @@ export function foldEvents(events: readonly AppliedEvent[]): TrustFold {
         retired: false,
       };
       registrations.set(key(facts.identity, facts.keyVersion), facts);
-      if (f.event_type === "rotation" && f.retires_predecessor === true) {
+      if ((f.event_type === "rotation" || f.event_type === "replacement") && f.retires_predecessor === true) {
         const predKey = key(facts.identity, facts.keyVersion - 1);
         const pred = registrations.get(predKey);
         if (pred !== undefined) {

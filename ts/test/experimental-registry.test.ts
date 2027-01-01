@@ -19,11 +19,14 @@ import {
 import {
   applyAct,
   assessFreshness,
+  assessRequirement,
   effectivenessAt,
   encodeAct,
   eventStateAt,
   observeEffectiveness,
 } from "../src/experimental/revocation";
+import { encodeArtifact } from "../src/experimental/artifacts";
+import { EVENT_SCHEMA } from "../src/experimental/registryschemas";
 import { PROFILE_ED25519, signPayload } from "../src/experimental/signatures";
 import { privateKeyFromSeedHex, publicKeyHex } from "../src/ed25519";
 
@@ -167,7 +170,9 @@ class Harness {
       vu: opts.vu,
     });
     const eid = `ev-${identity}-${kv}`;
-    const ev = this.event(opts.etype ?? "first-registration", eid, reg, opts.retires ?? false);
+    const etype = opts.etype ?? "first-registration";
+    const retires = opts.retires ?? (etype === "rotation" || etype === "replacement");
+    const ev = this.event(etype, eid, reg, retires);
     const control = this.sign(opts.controlKey ?? sk, PURPOSE_CONTROL, ev, identity, kv);
     const regproof = this.sign(
       opts.registrarKey ?? this.registrarSk,
@@ -636,5 +641,180 @@ describe("genesis config commitment", () => {
     const regproof = h.sign(h.registrarSk, PURPOSE_AUTHORIZATION, ev, "registrar-1", 1);
     h.tick(1);
     assert.throws(() => applyRegistrationEvent(h.store, ev, control, regproof, null, h.clock));
+  });
+});
+
+describe("correction A: rotation requires an effective predecessor", () => {
+  test("suspended predecessor cannot establish continuity", () => {
+    const h = new Harness();
+    h.setupAgent();
+    h.setupRevoker();
+    const { r } = h.act("identity-suspension", "agent-7", h.revokerSk, "revoker-1", 1);
+    assert.equal(r.committed, true);
+    const sk2 = h.newKey();
+    const { r: r2 } = h.register("agent-7", "agent-presentation", "agent-class", {
+      sk: sk2,
+      kv: 2,
+      pred: "agent-7:1",
+      rel: "rotation",
+      etype: "rotation",
+      continuityKey: h.keys.get("agent-7"),
+    });
+    assert.equal(r2.committed, false);
+    assert.equal(r2.reason, "continuity_predecessor_not_effective");
+  });
+
+  test("expired predecessor cannot establish continuity", () => {
+    const h = new Harness();
+    const sk1 = h.newKey();
+    const { r } = h.register("agent-exp", "agent-presentation", "agent-class", {
+      sk: sk1,
+      vf: NOW,
+      vu: NOW + 5000,
+    });
+    assert.equal(r.committed, true);
+    h.clock = NOW + 6000;
+    const { r: r2 } = h.register("agent-exp", "agent-presentation", "agent-class", {
+      sk: h.newKey(),
+      kv: 2,
+      pred: "agent-exp:1",
+      rel: "rotation",
+      etype: "rotation",
+      continuityKey: sk1,
+      vf: NOW + 6000,
+      vu: NOW + 6000 + WINDOW,
+    });
+    assert.equal(r2.committed, false);
+    assert.equal(r2.reason, "continuity_predecessor_not_effective");
+  });
+
+  test("replacement during suspension leaves suspension intact", () => {
+    const h = new Harness();
+    h.setupAgent();
+    h.setupRevoker();
+    h.act("identity-suspension", "agent-7", h.revokerSk, "revoker-1", 1);
+    const { r } = h.register("agent-7", "agent-presentation", "agent-class", {
+      sk: h.newKey(),
+      kv: 2,
+      pred: "agent-7:1",
+      rel: "replacement",
+      etype: "replacement",
+      continuityKey: null,
+    });
+    assert.equal(r.committed, true, `replacement must remain available during suspension: ${r.reason}`);
+    assert.equal(effectivenessAt(h.store, "agent-7", 2, h.store.headPosition(), h.clock), "suspended");
+    h.act("reinstatement", "agent-7", h.revokerSk, "revoker-1", 1);
+    assert.equal(effectivenessAt(h.store, "agent-7", 1, h.store.headPosition(), h.clock), "retired");
+    assert.equal(effectivenessAt(h.store, "agent-7", 2, h.store.headPosition(), h.clock), "active");
+  });
+});
+
+describe("correction B: atomic mandatory retirement", () => {
+  test("rotation without retirement is unrepresentable", () => {
+    const h = new Harness();
+    const reg = h.registration("agent-7", "agent-presentation", "agent-class", h.newKey(), {
+      kv: 2,
+      pred: "agent-7:1",
+      rel: "rotation",
+    });
+    assert.throws(() => encodeEvent(DOMAIN, "rotation", "ev-x", reg, false));
+  });
+
+  test("raw rotation without retirement refused at application", () => {
+    const h = new Harness();
+    h.setupAgent();
+    const sk2 = h.newKey();
+    const reg = h.registration("agent-7", "agent-presentation", "agent-class", sk2, {
+      kv: 2,
+      pred: "agent-7:1",
+      rel: "rotation",
+    });
+    const ev = encodeArtifact(EVENT_SCHEMA, {
+      trust_domain: DOMAIN,
+      event_type: "rotation",
+      event_id: "ev-raw-overlap",
+      registration: reg,
+      retires_predecessor: false,
+      genesis_config_hash: null,
+    } as never);
+    const control = h.sign(sk2, PURPOSE_CONTROL, ev, "agent-7", 2);
+    const regproof = h.sign(h.registrarSk, PURPOSE_AUTHORIZATION, ev, "registrar-1", 1);
+    const cont = h.sign(h.keys.get("agent-7") as ReturnType<typeof freshKey>, PURPOSE_CONTINUITY, ev, "agent-7", 1);
+    h.tick(1);
+    assert.throws(() => applyRegistrationEvent(h.store, ev, control, regproof, cont, h.clock));
+  });
+
+  test("first registration must not carry retirement", () => {
+    const h = new Harness();
+    const reg = h.registration("agent-fr", "agent-presentation", "agent-class", h.newKey());
+    assert.throws(() => encodeEvent(DOMAIN, "first-registration", "ev-x2", reg, true));
+  });
+
+  test("rotation with atomic retirement commits", () => {
+    const h = new Harness();
+    h.setupAgent();
+    const { r } = h.register("agent-7", "agent-presentation", "agent-class", {
+      sk: h.newKey(),
+      kv: 2,
+      pred: "agent-7:1",
+      rel: "rotation",
+      etype: "rotation",
+      continuityKey: h.keys.get("agent-7"),
+    });
+    assert.equal(r.committed, true);
+    assert.equal(effectivenessAt(h.store, "agent-7", 1, h.store.headPosition(), h.clock), "retired");
+    assert.equal(effectivenessAt(h.store, "agent-7", 2, h.store.headPosition(), h.clock), "active");
+  });
+});
+
+describe("correction C: trusted freshness policy", () => {
+  const POLICY: Readonly<Record<string, number>> = {
+    presentation: 1000,
+    approval: 500,
+    dispatch: 250,
+    attestation: 5000,
+  };
+
+  test("enforcement uses policy not caller input", () => {
+    const h = new Harness();
+    h.setupAgent();
+    const obs = observeEffectiveness(h.store, "agent-7", 1, h.clock);
+    const t = h.clock + 800;
+    assert.equal(assessRequirement(obs, t, "presentation", POLICY), true);
+    assert.equal(assessRequirement(obs, t, "dispatch", POLICY), false);
+  });
+
+  test("stale state cannot be laundered through caller generosity", () => {
+    const h = new Harness();
+    h.setupAgent();
+    const obs = observeEffectiveness(h.store, "agent-7", 1, h.clock);
+    assert.equal(assessRequirement(obs, h.clock + 4000, "approval", POLICY), false);
+    assert.equal(assessRequirement(obs, h.clock + 6000, "attestation", POLICY), false);
+  });
+
+  test("unknown or uncovered requirement class fails closed", () => {
+    const h = new Harness();
+    h.setupAgent();
+    const obs = observeEffectiveness(h.store, "agent-7", 1, h.clock);
+    assert.equal(assessRequirement(obs, h.clock, "executive-override", POLICY), false);
+    assert.equal(assessRequirement(obs, h.clock, "presentation", {}), false);
+  });
+});
+
+describe("idempotent act redelivery", () => {
+  test("redelivered suspension is idempotent not invalid", () => {
+    const h = new Harness();
+    h.setupAgent();
+    h.setupRevoker();
+    const { r: r1, actBytes } = h.act("identity-suspension", "agent-7", h.revokerSk, "revoker-1", 1);
+    assert.equal(r1.committed, true);
+    const { r: r2 } = h.act("identity-suspension", "agent-7", h.revokerSk, "revoker-1", 1);
+    assert.equal(r2.committed, false);
+    assert.equal(r2.reason, "invalid_transition");
+    const proof = h.sign(h.revokerSk, "revocation-act", actBytes, "revoker-1", 1);
+    h.tick(1);
+    const r3 = applyAct(h.store, actBytes, proof, h.clock);
+    assert.equal(r3.committed, true);
+    assert.equal(r3.reason, "idempotent_redelivery");
   });
 });

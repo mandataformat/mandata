@@ -153,6 +153,28 @@ export function observeEffectiveness(
   };
 }
 
+export const REQUIREMENT_CLASSES = ["presentation", "approval", "dispatch", "attestation"] as const;
+
+export function assessRequirement(
+  observation: Observation,
+  nowMs: number,
+  requirementClass: string,
+  freshnessPolicy: Readonly<Record<string, number>>,
+): boolean {
+  // The authoritative freshness enforcement interface. The freshness limit
+  // comes ONLY from the trusted deployment policy mapping, keyed by
+  // requirement class. There is deliberately no parameter through which a
+  // caller can supply, widen or override the limit: an actor that can loosen
+  // its own freshness constraint will. Unknown requirement classes and
+  // classes the policy does not cover fail closed.
+  const limit = freshnessPolicy[requirementClass];
+  if (limit === undefined || limit === null) return false;
+  if (!Number.isInteger(limit) || limit < 0) {
+    throw new RevocationError("freshness policy limits must be non-negative integer milliseconds");
+  }
+  return assessFreshness(observation, nowMs, limit);
+}
+
 export function assessFreshness(observation: Observation, nowMs: number, policyMaxAgeMs: number): boolean {
   if (policyMaxAgeMs < 0) {
     throw new RevocationError("freshness policy must be non-negative");

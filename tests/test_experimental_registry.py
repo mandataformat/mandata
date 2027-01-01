@@ -26,6 +26,7 @@ from mandata.experimental.registry import (
 from mandata.experimental.revocation import (
     apply_act,
     assess_freshness,
+    assess_requirement,
     effectiveness_at,
     encode_act,
     event_state_at,
@@ -85,12 +86,14 @@ class Harness:
         self.keys["registrar-1"] = self.registrar_sk
 
     def register(self, identity, role, klass, sk=None, kv=1, pred="", rel="none",
-                 etype="first-registration", continuity_key=None, retires=False, vf=None, vu=None,
+                 etype="first-registration", continuity_key=None, retires=None, vf=None, vu=None,
                  registrar_key=None, control_key=None, registrar_kv=1, registrar_identity="registrar-1"):
         sk = sk or SigningKey.generate()
         self.keys[identity] = sk
         reg = self.registration(identity, role, klass, sk, kv=kv, pred=pred, rel=rel, vf=vf, vu=vu)
         eid = f"ev-{identity}-{kv}"
+        if retires is None:
+            retires = etype in ("rotation", "replacement")
         ev = self.event(etype, eid, reg, retires)
         control = self.sign(control_key or sk, PURPOSE_CONTROL, ev, identity, kv)
         regproof = self.sign(registrar_key or self.registrar_sk, PURPOSE_AUTHORIZATION, ev, registrar_identity, registrar_kv)
@@ -537,3 +540,166 @@ class TestGenesisConfigCommitment:
         env.tick(1)
         with pytest.raises(RegistryError):
             apply_registration_event(env.store, ev, control, regproof, None, env.clock)
+
+
+class TestCorrectionAEffectiveContinuity:
+    """Rotation continuity requires a currently effective predecessor:
+    suspended, expired, retired or revoked predecessors all refuse, because
+    a mathematically valid signature does not establish current authority
+    to participate in an authority-bearing ceremony."""
+
+    def test_suspended_predecessor_cannot_establish_continuity(self, h):
+        h.setup_agent()
+        h.setup_revoker()
+        r, _ = h.act("identity-suspension", "agent-7", h.revoker_sk, "revoker-1", 1)
+        assert r.committed
+        sk2 = SigningKey.generate()
+        r, _, _ = h.register("agent-7", "agent-presentation", "agent-class", sk=sk2, kv=2,
+                             pred="agent-7:1", rel="rotation", etype="rotation", continuity_key=h.keys["agent-7"])
+        assert not r.committed and r.reason == "continuity_predecessor_not_effective"
+
+    def test_expired_predecessor_cannot_establish_continuity(self, h):
+        sk1 = SigningKey.generate()
+        r, _, _ = h.register("agent-exp", "agent-presentation", "agent-class", sk=sk1,
+                             vf=NOW, vu=NOW + 5000)
+        assert r.committed
+        h.clock = NOW + 6000  # past expiry of version 1
+        sk2 = SigningKey.generate()
+        r, _, _ = h.register("agent-exp", "agent-presentation", "agent-class", sk=sk2, kv=2,
+                             pred="agent-exp:1", rel="rotation", etype="rotation", continuity_key=sk1,
+                             vf=NOW + 6000, vu=NOW + 6000 + WINDOW)
+        assert not r.committed and r.reason == "continuity_predecessor_not_effective"
+
+    def test_replacement_during_suspension_leaves_suspension_intact(self, h):
+        """Replacement is the recovery ceremony when continuity is impossible.
+        It requires no continuity proof, but identity-level suspension is
+        unconditional: the replacement keyset inherits it exactly."""
+        h.setup_agent()
+        h.setup_revoker()
+        r, _ = h.act("identity-suspension", "agent-7", h.revoker_sk, "revoker-1", 1)
+        assert r.committed
+        sk2 = SigningKey.generate()
+        r, _, _ = h.register("agent-7", "agent-presentation", "agent-class", sk=sk2, kv=2,
+                             pred="agent-7:1", rel="replacement", etype="replacement", continuity_key=None)
+        assert r.committed, f"replacement must remain available during suspension: {r.reason}"
+        assert effectiveness_at(h.store, "agent-7", 2, h.store.head_position(), h.clock) == "suspended"
+        # and the predecessor is retired atomically by the replacement
+        assert effectiveness_at(h.store, "agent-7", 1, h.store.head_position(), h.clock) == "suspended"
+        h2pos = h.store.head_position()
+        h.tick(1)
+        r, _ = h.act("reinstatement", "agent-7", h.revoker_sk, "revoker-1", 1)
+        assert r.committed
+        # after reinstatement only the replacement is active: v1 is retired
+        assert effectiveness_at(h.store, "agent-7", 1, h.store.head_position(), h.clock) == "retired"
+        assert effectiveness_at(h.store, "agent-7", 2, h.store.head_position(), h.clock) == "active"
+
+
+class TestCorrectionBAtomicRetirement:
+    """Stage 1 key-overlap policy: one keyset supersedes the previous.
+    Continuity ceremonies must retire atomically; overlapping authority is
+    not an unrestricted option."""
+
+    def test_rotation_without_retirement_is_unrepresentable(self, h):
+        sk2 = SigningKey.generate()
+        reg = h.registration("agent-7", "agent-presentation", "agent-class", sk2, kv=2,
+                             pred="agent-7:1", rel="rotation")
+        with pytest.raises(RegistryError):
+            encode_event(DOMAIN, "rotation", "ev-x", reg, False)
+
+    def test_raw_rotation_without_retirement_refused_at_application(self, h):
+        """Defense in depth: even if another implementation encodes it, the
+        application boundary refuses continuity ceremonies without atomic
+        retirement."""
+        from mandata.experimental.artifacts import encode_artifact
+        from mandata.experimental.registryschemas import EVENT_SCHEMA
+
+        h.setup_agent()
+        sk2 = SigningKey.generate()
+        reg = h.registration("agent-7", "agent-presentation", "agent-class", sk2, kv=2,
+                             pred="agent-7:1", rel="rotation")
+        ev = encode_artifact(EVENT_SCHEMA, {
+            "trust_domain": DOMAIN, "event_type": "rotation", "event_id": "ev-raw-overlap",
+            "registration": reg, "retires_predecessor": False, "genesis_config_hash": None,
+        })
+        control = h.sign(sk2, PURPOSE_CONTROL, ev, "agent-7", 2)
+        regproof = h.sign(h.registrar_sk, PURPOSE_AUTHORIZATION, ev, "registrar-1", 1)
+        cont = h.sign(h.keys["agent-7"], PURPOSE_CONTINUITY, ev, "agent-7", 1)
+        h.tick(1)
+        with pytest.raises(RegistryError):
+            apply_registration_event(h.store, ev, control, regproof, cont, h.clock)
+
+    def test_first_registration_must_not_carry_retirement(self, h):
+        sk = SigningKey.generate()
+        reg = h.registration("agent-fr", "agent-presentation", "agent-class", sk)
+        with pytest.raises(RegistryError):
+            encode_event(DOMAIN, "first-registration", "ev-x2", reg, True)
+
+    def test_rotation_with_atomic_retirement_commits(self, h):
+        h.setup_agent()
+        sk2 = SigningKey.generate()
+        r, _, _ = h.register("agent-7", "agent-presentation", "agent-class", sk=sk2, kv=2,
+                             pred="agent-7:1", rel="rotation", etype="rotation", continuity_key=h.keys["agent-7"])
+        assert r.committed
+        assert effectiveness_at(h.store, "agent-7", 1, h.store.head_position(), h.clock) == "retired"
+        assert effectiveness_at(h.store, "agent-7", 2, h.store.head_position(), h.clock) == "active"
+
+
+class TestCorrectionCTrustedFreshnessPolicy:
+    """Freshness limits come from trusted deployment policy keyed by
+    requirement class. No caller input can widen them."""
+
+    POLICY = {"presentation": 1000, "approval": 500, "dispatch": 250, "attestation": 5000}
+
+    def test_enforcement_uses_policy_not_caller_input(self, h):
+        h.setup_agent()
+        obs = observe_effectiveness(h.store, "agent-7", 1, h.clock)
+        # 800ms later: fresh for presentation (limit 1000), stale for dispatch (limit 250)
+        t = h.clock + 800
+        assert assess_requirement(obs, t, "presentation", self.POLICY)
+        assert not assess_requirement(obs, t, "dispatch", self.POLICY)
+
+    def test_stale_state_cannot_be_laundered_through_caller_generosity(self, h):
+        """The regression pin: a caller holding a stale observation has no
+        parameter through which a more generous limit can be supplied. The
+        only inputs are the observation, the time, the class and trusted
+        policy; 4000ms age is stale for approval regardless of caller
+        preference."""
+        h.setup_agent()
+        obs = observe_effectiveness(h.store, "agent-7", 1, h.clock)
+        assert not assess_requirement(obs, h.clock + 4000, "approval", self.POLICY)
+        # and even the most generous class in policy bounds it: 6000ms exceeds attestation
+        assert not assess_requirement(obs, h.clock + 6000, "attestation", self.POLICY)
+
+    def test_unknown_or_uncovered_requirement_class_fails_closed(self, h):
+        h.setup_agent()
+        obs = observe_effectiveness(h.store, "agent-7", 1, h.clock)
+        assert not assess_requirement(obs, h.clock, "executive-override", self.POLICY)
+        assert not assess_requirement(obs, h.clock, "presentation", {})
+
+    def test_week_old_events_still_fresh_when_read_now(self, h):
+        """Freshness measures authoritative observation, not event recency."""
+        h.setup_agent()
+        h.clock += 7 * 24 * 3600 * 1000  # a week passes with no events
+        obs = observe_effectiveness(h.store, "agent-7", 1, h.clock)
+        assert obs.state == "active" or obs.state == "expired"  # depends on window; observation itself is current
+        assert assess_requirement(obs, h.clock, "presentation", self.POLICY)
+
+
+class TestIdempotentActRedelivery:
+    """No-op transitions refuse, but byte-identical redelivery of an
+    already-accepted act remains idempotent: the store's idempotency check
+    precedes transition evaluation, exactly as the contract requires."""
+
+    def test_redelivered_suspension_is_idempotent_not_invalid(self, h):
+        h.setup_agent()
+        h.setup_revoker()
+        r1, act_bytes = h.act("identity-suspension", "agent-7", h.revoker_sk, "revoker-1", 1)
+        assert r1.committed
+        # a NEW suspension act (different act id) refuses as invalid transition
+        r2, _ = h.act("identity-suspension", "agent-7", h.revoker_sk, "revoker-1", 1)
+        assert not r2.committed and r2.reason == "invalid_transition"
+        # byte-identical redelivery of the ORIGINAL act is idempotent
+        proof = h.sign(h.revoker_sk, "revocation-act", act_bytes, "revoker-1", 1)
+        h.tick(1)
+        r3 = apply_act(h.store, act_bytes, proof, h.clock)
+        assert r3.committed and r3.reason == "idempotent_redelivery"
