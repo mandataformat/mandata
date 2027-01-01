@@ -65,7 +65,7 @@ def record_lifecycle(section, label, fn, *args, **kwargs):
         if rec is not None:
             entry["status"] = rec.status
         out["sections"][section].append(entry)
-    except Exception as e:  # noqa: BLE001 — the exception type is the recorded behavior
+    except Exception as e:  # noqa: BLE001 - the exception type is the recorded behavior
         out["sections"][section].append({"op": label, "result": type(e).__name__})
 
 
@@ -80,19 +80,19 @@ MONEY_INPUTS = [
 for raw in MONEY_INPUTS:
     try:
         sec.append({"input": raw, "result": "ok", "minor": to_minor(raw, "USD")})
-    except Exception as e:  # noqa: BLE001 — the exception type is the recorded behavior
+    except Exception as e:  # noqa: BLE001 - the exception type is the recorded behavior
         sec.append({"input": raw, "result": type(e).__name__})
 for bad_type, rep in [(1.5, "float-frac"), (100.0, "float-int"), (True, "bool"), (None, "null"), ([1], "list"), ({"a": 1}, "dict")]:
     try:
         sec.append({"input": rep, "result": "ok", "minor": to_minor(bad_type, "USD")})
-    except Exception as e:  # noqa: BLE001 — the exception type is the recorded behavior
+    except Exception as e:  # noqa: BLE001 - the exception type is the recorded behavior
         sec.append({"input": rep, "result": type(e).__name__})
 sec.append({"input": "int-large", "result": "ok", "minor": to_minor(10**12, "USD")})
 sec.append({"input": "roundtrip", "result": from_minor(4999, "USD")})
 sec.append({"input": "JPY-zero-decimals", "result": "ok", "minor": to_minor("1000", "JPY")})
 try:
     sec.append({"input": "JPY-fractional", "result": "ok", "minor": to_minor("1000.5", "JPY")})
-except Exception as e:  # noqa: BLE001 — the exception type is the recorded behavior
+except Exception as e:  # noqa: BLE001 - the exception type is the recorded behavior
     sec.append({"input": "JPY-fractional", "result": type(e).__name__})
 
 # ------------------------------------------------------------ enforcement ----

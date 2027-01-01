@@ -74,7 +74,7 @@ def check_battery(name, current_json):
 print("== regression baseline gate: v0.6.0 ==")
 
 print("[1/4] python battery parity")
-r = subprocess.run([sys.executable, str(ROOT / "tools" / "baseline_run.py")],  # noqa: PLW1510 — returncode is inspected explicitly below
+r = subprocess.run([sys.executable, str(ROOT / "tools" / "baseline_run.py")],  # noqa: PLW1510 - returncode is inspected explicitly below
                    capture_output=True, text=True, cwd=ROOT)
 if r.returncode != 0:
     failures.append(f"python battery runner crashed:\n{r.stderr[-2000:]}")
@@ -87,7 +87,7 @@ if not (dist / "enforce.js").exists():
     failures.append("ts/dist not built; run npm run build in ts/ first")
 else:
     env = dict(os.environ, BASELINE_TS_DIST=str(dist))
-    r = subprocess.run(["node", str(ROOT / "tools" / "baseline_run.js")],  # noqa: PLW1510 — returncode is inspected explicitly below
+    r = subprocess.run(["node", str(ROOT / "tools" / "baseline_run.js")],  # noqa: PLW1510 - returncode is inspected explicitly below
                        capture_output=True, text=True, env=env, cwd=ROOT)
     if r.returncode != 0:
         failures.append(f"typescript battery runner crashed:\n{r.stderr[-2000:]}")
@@ -116,7 +116,7 @@ try:
         failures.append(f"SQLite fixture states diverge: {bad}")
     else:
         print(f"  v0.5.0 store readable: {len(expected_states)} transactions in recorded states")
-except Exception as e:  # noqa: BLE001 — the exception type is the recorded behavior
+except Exception as e:  # noqa: BLE001 - the exception type is the recorded behavior
     failures.append(f"SQLite fixture unreadable: {type(e).__name__}: {e}")
 
 print("[4/4] historical evidence chain compatibility")

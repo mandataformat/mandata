@@ -42,7 +42,7 @@ INTENTIONAL_DIVERGENCES = {
 
 
 def run(cmd, **kw):
-    r = subprocess.run(cmd, capture_output=True, text=True, **kw)  # noqa: PLW1510 — returncode is inspected explicitly below
+    r = subprocess.run(cmd, capture_output=True, text=True, **kw)  # noqa: PLW1510 - returncode is inspected explicitly below
     if r.returncode != 0:
         print(f"FAILED: {' '.join(str(c) for c in cmd)}\n{r.stdout}\n{r.stderr}", file=sys.stderr)
         sys.exit(1)
@@ -113,7 +113,7 @@ def main():
         dist = proj / "node_modules" / "@mandataformat" / "mandata" / "dist" / "src"
         import os
         env = dict(os.environ, BASELINE_TS_DIST=str(dist))
-        r = subprocess.run(["node", str(ROOT / "tools" / "baseline_run.js")],  # noqa: PLW1510 — returncode is inspected explicitly below
+        r = subprocess.run(["node", str(ROOT / "tools" / "baseline_run.js")],  # noqa: PLW1510 - returncode is inspected explicitly below
                            capture_output=True, text=True, env=env)
         if r.returncode != 0:
             print(f"ts battery failed:\n{r.stderr}", file=sys.stderr)
@@ -145,7 +145,7 @@ def main():
 
     print("== benchmark snapshot (reference only) ==")
     bench = {}
-    r = subprocess.run(  # noqa: PLW1510 — returncode is inspected explicitly below
+    r = subprocess.run(  # noqa: PLW1510 - returncode is inspected explicitly below
         [sys.executable, str(ROOT / "benchmarks" / "enforce_latency.py")],
         capture_output=True, text=True, cwd=ROOT,
     )
