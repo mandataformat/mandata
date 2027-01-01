@@ -83,6 +83,8 @@ jobs:
         with:
           fetch-depth: 0
       - run: python tools/baseline_change_guard.py
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
   baseline-guard:
     # Frozen v0.6.0 regression baseline: the current tree must reproduce the
