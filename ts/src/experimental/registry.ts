@@ -549,25 +549,35 @@ export interface TrustedGenesisConfiguration {
   readonly configBytes: Buffer;
   readonly genesisVerifyKey: Buffer;
   readonly bootstrapProfile: string;
+  readonly trustDomain: string;
 }
 
 export function makeGenesisConfiguration(
   configBytes: Buffer,
   genesisVerifyKey: Buffer,
   bootstrapProfile: string,
+  trustDomain: string,
 ): TrustedGenesisConfiguration {
   // The independently trusted deployment configuration boundary for
-  // bootstrap, validated and copied defensively at construction.
+  // bootstrap, validated and copied defensively at construction. The
+  // domain is part of the boundary because genesis must establish exactly
+  // the deployment's domain: the first committed event pins the store's
+  // domain, and without a configured expectation the artifact itself
+  // would be what determines it, which is backwards.
   if (!Buffer.isBuffer(genesisVerifyKey) || genesisVerifyKey.length !== ED25519_PUBLIC_KEY_BYTES) {
     throw new RegistryError("the genesis verification key must be exactly 32 bytes");
   }
   if (!PROFILES.includes(bootstrapProfile)) {
     throw new RegistryError("bootstrap profile must be one of the closed profile vocabulary");
   }
+  if (typeof trustDomain !== "string" || trustDomain.length === 0) {
+    throw new RegistryError("the genesis configuration must identify the permitted trust domain exactly");
+  }
   return Object.freeze({
     configBytes: Buffer.from(configBytes),
     genesisVerifyKey: Buffer.from(genesisVerifyKey),
     bootstrapProfile,
+    trustDomain,
   });
 }
 
@@ -597,6 +607,12 @@ export function initializeGenesis(
   }
   if (ef.expected_position !== 0) {
     throw new RegistryError("genesis commits against the empty store: expected position must be exactly 0");
+  }
+  if (ef.trust_domain !== genesisConfig.trustDomain) {
+    throw new RegistryError(
+      "genesis event domain is not the deployment's permitted trust domain: the domain is " +
+        "established by trusted configuration, never by the submitted artifact",
+    );
   }
   const commitment = createHash("sha256").update(Buffer.from(genesisConfig.configBytes)).digest();
   const recorded = ef.genesis_config_hash;

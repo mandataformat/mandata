@@ -79,6 +79,7 @@ def test_scenario_replays_byte_exact():
                 config_bytes=b"conformance-config",
                 genesis_verify_key=bytes(KEYS["genesis"].verify_key),
                 bootstrap_profile=PROFILE_ED25519,
+                trust_domain=DOMAIN,
             )
             r = initialize_genesis(store, genesis_config, ev, control, genproof, NOW)
             assert r.committed == step["committed"] and r.reason == step["outcome"]

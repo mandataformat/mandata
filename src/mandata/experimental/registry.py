@@ -522,15 +522,20 @@ def _verify_registrar(fold, registrar_proof, event_bytes, domain, now_ms, subjec
 class TrustedGenesisConfiguration:
     """The independently trusted deployment configuration boundary for
     bootstrap: the configuration excerpt bytes the genesis event must
-    commit to, the genesis verification key fixed by deployment, and the
-    bootstrap signature profile the deployment requires. The three form
-    one boundary because splitting them invites substitution of one
-    element under cover of another. Frozen at construction; the excerpt
-    and key are copied defensively."""
+    commit to, the genesis verification key fixed by deployment, the
+    bootstrap signature profile the deployment requires, and the trust
+    domain the deployment permits. The four form one boundary because
+    splitting them invites substitution of one element under cover of
+    another. The domain is part of the boundary because genesis must
+    establish exactly the deployment's domain: the first committed event
+    pins the store's domain, and without a configured expectation the
+    artifact itself would be what determines it, which is backwards.
+    Frozen at construction; the excerpt and key are copied defensively."""
 
     config_bytes: bytes
     genesis_verify_key: bytes
     bootstrap_profile: str
+    trust_domain: str
 
     def __post_init__(self):
         object.__setattr__(self, "config_bytes", bytes(self.config_bytes))
@@ -539,6 +544,8 @@ class TrustedGenesisConfiguration:
             raise RegistryError("the genesis verification key must be exactly 32 bytes")
         if self.bootstrap_profile not in PROFILES:
             raise RegistryError("bootstrap profile must be one of the closed profile vocabulary")
+        if not isinstance(self.trust_domain, str) or not self.trust_domain:
+            raise RegistryError("the genesis configuration must identify the permitted trust domain exactly")
 
 
 def initialize_genesis(
@@ -571,6 +578,11 @@ def initialize_genesis(
         raise RegistryError("genesis must register a principal-class registrar at key version 1")
     if efields["expected_position"] != 0:
         raise RegistryError("genesis commits against the empty store: expected position must be exactly 0")
+    if efields["trust_domain"] != genesis_config.trust_domain:
+        raise RegistryError(
+            "genesis event domain is not the deployment's permitted trust domain: the domain is "
+            "established by trusted configuration, never by the submitted artifact"
+        )
     commitment = hashlib.sha256(bytes(genesis_config.config_bytes)).digest()
     if efields["genesis_config_hash"] != commitment:
         raise RegistryError(

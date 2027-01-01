@@ -99,7 +99,8 @@ def main() -> None:
     control = sign(KEYS["registrar"], PURPOSE_CONTROL, ev, "registrar-1", 1)
     genproof = sign(KEYS["genesis"], PURPOSE_AUTHORIZATION, ev, "genesis", 1)
     genesis_config = TrustedGenesisConfiguration(
-        config_bytes=CONFIG, genesis_verify_key=bytes(KEYS["genesis"].verify_key), bootstrap_profile=PROFILE_ED25519
+        config_bytes=CONFIG, genesis_verify_key=bytes(KEYS["genesis"].verify_key),
+        bootstrap_profile=PROFILE_ED25519, trust_domain=DOMAIN,
     )
     r = initialize_genesis(store, genesis_config, ev, control, genproof, clock)
     record(

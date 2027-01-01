@@ -116,6 +116,7 @@ class Harness {
       Buffer.from("config"),
       Buffer.from(publicKeyHex(this.genesisSk), "hex"),
       PROFILE_ED25519,
+      DOMAIN,
     );
   }
 
@@ -1280,9 +1281,76 @@ describe("finding 6: domain pinning and evidence retention", () => {
       Buffer.from("config"),
       Buffer.from(publicKeyHex(h.genesisSk), "hex"),
       "ed25519+mldsa87-hybrid-v1",
+      DOMAIN,
     );
     assert.throws(() => initializeGenesis(h.store, hybridConfig, ev, control, genproof, h.clock));
     assert.equal(h.store.headPosition(), 0);
+  });
+});
+
+describe("genesis domain binding", () => {
+  test("genesis refuses an event carrying a different domain", () => {
+    const h = new Harness();
+    h.store = new AuthoritativeStore();
+    h.clock = NOW;
+    h.genesisSk = freshKey(1);
+    h.registrarSk = freshKey(2);
+    h.keys = new Map();
+    // a well-formed genesis event for a domain the deployment does not permit
+    const reg = encodeRegistration({
+      identity: "registrar-1",
+      trust_domain: "other-domain",
+      external_reference: null,
+      identity_class: "principal-class",
+      role: "registrar",
+      signature_profile: PROFILE_ED25519,
+      ed25519_public_key: Buffer.from(publicKeyHex(h.registrarSk), "hex"),
+      mldsa87_public_key: null,
+      custody_claim: "test-custody",
+      key_version: 1,
+      valid_from_ms: NOW,
+      valid_until_ms: NOW + WINDOW,
+      predecessor: "",
+      predecessor_relationship: "none",
+    });
+    const ev = encodeEvent(
+      "other-domain",
+      "first-registration",
+      "ev-genesis",
+      reg,
+      false,
+      0,
+      createHash("sha256").update(Buffer.from("config")).digest(),
+    );
+    const control = h.sign(h.registrarSk, PURPOSE_CONTROL, ev, "registrar-1", 1);
+    const genproof = signPayload(h.genesisSk, {
+      profile: PROFILE_ED25519,
+      purpose: PURPOSE_AUTHORIZATION,
+      signer: "genesis",
+      keyVersion: 1,
+      payloadBytes: ev,
+    });
+    // the deployment permits only DOMAIN: the artifact's claim is irrelevant
+    const config = makeGenesisConfiguration(
+      Buffer.from("config"),
+      Buffer.from(publicKeyHex(h.genesisSk), "hex"),
+      PROFILE_ED25519,
+      DOMAIN,
+    );
+    assert.throws(() => initializeGenesis(h.store, config, ev, control, genproof, h.clock));
+    assert.equal(h.store.headPosition(), 0);
+  });
+
+  test("genesis accepts exactly the configured domain", () => {
+    const h = new Harness();
+    h.genesis();
+    assert.equal(h.store.headPosition(), 1);
+  });
+
+  test("genesis configuration requires a non-empty domain", () => {
+    assert.throws(() =>
+      makeGenesisConfiguration(Buffer.from("config"), Buffer.alloc(32), PROFILE_ED25519, ""),
+    );
   });
 });
 

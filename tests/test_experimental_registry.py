@@ -95,6 +95,7 @@ class Harness:
             config_bytes=b"config",
             genesis_verify_key=bytes(self.genesis_sk.verify_key),
             bootstrap_profile=PROFILE_ED25519,
+            trust_domain=DOMAIN,
         )
 
     def register(self, identity, role, klass, sk=None, kv=1, pred="", rel="none",
@@ -556,6 +557,7 @@ class TestGenesisConfigCommitment:
             config_bytes=b"config",
             genesis_verify_key=bytes(env.genesis_sk.verify_key),
             bootstrap_profile="ed25519+mldsa87-hybrid-v1",
+            trust_domain=DOMAIN,
         )
         with pytest.raises(RegistryError):
             initialize_genesis(env.store, hybrid_config, ev, control, genproof, env.clock)
@@ -1083,6 +1085,64 @@ class TestTimeDiscipline:
         for t in threads:
             t.join()
         assert not errors
+
+
+class TestGenesisDomainBinding:
+    """Genesis establishes exactly the deployment's configured trust domain:
+    the artifact does not determine it."""
+
+    def bare_env(self):
+        env = object.__new__(Harness)
+        env.store = AuthoritativeStore()
+        env.clock = NOW
+        env.genesis_sk = SigningKey.generate()
+        env.registrar_sk = SigningKey.generate()
+        env.keys = {}
+        return env
+
+    def test_genesis_refuses_event_for_wrong_domain(self):
+        env = self.bare_env()
+        # craft a well-formed genesis event for a DIFFERENT domain
+        reg = encode_registration(
+            identity="registrar-1", trust_domain="other-domain", external_reference=None,
+            identity_class="principal-class", role="registrar", signature_profile=PROFILE_ED25519,
+            ed25519_public_key=bytes(env.registrar_sk.verify_key), mldsa87_public_key=None,
+            custody_claim="test-custody", key_version=1, valid_from_ms=NOW, valid_until_ms=NOW + WINDOW,
+            predecessor="", predecessor_relationship="none",
+        )
+        ev = encode_event("other-domain", "first-registration", "ev-genesis", reg, False, 0,
+                          genesis_config_hash=sha256(b"config").digest())
+        control = env.sign(env.registrar_sk, PURPOSE_CONTROL, ev, "registrar-1", 1)
+        genproof = sign_payload(env.genesis_sk, PROFILE_ED25519, PURPOSE_AUTHORIZATION, "genesis", 1, ev)
+        # the deployment permits only DOMAIN: the artifact's claim is irrelevant
+        config = TrustedGenesisConfiguration(
+            config_bytes=b"config", genesis_verify_key=bytes(env.genesis_sk.verify_key),
+            bootstrap_profile=PROFILE_ED25519, trust_domain=DOMAIN,
+        )
+        with pytest.raises(RegistryError):
+            initialize_genesis(env.store, config, ev, control, genproof, env.clock)
+        assert env.store.head_position() == 0
+
+    def test_genesis_accepts_exact_configured_domain(self):
+        env = self.bare_env()
+        reg = env.registration("registrar-1", "registrar", "principal-class", env.registrar_sk)
+        ev = env.event("first-registration", "ev-genesis", reg, False, position=0,
+                       config_hash=sha256(b"config").digest())
+        control = env.sign(env.registrar_sk, PURPOSE_CONTROL, ev, "registrar-1", 1)
+        genproof = sign_payload(env.genesis_sk, PROFILE_ED25519, PURPOSE_AUTHORIZATION, "genesis", 1, ev)
+        config = TrustedGenesisConfiguration(
+            config_bytes=b"config", genesis_verify_key=bytes(env.genesis_sk.verify_key),
+            bootstrap_profile=PROFILE_ED25519, trust_domain=DOMAIN,
+        )
+        r = initialize_genesis(env.store, config, ev, control, genproof, env.clock)
+        assert r.committed, f"genesis with the configured domain must commit: {r.reason}"
+
+    def test_genesis_config_requires_domain(self):
+        with pytest.raises(RegistryError):
+            TrustedGenesisConfiguration(
+                config_bytes=b"config", genesis_verify_key=b"\x00" * 32,
+                bootstrap_profile=PROFILE_ED25519, trust_domain="",
+            )
 
 
 class TestDomainPinningAndEvidence:

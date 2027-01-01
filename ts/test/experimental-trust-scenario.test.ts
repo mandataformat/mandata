@@ -104,6 +104,7 @@ test("scenario replays byte-exact with identical outcomes", () => {
         Buffer.from("conformance-config"),
         Buffer.from(publicKeyHex(key("genesis")), "hex"),
         PROFILE_ED25519,
+        DOMAIN,
       );
       const r = initializeGenesis(store, genesisConfig, ev, control, genproof, NOW);
       assert.equal(r.committed, step.committed);
