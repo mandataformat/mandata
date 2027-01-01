@@ -57,7 +57,12 @@ import hashlib
 import threading
 from types import MappingProxyType
 
-MAX_TIME_MS = 2**63 - 1
+# The exact-integer range both languages enforce identically. JavaScript
+# numbers are exact integers only to 2**53 - 1, and P1's canonical integer
+# range is bounded there for the same reason: a timestamp Python accepts
+# but TypeScript rejects (or rounds) is a cross-language divergence in
+# authority evaluation, which the parity contract forbids.
+MAX_TIME_MS = 2**53 - 1
 
 
 class StoreError(ValueError):

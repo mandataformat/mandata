@@ -1028,7 +1028,12 @@ class TestTimeDiscipline:
 
     def test_max_representable_time_accepted(self):
         store = AuthoritativeStore()
-        store.check_clock(2**63 - 1)  # boundary value is valid
+        store.check_clock(2**53 - 1)  # boundary value is valid and identical in both languages
+
+    def test_beyond_exact_integer_range_refused(self):
+        store = AuthoritativeStore()
+        with pytest.raises(StoreError):
+            store.check_clock(2**53)  # beyond JavaScript exact-integer range: cross-language parity fails closed
 
     def test_atomic_observation_captures_consistent_head(self, h):
         """observe_effectiveness binds time and history in one capture: the

@@ -1134,6 +1134,13 @@ describe("finding 5: time discipline", () => {
     assert.throws(() => h.store.eventsTo(NaN));
   });
 
+  test("max representable time accepted and beyond-range refused", () => {
+    const store = new AuthoritativeStore();
+    store.checkClock(2 ** 53 - 1); // boundary value valid in both languages
+    const store2 = new AuthoritativeStore();
+    assert.throws(() => store2.checkClock(2 ** 53));
+  });
+
   test("atomic observation captures consistent head", () => {
     const h = new Harness();
     h.setupAgent();
