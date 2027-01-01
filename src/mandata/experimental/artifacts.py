@@ -148,12 +148,30 @@ class ArtifactSchema:
                 "artifact schema version must be a positive integer within the "
                 "cross-language safe range"
             )
-        names = [n for n, _ in self.fields]
-        if len(set(names)) != len(names):
-            raise ValueError("artifact schema field names must be unique")
-        for name, kind in self.fields:
+        # Normalize to independently owned immutable tuples at construction:
+        # frozen dataclass freezing is shallow, so a caller retaining and
+        # mutating the original lists would otherwise mutate the schema
+        # after construction. A mutable schema is a moving verification
+        # target, and the TypeScript mirror deep-freezes for the same reason.
+        normalized = tuple(tuple(pair) for pair in self.fields)
+        object.__setattr__(self, "fields", normalized)
+        names = []
+        for name, kind in normalized:
+            if not isinstance(name, str) or not name:
+                raise ValueError("artifact schema field names must be non-empty strings")
+            try:
+                name.encode("utf-8")
+            except UnicodeEncodeError as exc:
+                raise ValueError(
+                    f"artifact schema field name {name!r} is not valid Unicode: "
+                    "field names enter canonical bytes, so lone surrogates are "
+                    "inadmissible at construction"
+                ) from exc
+            names.append(name)
             if kind not in KINDS:
                 raise ValueError(f"unknown artifact field kind {kind!r} for {name!r}")
+        if len(set(names)) != len(names):
+            raise ValueError("artifact schema field names must be unique")
 
 
 def _lp_cost(n: int) -> int:
@@ -280,21 +298,18 @@ def _encode_value_pair(kind: str, value, budget: int, name: str) -> tuple[bytes,
             )
         if len(value) > MAX_COLLECTION_ITEMS:
             raise ArtifactError("collection exceeds the maximum item count")
-        if len(set(value)) != len(value):
-            raise ArtifactError(
-                "duplicate elements in a set collection: duplicates are meaningless "
-                "in a set yet would encode to distinct bytes, so canonical uniqueness "
-                "requires rejecting them rather than encoding or silently deduplicating"
-            )
-        # Memberwise budget enforcement: members are validated and encoded
-        # one at a time, the running collection cost checked after each, so
-        # a collection whose aggregate size crosses the remaining budget is
-        # rejected at the crossing member rather than after every member
-        # has been constructed. A maximum output size is not automatically
-        # a maximum encoding resource cost; this loop is what makes the
-        # processing cost bounded as well.
+        # Memberwise enforcement, all of it inside one loop: type validation,
+        # budget accounting and duplicate detection advance together member
+        # by member, so nothing beyond the stopping point is ever examined.
+        # A preliminary len(set(value)) traversal would hash every member
+        # first, crashing on unhashable trailing members that processing
+        # should never have reached and spending work the budget is meant
+        # to bound. Duplicates are meaningless in a set yet would encode to
+        # distinct bytes, so canonical uniqueness requires rejecting them
+        # rather than encoding or silently deduplicating.
         collection_cost = len(str(len(value))) + 1  # the count prefix
         encoded_items = []
+        seen = set()
         for member in value:
             if not isinstance(member, str):
                 raise TypeError(f"collection member expected str, got {type(member).__name__}")
@@ -310,6 +325,9 @@ def _encode_value_pair(kind: str, value, budget: int, name: str) -> tuple[bytes,
                     f"collection of field {name!r} exceeds the remaining artifact size "
                     "budget: stopped at the crossing member, before encoding the rest"
                 )
+            if member in seen:
+                raise ArtifactError(f"duplicate element in set collection field {name!r}")
+            seen.add(member)
             encoded_items.append(member_pair)
         return v_collection(encoded_items)
     raise ArtifactError(f"unknown artifact field kind {kind!r}")

@@ -99,6 +99,27 @@ export function makeSchema(
     );
   }
   const names = fields.map(([n]) => n);
+  for (const n of names) {
+    if (typeof n !== "string" || n.length === 0) {
+      throw new Error("artifact schema field names must be non-empty strings");
+    }
+    // Lone surrogates are inadmissible: field names enter canonical bytes,
+    // so a name that cannot encode as UTF-8 is rejected at construction
+    // rather than at first use. Manual scan rather than isWellFormed for
+    // runtime coverage.
+    for (let i = 0; i < n.length; i++) {
+      const cu = n.charCodeAt(i);
+      if (cu >= 0xd800 && cu <= 0xdbff) {
+        const next = i + 1 < n.length ? n.charCodeAt(i + 1) : 0;
+        if (next < 0xdc00 || next > 0xdfff) {
+          throw new Error(`artifact schema field name carries an unpaired surrogate`);
+        }
+        i++;
+      } else if (cu >= 0xdc00 && cu <= 0xdfff) {
+        throw new Error(`artifact schema field name carries an unpaired surrogate`);
+      }
+    }
+  }
   if (new Set(names).size !== names.length) {
     throw new Error("artifact schema field names must be unique");
   }
@@ -176,19 +197,16 @@ function encodeValuePair(
     if (value.length > MAX_COLLECTION_ITEMS) {
       throw new ArtifactError("collection exceeds the maximum item count");
     }
-    if (new Set(value).size !== value.length) {
-      throw new ArtifactError(
-        "duplicate elements in a set collection: duplicates are meaningless " +
-          "in a set yet would encode to distinct bytes, so canonical uniqueness " +
-          "requires rejecting them rather than encoding or silently deduplicating",
-      );
-    }
-    // Memberwise budget enforcement, mirroring Python: members are validated
-    // and encoded one at a time, the running cost checked after each, so a
-    // collection whose aggregate size crosses the remaining budget rejects
-    // at the crossing member rather than after every member is constructed.
+    // Memberwise enforcement, all of it inside one loop, mirroring Python:
+    // type validation, budget accounting and duplicate detection advance
+    // together member by member, so nothing beyond the stopping point is
+    // ever examined. A preliminary Set construction would visit every
+    // member first, spending work the budget is meant to bound. Duplicates
+    // are meaningless in a set yet would encode to distinct bytes, so
+    // canonical uniqueness requires rejecting them.
     let collectionCost = String(value.length).length + 1; // count prefix
     const encodedItems: [Buffer, Buffer][] = [];
+    const seen = new Set<string>();
     for (const member of value) {
       if (typeof member !== "string") {
         throw new TypeError(`collection member expected string, got ${typeof member}`);
@@ -207,6 +225,10 @@ function encodeValuePair(
             "stopped at the crossing member, before encoding the rest",
         );
       }
+      if (seen.has(member)) {
+        throw new ArtifactError(`duplicate element in set collection field ${name}`);
+      }
+      seen.add(member);
       encodedItems.push(memberPair);
     }
     return vCollection(encodedItems);

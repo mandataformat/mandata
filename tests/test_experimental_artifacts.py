@@ -460,3 +460,59 @@ def test_non_ascii_version_bytes_rejected_directly():
     assert env_bad != env
     with pytest.raises(ArtifactError):
         decode_artifact(env_bad, {("vertest2", 1): s})
+
+
+def test_unhashable_trailing_member_never_processed():
+    # the exact reproduction case from review: an unhashable trailing member
+    # behind a budget crossing must never be reached, so ArtifactError
+    # (budget) surfaces, never TypeError from premature set construction
+    s = ArtifactSchema("unhashtest", 1, (("roles", "strings"),))
+    vals = {
+        "roles": [
+            "f" * (MAX_ARTIFACT_BYTES // 2),
+            "g" * (MAX_ARTIFACT_BYTES // 2),
+            [],  # unhashable: any preliminary set traversal crashes here
+        ]
+    }
+    with pytest.raises(ArtifactError):
+        encode_artifact(s, vals)
+
+
+def test_unhashable_member_in_budgeted_region_is_type_error():
+    # when the budget does NOT stop processing first, a non-string member
+    # rejects with TypeError through ordinary type validation
+    s = ArtifactSchema("unhash2", 1, (("roles", "strings"),))
+    with pytest.raises(TypeError):
+        encode_artifact(s, {"roles": ["fine", []]})
+
+
+def test_duplicate_detection_inside_memberwise_loop():
+    s = ArtifactSchema("duptest", 1, (("roles", "strings"),))
+    with pytest.raises(ArtifactError, match="duplicate"):
+        encode_artifact(s, {"roles": ["a", "b", "a"]})
+
+
+def test_schema_immutable_against_original_container_mutation():
+    fields = [["identity", "string"]]
+    s = ArtifactSchema("example", 1, fields)
+    fields[0][1] = "int"  # mutating the original container must not reach the schema
+    assert s.fields[0][1] == "string"
+    fields.append(["extra", "string"])
+    assert len(s.fields) == 1
+    # and the normalized tuples are themselves immutable
+    with pytest.raises(TypeError):
+        s.fields[0][1] = "int"
+    with pytest.raises(AttributeError):
+        s.fields = ()
+
+
+def test_schema_rejects_invalid_field_names():
+    with pytest.raises(ValueError):
+        ArtifactSchema("nametest", 1, (("", "string"),))
+    with pytest.raises(ValueError):
+        ArtifactSchema("nametest", 1, (("lone\ud800surrogate", "string"),))
+    with pytest.raises(ValueError):
+        ArtifactSchema("nametest", 1, ((42, "string"),))
+    # valid unicode names including astral characters are admissible
+    ok = ArtifactSchema("nametest", 1, (("valid-\U0001d518", "string"),))
+    assert ok.fields[0][0] == "valid-\U0001d518"

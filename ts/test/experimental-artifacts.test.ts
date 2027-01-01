@@ -417,3 +417,53 @@ test("non-ascii integer and version bytes rejected directly", () => {
   bad[verByte] = 0xb1;
   assert.throws(() => decodeArtifact(bad, new Map([["vertest2\x001", sv]])), ArtifactError);
 });
+
+test("unhashable-equivalent trailing member never processed", () => {
+  // mirrors the python unhashable-member probe: a non-string trailing
+  // member behind a budget crossing must never be reached
+  const s = makeSchema("unhashtest", 1, [["roles", "strings"]]);
+  const vals = {
+    roles: [
+      "f".repeat(Math.floor(MAX_ARTIFACT_BYTES / 2)),
+      "g".repeat(Math.floor(MAX_ARTIFACT_BYTES / 2)),
+      [] as unknown as string,
+    ],
+  };
+  assert.throws(() => encodeArtifact(s, vals), ArtifactError);
+});
+
+test("non-string member inside budget is a type error", () => {
+  const s = makeSchema("unhash2", 1, [["roles", "strings"]]);
+  assert.throws(
+    () => encodeArtifact(s, { roles: ["fine", [] as unknown as string] }),
+    TypeError,
+  );
+});
+
+test("duplicate detection inside the memberwise loop", () => {
+  const s = makeSchema("duptest", 1, [["roles", "strings"]]);
+  assert.throws(() => encodeArtifact(s, { roles: ["a", "b", "a"] }), /duplicate/);
+});
+
+test("schema immutable against original container mutation", () => {
+  const fields: [string, string][] = [["identity", "string"]];
+  const s = makeSchema("example", 1, fields);
+  fields[0][1] = "int";
+  assert.equal(s.fields[0][1], "string");
+  fields.push(["extra", "string"]);
+  assert.equal(s.fields.length, 1);
+  assert.throws(() => {
+    (s.fields[0] as unknown as [string, string])[1] = "int";
+  }, TypeError);
+  assert.throws(() => {
+    (s as { fields: unknown }).fields = [];
+  }, TypeError);
+});
+
+test("schema rejects invalid field names", () => {
+  assert.throws(() => makeSchema("nametest", 1, [["", "string"]]));
+  assert.throws(() => makeSchema("nametest", 1, [["lone\ud800surrogate", "string"]]));
+  assert.throws(() => makeSchema("nametest", 1, [[42 as unknown as string, "string"]]));
+  const ok = makeSchema("nametest", 1, [["valid-\u{1d518}", "string"]]);
+  assert.equal(ok.fields[0][0], "valid-\u{1d518}");
+});
