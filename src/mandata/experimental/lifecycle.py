@@ -35,6 +35,7 @@ initiate are proof-free by design, and they confer no authority.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 import hmac
 
 from .artifacts import encode_artifact
@@ -385,6 +386,7 @@ class LifecycleService:
             "detail": None,
             "observation_outcome": None,
             "observation_evidence_commitment": None,
+            "reconciliation_evidence_commitment": None,
             "consuming_authorization": None,
             "origination_mode": None,
             "expected_position": head,
@@ -1152,7 +1154,15 @@ class LifecycleService:
                         occurrence = entry[0]
                         break
             fields.update(lineage=att.lineage, version=att.version, occurrence_identity=occurrence)
-        fields.update(transaction=transaction)
+        fields.update(
+            transaction=transaction,
+            # The consequence record binds the exact evidence it consumed:
+            # reconstruction can prove which authenticated reconciliation
+            # powered which entitlement transition, and a consequence whose
+            # evidence commitment matches nothing presented is evidence of
+            # fabrication in itself.
+            reconciliation_evidence_commitment=hashlib.sha256(reconciliation_evidence).digest(),
+        )
 
         outcome_kind = {
             "execution-consequence": "execution",

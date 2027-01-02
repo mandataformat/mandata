@@ -101,6 +101,13 @@ LIFECYCLE_EVENT_SCHEMA = ArtifactSchema(
         ("detail", "string?"),
         ("observation_outcome", "string?"),
         ("observation_evidence_commitment", "bytes?"),
+        # The binding the consequence record owes the audit trail per the
+        # contract's evidence obligations: the digest of the exact
+        # reconciliation evidence whose verification powered the
+        # entitlement transition. The evidence itself is the attestation
+        # layer's artifact and never enters this sequence; the commitment
+        # binds it without embedding foreign artifact bytes.
+        ("reconciliation_evidence_commitment", "bytes?"),
         ("consuming_authorization", "string?"),
         # The operational mode distinction the contract requires remain
         # visible everywhere: authenticated origination and legacy mode

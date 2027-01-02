@@ -59,6 +59,7 @@ export const LIFECYCLE_EVENT_SCHEMA = makeSchema("lifecycle-event", 1, [
   ["detail", "string?"],
   ["observation_outcome", "string?"],
   ["observation_evidence_commitment", "bytes?"],
+  ["reconciliation_evidence_commitment", "bytes?"],
   ["consuming_authorization", "string?"],
   ["origination_mode", "string?"],
   ["expected_position", "int"],

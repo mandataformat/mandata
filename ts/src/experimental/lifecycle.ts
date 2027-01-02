@@ -14,7 +14,7 @@
  * and the SQLite backing demonstrates it exactly as in Python.
  */
 
-import { timingSafeEqual } from "node:crypto";
+import { createHash, timingSafeEqual } from "node:crypto";
 
 import { decodeArtifact, encodeArtifact } from "./artifacts";
 import { CommitmentOpening, createCommitment, encodeContext, recomputeCommitment, VERSION_CONTEXT_SCHEMA } from "./commitments";
@@ -405,6 +405,7 @@ export class LifecycleService {
       detail: null,
       observation_outcome: null,
       observation_evidence_commitment: null,
+      reconciliation_evidence_commitment: null,
       consuming_authorization: null,
       origination_mode: null,
       expected_position: this.store.headPosition(),
@@ -1142,7 +1143,13 @@ export class LifecycleService {
       }
       Object.assign(fields, { lineage: att.lineage, version: att.version, occurrence_identity: occurrence });
     }
-    Object.assign(fields, { transaction });
+    Object.assign(fields, {
+      transaction,
+      // The consequence record binds the exact evidence it consumed:
+      // reconstruction can prove which authenticated reconciliation
+      // powered which entitlement transition.
+      reconciliation_evidence_commitment: createHash("sha256").update(reconciliationEvidence).digest(),
+    });
     const outcomeKind =
       transition === "execution-consequence"
         ? "execution"

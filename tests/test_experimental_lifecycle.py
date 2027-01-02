@@ -1235,6 +1235,34 @@ class TestReconciliationAuthentication:
         state = fold_lifecycle_events(h.store.events_to())
         assert state.lineages["lineage-1"].entitlement == "blocked"
 
+    def test_consequence_record_binds_the_evidence_it_consumed(self):
+        # The contract's evidence obligations: the reconciliation
+        # consequence record binds what powered the entitlement transition.
+        # The evidence itself is the attestation layer's artifact and never
+        # enters this sequence; the commitment is its exact digest, so
+        # reconstruction can prove which authenticated reconciliation
+        # consumed which entitlement, and a commitment matching nothing
+        # presented is fabrication evidence in itself.
+        import hashlib
+
+        from mandata.experimental.artifacts import decode_artifact
+        from mandata.experimental.lifecycleschemas import LIFECYCLE_EVENT_SCHEMA
+
+        h = self.setup_blocked()
+        evidence = h.reconciliation("tx-1", "execution")
+        outcome = h.service.apply_execution(
+            event_id=h.eid("exec"), transaction="tx-1",
+            reconciliation_evidence=evidence, now_ms=h.clock,
+        )
+        assert outcome.accepted, outcome.refusal
+        events = h.store.events_to()
+        consequence = events[-1]
+        _, fields = decode_artifact(consequence.event_bytes, {("lifecycle-event", 1): LIFECYCLE_EVENT_SCHEMA})
+        assert fields["transition"] == "execution-consequence"
+        assert fields["reconciliation_evidence_commitment"] == hashlib.sha256(evidence).digest()
+        # and the evidence bytes themselves never entered the sequence
+        assert evidence not in consequence.event_bytes
+
 
 class TestTerminationReconciliationAccounting:
     """The four independently representable facts: permanently cancelled,

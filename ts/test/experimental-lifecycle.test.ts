@@ -8,7 +8,7 @@ import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, type KeyObject } from "node:crypto";
 
-import { encodeArtifact } from "../src/experimental/artifacts";
+import { decodeArtifact, encodeArtifact } from "../src/experimental/artifacts";
 import {
   FactorCustody,
   LifecycleService,
@@ -17,7 +17,7 @@ import {
   type TransitionOutcome,
 } from "../src/experimental/lifecycle";
 import { foldLifecycleEvents } from "../src/experimental/lifecyclefold";
-import { APPROVAL_ARTIFACT_SCHEMA } from "../src/experimental/lifecycleschemas";
+import { APPROVAL_ARTIFACT_SCHEMA, LIFECYCLE_EVENT_SCHEMA } from "../src/experimental/lifecycleschemas";
 import { PROFILE_ED25519, signPayload, verifyPayload } from "../src/experimental/signatures";
 import { AuthoritativeStore } from "../src/experimental/store";
 import { publicKeyHex } from "../src/ed25519";
@@ -1364,6 +1364,33 @@ describe("TestReconciliationAuthentication", () => {
     assert.ok(!outcome.accepted);
     const state = foldLifecycleEvents(h.store.eventsTo());
     assert.equal(state.lineages.get("lineage-1")!.entitlement, "blocked");
+  });
+
+  test("consequence record binds the evidence it consumed", () => {
+    // The consequence record binds what powered the entitlement transition:
+    // the exact digest of the verified reconciliation evidence, while the
+    // evidence bytes themselves never enter the sequence.
+    const h = setupBlocked();
+    const evidence = h.reconciliation("tx-1", "execution");
+    const outcome = h.service.applyExecution({
+      eventId: h.eid("exec"),
+      transaction: "tx-1",
+      reconciliationEvidence: evidence,
+      nowMs: h.clock,
+    });
+    assert.ok(outcome.accepted, outcome.refusal ?? "");
+    const events = h.store.eventsTo();
+    const consequence = events[events.length - 1];
+    const [, fields] = decodeArtifact(
+      consequence.eventBytes,
+      new Map([["lifecycle-event\x001", LIFECYCLE_EVENT_SCHEMA]]),
+    ) as [unknown, Record<string, unknown>];
+    assert.equal(fields["transition"], "execution-consequence");
+    assert.deepEqual(
+      fields["reconciliation_evidence_commitment"],
+      createHash("sha256").update(evidence).digest(),
+    );
+    assert.ok(!consequence.eventBytes.includes(evidence));
   });
 });
 
