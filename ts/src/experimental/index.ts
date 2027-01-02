@@ -75,3 +75,14 @@ export {
 } from "./revocation";
 export type { Observation } from "./revocation";
 export { foldEvents, effectiveness, bindingKey } from "./trustfold";
+export {
+  CHALLENGE_NONCE_BYTES,
+  FreshnessError,
+  FreshnessService,
+  evaluateIssuance,
+  evaluateWindow,
+  strictlyExceeds,
+  validateWindow,
+} from "./freshness";
+export { foldFreshnessEvents } from "./freshnessfold";
+export { CHALLENGE_ARTIFACT_SCHEMA, FRESHNESS_EVENT_SCHEMA } from "./freshnessschemas";

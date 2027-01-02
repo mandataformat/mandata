@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS mmf_store_meta (
 );
 `;
 
-const ADMITTED_KINDS = ["registration-event", "effectiveness-act", "lifecycle-event"];
+const ADMITTED_KINDS = ["registration-event", "effectiveness-act", "lifecycle-event", "freshness-event"];
 
 interface EventRow {
   position: number | bigint;
@@ -184,7 +184,7 @@ export class SqliteAuthoritativeStore {
       throw new StoreError("events require a non-empty unique event identity");
     }
     if (!ADMITTED_KINDS.includes(kind)) {
-      throw new StoreError("unknown event kind: the store admits registry, effectiveness and lifecycle events only");
+      throw new StoreError("unknown event kind: the store admits registry, effectiveness, lifecycle and freshness events only");
     }
     if (!Buffer.isBuffer(eventBytes)) {
       throw new TypeError("event bytes must be bytes");
@@ -243,6 +243,122 @@ export class SqliteAuthoritativeStore {
         .run(Math.max(priorTime, nowMs));
       this.conn.exec("COMMIT");
       return { committed: true, position, reason: "committed" };
+    } catch (exc) {
+      try {
+        this.conn.exec("ROLLBACK");
+      } catch {
+        // already rolled back
+      }
+      throw exc;
+    }
+  }
+
+  transactGroup(
+    expectedPosition: number,
+    items: readonly { eventId: string; eventBytes: Buffer; kind: string; proofs?: Record<string, Buffer | null> }[],
+    timeSource: () => number,
+    authorize: (snapshot: readonly AppliedEvent[], nowMs: number) => string | null,
+  ): TransactResult {
+    // The multi-event atomic mutation path. Time is established inside
+    // the database write transaction: the trusted clock is sampled after
+    // BEGIN IMMEDIATE has excluded competing writers, and the one sample
+    // governs authorization, continuity checking and every item's
+    // recorded application time alike.
+    if (!Number.isInteger(expectedPosition) || expectedPosition < 0) {
+      throw new StoreError("expected position must be a non-negative integer");
+    }
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new StoreError("a transaction group requires at least one item");
+    }
+    if (typeof timeSource !== "function") {
+      throw new StoreError("the trusted time source must be callable");
+    }
+    const prepared: { eventId: string; eventBytes: Buffer; kind: string; proofs: Record<string, Buffer | null> }[] = [];
+    const seenIds = new Set<string>();
+    for (const item of items) {
+      if (!item.eventId || typeof item.eventId !== "string") {
+        throw new StoreError("events require a non-empty unique event identity");
+      }
+      if (seenIds.has(item.eventId)) {
+        throw new StoreError("duplicate event identity within a transaction group");
+      }
+      seenIds.add(item.eventId);
+      if (!ADMITTED_KINDS.includes(item.kind)) {
+        throw new StoreError("unknown event kind: the store admits registry, effectiveness, lifecycle and freshness events only");
+      }
+      if (!Buffer.isBuffer(item.eventBytes)) {
+        throw new TypeError("event bytes must be bytes");
+      }
+      const proofCopy: Record<string, Buffer | null> = {};
+      for (const [role, proof] of Object.entries(item.proofs ?? {}) as [string, Buffer | null][]) {
+        if (!role) {
+          throw new StoreError("proof roles must be non-empty strings");
+        }
+        proofCopy[role] = proof === null || proof === undefined ? null : Buffer.from(proof);
+      }
+      prepared.push({ eventId: item.eventId, eventBytes: Buffer.from(item.eventBytes), kind: item.kind, proofs: proofCopy });
+    }
+
+    this.conn.exec("BEGIN IMMEDIATE");
+    try {
+      const sample = timeSource();
+      validateTimeMs(sample);
+      const nowMs = sample;
+      const priorTime = this.maxObserved();
+      if (nowMs < priorTime) {
+        this.conn.exec("ROLLBACK");
+        return { committed: false, position: this.count(), reason: "clock_rollback" };
+      }
+      const priors = prepared.map((item) => {
+        const row = this.conn
+          .prepare("SELECT event_bytes FROM mmf_store_events WHERE event_id=?")
+          .get(item.eventId) as { event_bytes: Buffer | Uint8Array } | undefined;
+        return { item, row };
+      });
+      const existing = priors.filter((p) => p.row !== undefined);
+      const head = this.count();
+      if (existing.length > 0) {
+        const allRedelivered =
+          existing.length === prepared.length &&
+          existing.every((p) => Buffer.from(p.row!.event_bytes as Uint8Array).equals(p.item.eventBytes));
+        if (allRedelivered) {
+          this.conn
+            .prepare("INSERT OR REPLACE INTO mmf_store_meta (key, value) VALUES ('max_observed_ms', ?)")
+            .run(Math.max(priorTime, nowMs));
+          this.conn.exec("COMMIT");
+          return { committed: false, position: head, reason: "group_redelivery" };
+        }
+        this.conn.exec("ROLLBACK");
+        return { committed: false, position: head, reason: "event_conflict" };
+      }
+      if (expectedPosition !== head) {
+        this.conn.exec("ROLLBACK");
+        return { committed: false, position: head, reason: "position_conflict" };
+      }
+      const snapshot = this.loadEvents();
+      const refusal = authorize(snapshot, nowMs);
+      if (refusal !== null) {
+        this.conn.exec("ROLLBACK");
+        return { committed: false, position: head, reason: refusal };
+      }
+      prepared.forEach((item, index) => {
+        const position = head + 1 + index;
+        this.conn
+          .prepare(
+            "INSERT INTO mmf_store_events (position, event_id, kind, event_bytes, applied_at_ms) VALUES (?, ?, ?, ?, ?)",
+          )
+          .run(position, item.eventId, item.kind, new Uint8Array(item.eventBytes), nowMs);
+        for (const [role, proof] of Object.entries(item.proofs)) {
+          this.conn
+            .prepare("INSERT INTO mmf_store_proofs (position, role, proof) VALUES (?, ?, ?)")
+            .run(position, role, proof === null ? null : new Uint8Array(proof));
+        }
+      });
+      this.conn
+        .prepare("INSERT OR REPLACE INTO mmf_store_meta (key, value) VALUES ('max_observed_ms', ?)")
+        .run(Math.max(priorTime, nowMs));
+      this.conn.exec("COMMIT");
+      return { committed: true, position: head + prepared.length, reason: "committed" };
     } catch (exc) {
       try {
         this.conn.exec("ROLLBACK");
