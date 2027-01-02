@@ -29,8 +29,6 @@ import threading
 from .crosscheck import (
     CONSISTENT,
     DIVERGENT,
-    INCOMPARABLE,
-    INSUFFICIENT,
     REGRESSIVE,
     Commitment,
     compare_commitments,
@@ -143,8 +141,7 @@ class CheckpointStore:
             comparison = compare_commitments(current.commitment, commitment, events)
             if comparison.outcome == CONSISTENT:
                 retained.append(entry)
-                if commitment.position > state["max_position"]:
-                    state["max_position"] = commitment.position
+                state["max_position"] = max(state["max_position"], commitment.position)
                 return RecordOutcome(CONSISTENT, comparison.detail, True)
             # Divergent and regressive evidence is preserved, never advancing:
             # the evidence value of anchoring lies in accumulation, and a
@@ -170,4 +167,4 @@ class CheckpointStore:
             raise CheckpointError("sequence identities must be 32-byte digests")
         with self._lock:
             state = self._by_sequence.get(sequence_identity.hex())
-            return tuple() if state is None else tuple(state["retained"])
+            return () if state is None else tuple(state["retained"])

@@ -6,7 +6,6 @@ verify; persistence round-trips and migrates; disabled operation is
 byte-identical.
 """
 
-import sqlite3
 
 import pytest
 from nacl.signing import SigningKey

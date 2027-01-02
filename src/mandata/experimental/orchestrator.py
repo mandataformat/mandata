@@ -32,13 +32,13 @@ from __future__ import annotations
 import dataclasses
 import threading
 
-from .anchors import AnchorError, create_anchor, decode_anchor, validate_anchor
 from .anchorpolicy import TrustedCadencePolicy
+from .anchors import AnchorError, create_anchor, validate_anchor
 from .assurance import AssuranceEvaluation, evaluate_assurance
+from .checkpoints import CheckpointStore
 from .crosscheck import CONSISTENT, Commitment, commitment_from_anchor_context
 from .medium import MediumUnavailable
 from .store import validate_time_ms
-from .checkpoints import CheckpointStore
 
 
 class OrchestratorError(ValueError):
@@ -147,7 +147,7 @@ class AnchoringService:
                 return AnchorCycleResult("validation_failed", position, validation.reason)
             try:
                 self._persistence.store_artifact(artifact)
-            except Exception as exc:
+            except Exception as exc:  # noqa: BLE001 — persistence backing failures are operational outcomes, never crashes of the state machine
                 return AnchorCycleResult("persistence_failed", position, str(exc))
             # Checkpoint update: the commitment is validated, so record it
             # with extension evidence. Failure to advance checkpoint state

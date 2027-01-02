@@ -8,25 +8,25 @@ both directions. TS mirrors every outcome identically.
 
 import time
 
-import pytest
 from nacl.signing import SigningKey
 
-from mandata.experimental.anchorpolicy import TrustedCadencePolicy, TrustedWitnessPolicy
+from mandata.experimental.anchorpolicy import TrustedCadencePolicy
+from mandata.experimental.anchors import create_anchor
 from mandata.experimental.assurance import evaluate_assurance
 from mandata.experimental.checkpoints import CheckpointStore
 from mandata.experimental.crosscheck import (
     CONSISTENT,
     DIVERGENT,
     INCOMPARABLE,
-    INSUFFICIENT as INSUFFICIENT_EVIDENCE,
     REGRESSIVE,
     Commitment,
     compare_commitments,
 )
+from mandata.experimental.crosscheck import (
+    INSUFFICIENT as INSUFFICIENT_EVIDENCE,
+)
 from mandata.experimental.medium import InMemoryMedium
-from mandata.experimental.anchors import create_anchor, validate_anchor
 from mandata.experimental.trustchain import chain_head, sequence_identity_for, verify_extension
-from mandata.experimental.store import AuthoritativeStore
 
 DOMAIN = "conformance-domain"
 BASE = 1700000000000

@@ -6,7 +6,6 @@ retained validated assurance with no synchronous network interaction, and
 recovery is retrospective and honest.
 """
 
-import pytest
 from nacl.signing import SigningKey
 
 from mandata.experimental.anchorpolicy import TrustedCadencePolicy

@@ -265,7 +265,6 @@ class TestSequenceIntegrity:
         events = list(world.store.events_to())
         # substitute content at position 3 while keeping totality dense
         target = events[2]
-        proofs = dict(target.proofs)
         events[2] = dataclasses.replace(target, event_bytes=target.event_bytes + b"x")
         report = audit_events(tuple(events), config=world.genesis_config(), checkpoints=checkpoints)
         assert report.sequence_integrity.outcome == REFUTED, report.sequence_integrity.detail

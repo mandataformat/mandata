@@ -47,7 +47,6 @@ import dataclasses
 
 from .checkpoints import CheckpointStore
 from .registry import (
-    RegistryError,
     _decode_event,
     apply_registration_event,
     initialize_genesis,
@@ -309,7 +308,7 @@ def _audit_one(event, events, store, trust_domain, policy_resolver, genesis_reso
     try:
         if event.kind == "registration-event":
             _decode_event(event.event_bytes)
-    except Exception:
+    except Exception:  # noqa: BLE001 — adversarial evidence must never crash the audit; any decode failure is a finding
         det_all = tuple(
             _determination(n, REFUTED, "the event bytes do not decode as their claimed artifact: the evidence is not even well-formed")
             for n in (1, 2, 3, 4)
@@ -401,6 +400,6 @@ def _replay_event(store, event, trust_domain, genesis_resolver, event_now=None):
                 now_ms,
             )
             return result, None if result.committed else result.reason
-    except (RegistryError, Exception) as exc:  # boundary failures are replay refusals, never crashes
+    except Exception as exc:  # noqa: BLE001 — boundary failures are replay refusals, never crashes
         return None, f"boundary_failure:{type(exc).__name__}"
     return None, "unknown_event_kind"
