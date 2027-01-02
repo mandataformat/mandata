@@ -36,7 +36,7 @@ CREATE TABLE IF NOT EXISTS mmf_store_meta (
 );
 `;
 
-const ADMITTED_KINDS = ["registration-event", "effectiveness-act", "lifecycle-event"];
+const ADMITTED_KINDS = ["registration-event", "effectiveness-act", "lifecycle-event", "freshness-event"];
 
 interface EventRow {
   position: number | bigint;

@@ -63,7 +63,7 @@ CREATE TABLE IF NOT EXISTS mmf_store_meta (
 );
 """
 
-_ADMITTED_KINDS = ("registration-event", "effectiveness-act", "lifecycle-event")
+_ADMITTED_KINDS = ("registration-event", "effectiveness-act", "lifecycle-event", "freshness-event")
 
 
 class SqliteAuthoritativeStore:

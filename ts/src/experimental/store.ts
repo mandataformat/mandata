@@ -179,8 +179,8 @@ export class AuthoritativeStore {
     if (typeof eventId !== "string" || eventId.length === 0) {
       throw new StoreError("events require a non-empty unique event identity");
     }
-    if (kind !== "registration-event" && kind !== "effectiveness-act" && kind !== "lifecycle-event") {
-      throw new StoreError("unknown event kind: the store admits registry, effectiveness and lifecycle events only");
+    if (kind !== "registration-event" && kind !== "effectiveness-act" && kind !== "lifecycle-event" && kind !== "freshness-event") {
+      throw new StoreError("unknown event kind: the store admits registry, effectiveness, lifecycle and freshness events only");
     }
     if (!Buffer.isBuffer(eventBytes)) {
       throw new TypeError("event bytes must be a Buffer");

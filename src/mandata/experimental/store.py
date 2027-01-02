@@ -235,8 +235,8 @@ class AuthoritativeStore:
             raise StoreError("expected position must be a non-negative integer")
         if not isinstance(event_id, str) or not event_id:
             raise StoreError("events require a non-empty unique event identity")
-        if kind not in ("registration-event", "effectiveness-act", "lifecycle-event"):
-            raise StoreError("unknown event kind: the store admits registry, effectiveness and lifecycle events only")
+        if kind not in ("registration-event", "effectiveness-act", "lifecycle-event", "freshness-event"):
+            raise StoreError("unknown event kind: the store admits registry, effectiveness, lifecycle and freshness events only")
         if not isinstance(event_bytes, bytes):
             raise TypeError("event bytes must be bytes")
         proof_copy = {}
