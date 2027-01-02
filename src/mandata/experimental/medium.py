@@ -31,7 +31,7 @@ from __future__ import annotations
 import hashlib
 
 from nacl.exceptions import BadSignatureError
-from nacl.signing import SigningKey, VerifyKey
+from nacl.signing import SigningKey
 
 from ..canon import canonical_bytes, entry, v_bytes, v_int, v_string
 
@@ -78,8 +78,6 @@ def decode_receipt(proof: bytes) -> dict:
     """Strict parse of reference-medium proof bytes. This is an internal
     helper for the reference integration's own validation, not a general
     parser: malformed structure raises MediumError."""
-    from ..canon import lp  # local import to keep the module header focused
-
     fields = {}
     pos = 0
     while pos < len(proof):

@@ -155,15 +155,15 @@ class TestObservations:
             {"observed_at_ms": -1},
             {"observed_at_ms": True},
         ):
-            kwargs = dict(
-                trust_domain=DOMAIN,
-                sequence_identity=seq,
-                position=3,
-                chain_head_bytes=head,
-                observed_at_ms=1700000005000,
-                observer="consumer-1",
-                authentication="deployment-tls",
-            )
+            kwargs = {
+                "trust_domain": DOMAIN,
+                "sequence_identity": seq,
+                "position": 3,
+                "chain_head_bytes": head,
+                "observed_at_ms": 1700000005000,
+                "observer": "consumer-1",
+                "authentication": "deployment-tls",
+            }
             kwargs.update(bad_kwargs)
             with pytest.raises(AnchorError):
                 encode_observation(**kwargs)

@@ -15,7 +15,6 @@ import dataclasses
 
 from .anchorschemas import ANCHOR_CONTEXT_SCHEMA, ANCHOR_SCHEMA, ANCHOR_SCHEMAS, OBSERVATION_SCHEMA
 from .artifacts import ArtifactError, decode_artifact, encode_artifact
-from .medium import MediumUnavailable
 from .trustchain import CHAIN_FORMAT_VERSION, chain_head
 
 
