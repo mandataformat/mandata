@@ -317,7 +317,7 @@ function verifyProofAgainstKeyset(
   return decision.valid;
 }
 
-function decodeEvent(eventBytes: Buffer): [Record<string, unknown>, Record<string, unknown>] {
+export function decodeEvent(eventBytes: Buffer): [Record<string, unknown>, Record<string, unknown>] {
   // Strict structural decode plus complete static semantic validation.
   if (!Buffer.isBuffer(eventBytes)) {
     throw new TypeError("event bytes must be a Buffer");
