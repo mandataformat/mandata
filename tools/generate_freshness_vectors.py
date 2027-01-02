@@ -66,6 +66,7 @@ def extractor(artifact_bytes: bytes) -> ArtifactFacts:
         closing_ms=int(parts["close"]) if parts.get("close") else None,
         mark_scope=parts.get("scope") or None,
         ordering_signal=int(parts["sig"]) if parts.get("sig") else None,
+        retained_content=artifact_bytes,
     )
 
 

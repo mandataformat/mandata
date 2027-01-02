@@ -21,6 +21,7 @@ into authoritative-looking state.
 from __future__ import annotations
 
 import dataclasses
+import hashlib
 
 from .artifacts import ArtifactError, decode_artifact
 from .freshnessschemas import FRESHNESS_EVENT_SCHEMA, RECORDS
@@ -176,15 +177,21 @@ def fold_freshness_events(events) -> FreshnessState:
                 # layer's effect event committed in the same group, exactly
                 # the contiguous position at the same boundary time.
                 following = events[pos] if pos < len(events) else None
+                paired_binding = ev["paired_effect_binding"]
+                if paired_binding is None:
+                    raise FreshnessFoldError(
+                        f"authority-bearing consumption without its content-bound group identity at position {pos}: failing closed"
+                    )
                 if (
                     following is None
                     or following.kind == "freshness-event"
                     or following.applied_at_ms != applied.applied_at_ms
                     or following.position != pos + 1
+                    or hashlib.sha256(bytes(following.event_bytes)).digest() != bytes(paired_binding)
                 ):
                     raise FreshnessFoldError(
                         f"authority-bearing consumption unpaired with its owning-layer effect at position {pos}: "
-                        "the atomic-composition invariant is violated in history, failing closed"
+                        "the content-bound group identity does not verify against retained history, failing closed"
                     )
             consumptions[identity] = ConsumptionFacts(
                 ev["content_binding"], ev["context_binding"], pos, authority_bearing=record == "consumption-registered"
@@ -249,15 +256,21 @@ def fold_freshness_events(events) -> FreshnessState:
                 )
             if record == "mark-advanced":
                 following = events[pos] if pos < len(events) else None
+                paired_binding = ev["paired_effect_binding"]
+                if paired_binding is None:
+                    raise FreshnessFoldError(
+                        f"authority-bearing mark advancement without its content-bound group identity at position {pos}: failing closed"
+                    )
                 if (
                     following is None
                     or following.kind == "freshness-event"
                     or following.applied_at_ms != applied.applied_at_ms
                     or following.position != pos + 1
+                    or hashlib.sha256(bytes(following.event_bytes)).digest() != bytes(paired_binding)
                 ):
                     raise FreshnessFoldError(
                         f"authority-bearing mark advancement unpaired with its owning-layer effect at position {pos}: "
-                        "the atomic-composition invariant is violated in history, failing closed"
+                        "the content-bound group identity does not verify against retained history, failing closed"
                     )
             marks[scope] = MarkFacts(signal, authority_bearing=record == "mark-advanced")
 

@@ -140,6 +140,13 @@ class ArtifactFacts:
     closing_ms: int | None = None
     mark_scope: str | None = None
     ordering_signal: int | None = None
+    # The extraction composition's confidentiality decision: the exact
+    # bytes history may retain for independent fact recovery, or None for
+    # confidential artifacts whose content belongs in P3 custody. Only the
+    # exact presented bytes are meaningful retention, because the binding
+    # validation is digest equality; anything less is not retention, it is
+    # noise, and the service validates accordingly.
+    retained_content: bytes | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -212,6 +219,8 @@ def validate_facts(facts, *, require_window: bool = False, require_mark: bool = 
             raise FreshnessError("extracted ordering signal outside the representable range")
     if require_mark and not has_mark:
         raise FreshnessError("this artifact class requires extracted ordering facts")
+    if facts.retained_content is not None and not isinstance(facts.retained_content, bytes):
+        raise FreshnessError("extracted retained content must be bytes or absent")
     return facts
 
 
@@ -346,11 +355,19 @@ class FreshnessService:
                 )
             binding = ev["content_binding"] if record != "conflict-recorded" else ev["conflicting_content_binding"]
             retained = ev["artifact_bytes"]
-            if binding is None or retained is None or hashlib.sha256(bytes(retained)).digest() != bytes(binding):
+            if binding is None:
                 raise AuthenticationHistoryError(
-                    f"retained artifact bytes inconsistent with the recorded commitment at position {applied.position}: "
+                    f"externally-driven act without a content commitment at position {applied.position}: failing closed"
+                )
+            if retained is not None and hashlib.sha256(bytes(retained)).digest() != bytes(binding):
+                raise AuthenticationHistoryError(
+                    f"retained content inconsistent with the recorded commitment at position {applied.position}: "
                     "the facts of history are not independently recoverable, failing closed"
                 )
+            # Absent retention is the confidential-artifact shape, never
+            # evidence of tampering: content lives in P3 custody there,
+            # and authentication continuity still holds because the proof
+            # covers the content digest either way.
             proofs = dict(applied.proofs)
             if not proofs or all(proof is None for proof in proofs.values()):
                 raise AuthenticationHistoryError(
@@ -358,7 +375,7 @@ class FreshnessService:
                 )
             try:
                 verdict = self._verifier(bytes(binding), proofs)
-            except Exception as exc:  # noqa: BLE001 - verifier failure is unavailability
+            except Exception as exc:
                 raise AuthenticationHistoryError(
                     f"authentication verification unavailable at position {applied.position}: {type(exc).__name__}"
                 ) from exc
@@ -401,6 +418,11 @@ class FreshnessService:
         except Exception as exc:
             raise FreshnessError(f"the extraction composition failed: {type(exc).__name__}") from exc
         validate_facts(facts, require_window=require_window, require_mark=require_mark)
+        if facts.retained_content is not None and facts.retained_content != artifact_bytes:
+            raise FreshnessError(
+                "retained content must be the exact presented bytes or absent: partial retention "
+                "breaks the digest binding that makes history independently verifiable"
+            )
         return facts, hashlib.sha256(artifact_bytes).digest()
 
     def _base_fields(self, record: str, event_id: str) -> dict:
@@ -425,6 +447,7 @@ class FreshnessService:
             "ordering_signal": None,
             "detail": None,
             "artifact_bytes": None,
+            "paired_effect_binding": None,
             "expected_position": self._store.head_position(),
         }
 
@@ -435,6 +458,14 @@ class FreshnessService:
         inside the serialization and hands the boundary time to the
         authorization evaluation. When an owning effect rides the group,
         the joint evaluation refuses or commits both halves together."""
+        if effect is not None:
+            # The durable content-bound group identity: the freshness
+            # event names its owning-layer effect by the digest of the
+            # effect's exact bytes. The effect artifact is fixed before
+            # this event is encoded, so the association is one-directional
+            # and acyclic by construction, and reconstruction verifies it
+            # against retained history rather than trusting arrangement.
+            fields["paired_effect_binding"] = hashlib.sha256(effect.event_bytes).digest()
         event_bytes = encode_artifact(FRESHNESS_EVENT_SCHEMA, fields)
         captured: list = []
 
@@ -504,11 +535,11 @@ class FreshnessService:
                 event_id=event_id, artifact_identity=artifact_identity,
                 conflicting_binding=binding, proofs=proofs,
                 detail="authenticated conflicting content presented at intake before consumption",
-                artifact_bytes=artifact_bytes,
+                artifact_bytes=facts.retained_content,
             )
 
         fields = self._base_fields("artifact-registered", event_id)
-        fields.update(artifact_identity=artifact_identity, content_binding=binding, context_binding=context_binding, artifact_bytes=artifact_bytes)
+        fields.update(artifact_identity=artifact_identity, content_binding=binding, context_binding=context_binding, artifact_bytes=facts.retained_content)
 
         def authorize(snapshot, now_ms):
             state = fold_freshness_events(snapshot)
@@ -563,7 +594,7 @@ class FreshnessService:
                 event_id=event_id, artifact_identity=artifact_identity,
                 conflicting_binding=binding, proofs=proofs,
                 detail="authenticated conflicting content presented after consumption completed",
-                artifact_bytes=artifact_bytes,
+                artifact_bytes=facts.retained_content,
             )
         prior = state.registrations.get(artifact_identity)
         if prior is not None and prior.content_binding != binding:
@@ -571,11 +602,11 @@ class FreshnessService:
                 event_id=event_id, artifact_identity=artifact_identity,
                 conflicting_binding=binding, proofs=proofs,
                 detail="authenticated conflicting content presented at consumption before any effect",
-                artifact_bytes=artifact_bytes,
+                artifact_bytes=facts.retained_content,
             )
 
         fields = self._base_fields("consumption-registered", event_id)
-        fields.update(artifact_identity=artifact_identity, content_binding=binding, context_binding=context_binding, artifact_bytes=artifact_bytes)
+        fields.update(artifact_identity=artifact_identity, content_binding=binding, context_binding=context_binding, artifact_bytes=facts.retained_content)
 
         def authorize(snapshot, now_ms):
             state = self._fold_verified(snapshot)
@@ -702,7 +733,7 @@ class FreshnessService:
             content_binding=binding,
             opening_ms=facts.opening_ms,
             closing_ms=facts.closing_ms,
-            artifact_bytes=evidence_bytes,
+            artifact_bytes=facts.retained_content,
         )
 
         captured_eligibility: list = []
@@ -908,7 +939,7 @@ class FreshnessService:
         artifact_identity = facts.artifact_identity
 
         fields = self._base_fields("consumption-maintained", event_id)
-        fields.update(artifact_identity=artifact_identity, content_binding=binding, context_binding=context_binding, artifact_bytes=artifact_bytes)
+        fields.update(artifact_identity=artifact_identity, content_binding=binding, context_binding=context_binding, artifact_bytes=facts.retained_content)
 
         def authorize(snapshot, now_ms):
             state = fold_freshness_events(snapshot)
@@ -950,7 +981,7 @@ class FreshnessService:
             return FreshnessOutcome(False, event_id, "effectless", None, self._store.head_position())
 
         fields = self._base_fields("mark-maintained", event_id)
-        fields.update(mark_scope=mark_scope, ordering_signal=ordering_signal, content_binding=binding, artifact_bytes=artifact_bytes)
+        fields.update(mark_scope=mark_scope, ordering_signal=ordering_signal, content_binding=binding, artifact_bytes=facts.retained_content)
 
         def authorize(snapshot, now_ms):
             state = fold_freshness_events(snapshot)
@@ -993,7 +1024,7 @@ class FreshnessService:
             return FreshnessOutcome(False, event_id, "effectless", None, self._store.head_position())
 
         fields = self._base_fields("mark-advanced", event_id)
-        fields.update(mark_scope=mark_scope, ordering_signal=ordering_signal, content_binding=binding, artifact_bytes=artifact_bytes)
+        fields.update(mark_scope=mark_scope, ordering_signal=ordering_signal, content_binding=binding, artifact_bytes=facts.retained_content)
 
         def authorize(snapshot, now_ms):
             state = self._fold_verified(snapshot)

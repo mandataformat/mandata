@@ -89,13 +89,22 @@ FRESHNESS_EVENT_SCHEMA = ArtifactSchema(
         ("mark_scope", "string?"),
         ("ordering_signal", "int?"),
         ("detail", "string?"),
-        # The exact presented artifact bytes for externally-driven acts:
-        # retention makes every recorded fact independently recoverable,
-        # because extraction is a pure function of content and any holder
-        # of history can re-extract and compare against the recorded
-        # interpretation. Null for internal acts (challenge lifecycle),
-        # whose content already lives in the minted artifact itself.
+        # The retained content the extraction composition authorizes for
+        # externally-driven acts: the composition is the confidentiality-aware
+        # boundary, retaining the exact bytes of non-confidential artifacts so
+        # recorded facts stay independently recoverable, and retaining nothing
+        # beyond the digest for confidential artifacts whose content lives in
+        # P3 custody. The service never retains more than extraction
+        # authorizes, so history replication cannot become a disclosure
+        # channel for confidential instruction content.
         ("artifact_bytes", "bytes?"),
+        # The SHA-256 digest of the owning-layer effect event's exact bytes:
+        # the durable content-bound group identity of an authority-bearing
+        # act. Positional arrangement shows how events lie in history; this
+        # binding proves they belong together, because the effect bytes are
+        # fixed before the freshness event is encoded and no interleaving or
+        # tampering can satisfy both the position and the digest.
+        ("paired_effect_binding", "bytes?"),
         # The authoritative head the acting component observed, exactly as
         # the registry and lifecycle layers bind it.
         ("expected_position", "int"),
