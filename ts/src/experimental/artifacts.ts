@@ -27,6 +27,7 @@ export const KINDS = [
   "int",
   "int?",
   "bool",
+  "bool?",
   "bytes",
   "bytes?",
   "strings",

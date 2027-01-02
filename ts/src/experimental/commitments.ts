@@ -11,7 +11,7 @@
 
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 
-import { ArtifactSchema, decodeArtifact, encodeArtifact, makeSchema } from "./artifacts";
+import { ArtifactSchema, decodeArtifact, encodeArtifact, makeSchema, ArtifactValue } from "./artifacts";
 
 /** The closed profile registry. Profiles are never silently upgraded;
  * expectedProfile is a mandatory parameter everywhere, so the presented
@@ -44,13 +44,24 @@ export const DISPATCH_CONTEXT_SCHEMA = makeSchema("dispatch-context", 1, [
  * commitment requires. Unknown pairs fail closed: there is no default
  * context shape, because an inappropriate context silently accepted is a
  * binding that means nothing. */
+/** P7 lifecycle composition: instruction version identifiers derive from
+ * blinded commitments whose context binds the version to its lineage and
+ * position, mirroring the Python registration exactly. */
+export const VERSION_CONTEXT_SCHEMA = makeSchema("instruction-version-context", 1, [
+  ["trust_domain", "string"],
+  ["lineage", "string"],
+  ["version_number", "int"],
+]);
+
 export const CONTEXT_REQUIREMENTS = new Map<string, ArtifactSchema>([
   ["dispatch-authorization\x00destination", DISPATCH_CONTEXT_SCHEMA],
+  ["instruction-version-binding\x00complete-content", VERSION_CONTEXT_SCHEMA],
 ]);
 
 const ARTIFACT_REGISTRY = new Map<string, ArtifactSchema>([
   ["commitment-preimage\x001", PREIMAGE_SCHEMA],
   ["dispatch-context\x001", DISPATCH_CONTEXT_SCHEMA],
+  ["instruction-version-context\x001", VERSION_CONTEXT_SCHEMA],
 ]);
 
 export class CommitmentError extends Error {
@@ -64,9 +75,9 @@ export class CommitmentError extends Error {
  * data, never a concatenated string: identity domains are typed fields. */
 export function encodeContext(
   schema: ArtifactSchema,
-  values: Record<string, string>,
+  values: Record<string, ArtifactValue>,
 ): Buffer {
-  return encodeArtifact(schema, values);
+  return encodeArtifact(schema, values as Record<string, ArtifactValue>);
 }
 
 function validateContextBinding(purpose: string, slot: string, contextBytes: Buffer): void {

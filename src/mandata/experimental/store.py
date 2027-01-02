@@ -12,6 +12,12 @@ The contract, not the storage technology, is the security boundary:
 deployments may back the same interface with real infrastructure, and the
 conformance suite pins the semantics any backing must provide.
 
+The substrate admits events by domain: registration and effectiveness acts
+of the trust layer, and lifecycle events of the instruction state machine.
+Admission is a substrate function, not an ownership claim: each domain owns
+the semantics of its own events, and admitting a domain's events never makes
+them another domain's.
+
 The contract in six parts.
 
 Positions. Events append at strictly monotonic positions, 1-based, one
@@ -229,8 +235,8 @@ class AuthoritativeStore:
             raise StoreError("expected position must be a non-negative integer")
         if not isinstance(event_id, str) or not event_id:
             raise StoreError("events require a non-empty unique event identity")
-        if kind not in ("registration-event", "effectiveness-act"):
-            raise StoreError("unknown event kind: the store admits registry and effectiveness events only")
+        if kind not in ("registration-event", "effectiveness-act", "lifecycle-event"):
+            raise StoreError("unknown event kind: the store admits registry, effectiveness and lifecycle events only")
         if not isinstance(event_bytes, bytes):
             raise TypeError("event bytes must be bytes")
         proof_copy = {}

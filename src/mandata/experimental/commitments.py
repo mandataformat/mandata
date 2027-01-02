@@ -109,8 +109,25 @@ DISPATCH_CONTEXT_SCHEMA = ArtifactSchema(
 # the commitment requires. Unknown purpose/slot pairs fail closed: there is
 # no default context shape, because an inappropriate context silently
 # accepted is a binding that means nothing.
+# P7 lifecycle composition: instruction version identifiers derive from
+# blinded commitments whose context binds the version to its lineage and
+# position. Transplantation across lineages or positions cannot recompute,
+# because the binding dimensions are inside the hashed preimage. Content
+# never enters any lifecycle artifact; only the commitment digest does,
+# and the factor never leaves the custody boundary.
+VERSION_CONTEXT_SCHEMA = ArtifactSchema(
+    "instruction-version-context",
+    1,
+    (
+        ("trust_domain", "string"),
+        ("lineage", "string"),
+        ("version_number", "int"),
+    ),
+)
+
 CONTEXT_REQUIREMENTS = {
     ("dispatch-authorization", "destination"): DISPATCH_CONTEXT_SCHEMA,
+    ("instruction-version-binding", "complete-content"): VERSION_CONTEXT_SCHEMA,
 }
 
 _ARTIFACT_REGISTRY = {
@@ -119,6 +136,10 @@ _ARTIFACT_REGISTRY = {
         DISPATCH_CONTEXT_SCHEMA.artifact_type,
         DISPATCH_CONTEXT_SCHEMA.version,
     ): DISPATCH_CONTEXT_SCHEMA,
+    (
+        VERSION_CONTEXT_SCHEMA.artifact_type,
+        VERSION_CONTEXT_SCHEMA.version,
+    ): VERSION_CONTEXT_SCHEMA,
 }
 
 
