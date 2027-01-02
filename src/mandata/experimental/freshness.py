@@ -29,7 +29,7 @@ import hashlib
 import secrets
 
 from .artifacts import ArtifactError, decode_artifact, encode_artifact
-from .freshnessfold import FRESHNESS_REGISTRY, fold_freshness_events
+from .freshnessfold import fold_freshness_events
 from .freshnessschemas import CHALLENGE_ARTIFACT_SCHEMA, FRESHNESS_EVENT_SCHEMA, RECORDS
 from .store import MAX_TIME_MS, validate_time_ms
 
@@ -415,9 +415,8 @@ class FreshnessService:
             state = self.reconstruct()
             for table in (state.consumptions, state.registrations):
                 facts = table.get(artifact_identity)
-                if facts is not None and facts.content_binding == binding:
-                    if table is state.consumptions or facts.context_binding == context_binding:
-                        return FreshnessOutcome(False, event_id, "redelivery", None, facts.position)
+                if facts is not None and facts.content_binding == binding and (table is state.consumptions or facts.context_binding == context_binding):
+                    return FreshnessOutcome(False, event_id, "redelivery", None, facts.position)
             return FreshnessOutcome(False, event_id, "redelivery", None, result.position)
         if refusal == "conflict-race":
             return FreshnessOutcome(

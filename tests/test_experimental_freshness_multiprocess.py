@@ -186,7 +186,7 @@ def consume_loop_worker(path, artifact_identity, artifact_bytes, rounds, queue):
     except Exception as exc:  # noqa: BLE001
         try:
             queue.put(("error", f"{type(exc).__name__}: {exc}"))
-        except Exception:  # noqa: BLE001
+        except Exception:  # noqa: BLE001,S110 - the process is dying; best-effort reporting is all there is
             pass
 
 

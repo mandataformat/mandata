@@ -17,7 +17,7 @@ from mandata.experimental.freshness import (
 from mandata.experimental.freshnessfold import fold_freshness_events
 from mandata.experimental.freshnessschemas import CHALLENGE_ARTIFACT_SCHEMA
 from mandata.experimental.sqlitestore import SqliteAuthoritativeStore
-from mandata.experimental.store import MAX_TIME_MS, AuthoritativeStore
+from mandata.experimental.store import MAX_TIME_MS, AuthoritativeStore, StoreError
 
 DOMAIN = "test-domain"
 
@@ -246,7 +246,7 @@ class TestConflictMatrix:
 
 class TestChallengeLifecycle:
     def mint_and_service(self, now_ms=10_000, valid_for_ms=5000):
-        svc, store = make_service()
+        svc, _store = make_service()
         seeded = iter([b"\x42" * CHALLENGE_NONCE_BYTES])
         out, artifact_bytes = svc.mint_challenge(
             event_id="m1", verifier_identity="verifier-1", purpose="presentation",
@@ -293,7 +293,7 @@ class TestChallengeLifecycle:
         assert out.committed
 
     def test_never_minted_verifies_nothing(self):
-        svc, artifact_bytes, now_ms, _ = self.mint_and_service()
+        _svc, artifact_bytes, now_ms, _ = self.mint_and_service()
         svc2, _ = make_service()  # a registry that never minted it
         out = svc2.consume_challenge(
             event_id="c1", challenge_bytes=artifact_bytes, expected_verifier="verifier-1",
@@ -437,7 +437,7 @@ class TestTimeDiscipline:
 
     def test_malformed_times_rejected(self):
         svc, _ = make_service()
-        with pytest.raises(Exception):
+        with pytest.raises((FreshnessError, StoreError)):
             svc.register_artifact(event_id="e1", artifact_identity="a1", artifact_bytes=b"c", now_ms=1.5)
 
 
@@ -445,7 +445,7 @@ class TestTemporalDistinctions:
     """The second design review's four distinctions, pinned explicitly."""
 
     def test_temporal_refusal_is_not_permanent(self):
-        svc, store = make_service()
+        svc, _store = make_service()
         seeded = iter([b"\x42" * CHALLENGE_NONCE_BYTES])
         out, artifact_bytes = svc.mint_challenge(
             event_id="m1", verifier_identity="v", purpose="p", valid_for_ms=5000, now_ms=10_000,
@@ -468,7 +468,7 @@ class TestTemporalDistinctions:
 
     def test_redelivery_returns_outcome_at_exact_closing_and_after_expiry(self):
         svc, _ = make_service()
-        out, artifact_bytes = svc.mint_challenge(
+        _out, artifact_bytes = svc.mint_challenge(
             event_id="m1", verifier_identity="v", purpose="p", valid_for_ms=5000, now_ms=10_000,
         )
         svc.consume_challenge(
@@ -512,12 +512,12 @@ class TestTemporalDistinctions:
         """At-most-once means possibly zero: an artifact expiring unused
         strands nothing, owes nothing, manufactures nothing."""
         svc, _ = make_service()
-        out, artifact_bytes = svc.mint_challenge(
+        _out, artifact_bytes = svc.mint_challenge(
             event_id="m1", verifier_identity="v", purpose="p", valid_for_ms=100, now_ms=10_000,
         )
         # Never presented. Time passes beyond the window. Nothing happens.
         state = svc.reconstruct()
-        facts = state.challenges[artifact_bytes and state.challenges and list(state.challenges)[0]]
+        facts = state.challenges[next(iter(state.challenges))]
         assert facts.consumed_position is None
         # Late presentation: refused, still no effect, still nothing owed.
         late = svc.consume_challenge(
@@ -643,6 +643,7 @@ class TestEvidenceAdmission:
 
     def test_evidence_record_survives_restart(self):
         import tempfile
+
         from mandata.experimental.sqlitestore import SqliteAuthoritativeStore
         with tempfile.TemporaryDirectory() as tmp:
             path = f"{tmp}/store.db"
@@ -666,11 +667,10 @@ class TestC2IndependentLayers:
     while the window semantics they share is exactly one arithmetic."""
 
     def test_advancing_one_scope_changes_nothing_in_others(self):
-        svc, store = make_service()
+        svc, _store = make_service()
         svc.advance_mark(event_id="m1", mark_scope="credential-revalidation", ordering_signal=100, artifact_bytes=b"sig-1", now_ms=1000, permissibility=lambda *a: None)
         svc.advance_mark(event_id="m2", mark_scope="dispatch-revalidation", ordering_signal=50, artifact_bytes=b"sig-2", now_ms=1001, permissibility=lambda *a: None)
         before = dict(svc.reconstruct().marks)
-        head_before = store.head_position()
         svc.advance_mark(event_id="m3", mark_scope="credential-revalidation", ordering_signal=200, artifact_bytes=b"sig-3", now_ms=1002, permissibility=lambda *a: None)
         after = svc.reconstruct().marks
         assert after["credential-revalidation"] == 200
@@ -685,6 +685,7 @@ class TestC2IndependentLayers:
         and every artifact class consumes it: the divergent reading the
         C2 race would exploit does not exist."""
         import inspect
+
         from mandata.experimental import freshness as freshness_module
         source = inspect.getsource(freshness_module)
         # window arithmetic exists exactly once and every evaluation
@@ -702,6 +703,7 @@ class TestConstructionAudits:
         evaluation, pinned by construction audit: the module surface
         carries no tolerance or skew parameter anywhere."""
         import inspect
+
         from mandata.experimental import freshness as freshness_module
         source = inspect.getsource(freshness_module).lower()
         for forbidden in ("tolerance", "skew", "leeway", "grace_period", "clock_slack"):
@@ -720,6 +722,7 @@ class TestConstructionAudits:
         _, second = svc.mint_challenge(event_id="m2", verifier_identity="v", purpose="p", valid_for_ms=5000, now_ms=10_001)
         assert first != second, "independent mintings must never collide: host randomness is the default"
         import inspect
+
         from mandata.experimental import freshness as freshness_module
         assert "secrets.token_bytes" in inspect.getsource(freshness_module)
 
@@ -727,13 +730,8 @@ class TestConstructionAudits:
         """One trusted-time input governs each act: evaluation and
         application cannot diverge because there is nothing to diverge
         from. The committed record carries exactly the evaluation time."""
-        svc, store = make_service()
-        svc.mint_challenge(event_id="m1", verifier_identity="v", purpose="p", valid_for_ms=1000, now_ms=10_000)
-        artifact = minted_artifact(svc, "m1") if False else None
-        # consume at the final valid instant: acceptance at closing - 1
-        out, artifact_bytes = None, None
         svc2, _ = make_service()
-        mint, artifact_bytes = svc2.mint_challenge(event_id="x1", verifier_identity="v", purpose="p", valid_for_ms=1000, now_ms=10_000)
+        _mint, artifact_bytes = svc2.mint_challenge(event_id="x1", verifier_identity="v", purpose="p", valid_for_ms=1000, now_ms=10_000)
         accepted = svc2.consume_challenge(
             event_id="x2", challenge_bytes=artifact_bytes, expected_verifier="v",
             expected_purpose="p", context_binding="proof", now_ms=10_999,
@@ -757,6 +755,7 @@ class TestP2Composition:
 
     def test_cross_purpose_replay_refused_at_domain_separation(self):
         from nacl.signing import SigningKey
+
         from mandata.experimental.signatures import PROFILE_ED25519, sign_payload, verify_payload
         sk = SigningKey(b"\x0b" * 32)
         artifact = b"cross-type-replay-target"
@@ -789,6 +788,7 @@ class TestP2Composition:
         passes P2 and is then subject to P8's own discipline, so the two
         defenses compose rather than overlap."""
         from nacl.signing import SigningKey
+
         from mandata.experimental.signatures import PROFILE_ED25519, sign_payload, verify_payload
         sk = SigningKey(b"\x0c" * 32)
 
