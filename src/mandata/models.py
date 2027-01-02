@@ -51,6 +51,11 @@ EVENTS = (
     "REVALIDATED",
     "REFUND",
     "DISPUTE",
+    # P6 draft: trust-sequence anchor records, appended when experimental
+    # evidence anchoring integrates into the production chain. Additive:
+    # the type never appears in disabled-experimental operation, and no
+    # v0.6.0 record type, field, hash or verification semantics changes.
+    "TRUST-ANCHOR",
 )
 
 
@@ -533,6 +538,12 @@ class EvidenceRecord:
     # commitment invalidates the record hash, which is the whole point.
     # "" on every other record, which serialise identically.
     destination_commitment: str = ""
+    # P6 draft: set on TRUST-ANCHOR records — the SHA-256 digest of the
+    # trust-sequence anchor artifact bytes this record binds into the
+    # production chain, giving one audit surface. Tagged in the canonical
+    # form exactly like the other optional digests, so records without it
+    # serialise byte-identically to v0.6.0.
+    anchor_digest: str = ""
 
     def __post_init__(self) -> None:
         # Digest-valued canonical fields must be well-formed lowercase hex
@@ -543,6 +554,7 @@ class EvidenceRecord:
         for value, name in (
             (self.artifact_digest, "artifact_digest"),
             (self.destination_commitment, "destination_commitment"),
+            (self.anchor_digest, "anchor_digest"),
         ):
             if value and (
                 len(value) != 64
@@ -561,6 +573,13 @@ class EvidenceRecord:
             )
         if self.artifact_digest and self.destination_commitment:
             raise ValueError("a record cannot carry both artifact and destination digests")
+        # P6: the anchor reference is the whole content of its record type.
+        if self.anchor_digest and self.event != "TRUST-ANCHOR":
+            raise ValueError("anchor_digest is only valid on TRUST-ANCHOR records")
+        if self.event == "TRUST-ANCHOR" and not self.anchor_digest:
+            raise ValueError("a TRUST-ANCHOR record without its anchor reference is meaningless")
+        if self.anchor_digest and (self.artifact_digest or self.destination_commitment):
+            raise ValueError("a record cannot carry both anchor and other digests")
 
     @property
     def reason(self) -> str:
@@ -619,6 +638,8 @@ class EvidenceRecord:
             fields += ["MMF-ARTIFACT-DIGEST-v1", self.artifact_digest]
         if self.destination_commitment:
             fields += ["MMF-DEST-COMMIT-v1", self.destination_commitment]
+        if self.anchor_digest:
+            fields += ["MMF-TRUST-ANCHOR-v1", self.anchor_digest]
         fields.append(self.prev_hash)
         return lp_fields(*fields)
 
