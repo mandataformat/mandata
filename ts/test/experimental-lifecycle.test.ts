@@ -1008,6 +1008,45 @@ describe("TestRecurrence", () => {
     assert.ok(outcome.refusal!.includes("one-shot"));
   });
 
+  test("recurring void releases occurrence for fresh evaluation", async () => {
+    // The unclaimed void releases the occurrence reservation according to
+    // policy without restoring anything else. A stuck occurrence
+    // reservation would be conservation by paralysis: the occurrence could
+    // never be spent nor released, which is not a state the contract
+    // admits for a policy void.
+    const { occurrenceState } = await import("../src/experimental/lifecyclefold");
+    const h = setupRecurring();
+    const state = foldLifecycleEvents(h.store.eventsTo());
+    const version = state.lineages.get("lineage-1")!.headVersion!;
+    assert.ok(
+      h.service.authorize({
+        eventId: h.eid("authz"),
+        transaction: "tx-jan",
+        lineage: "lineage-1",
+        version,
+        approvalIdentity: null,
+        authorizationIdentity: "authz-jan",
+        nowMs: h.clock,
+        occurrenceIdentity: "2027-01",
+      }).accepted,
+    );
+    const outcome = h.service.void({ eventId: h.eid("void"), transaction: "tx-jan", cause: "policy", nowMs: h.clock });
+    assert.ok(outcome.accepted, outcome.refusal ?? "");
+    const after = foldLifecycleEvents(h.store.eventsTo());
+    assert.equal(occurrenceState(after.lineages.get("lineage-1")!, "2027-01")[0], "free");
+    const fresh = h.service.authorize({
+      eventId: h.eid("authz"),
+      transaction: "tx-jan-b",
+      lineage: "lineage-1",
+      version,
+      approvalIdentity: null,
+      authorizationIdentity: "authz-jan-b",
+      nowMs: h.clock,
+      occurrenceIdentity: "2027-01",
+    });
+    assert.ok(fresh.accepted, fresh.refusal ?? "");
+  });
+
   test("recurring requires occurrence identity", () => {
     const h = setupRecurring();
     const state = foldLifecycleEvents(h.store.eventsTo());

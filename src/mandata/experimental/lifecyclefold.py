@@ -421,8 +421,7 @@ def fold_lifecycle_events(events) -> LifecycleState:
             attempts[tx] = dataclasses.replace(att, state="voided", void_cause=fields["cause"])
             lin = lineages[lineage_id]
             cause = fields["cause"]
-            occurrence = fields["occurrence_identity"]
-            if lin.recurring and occurrence is not None and cause not in ("cancellation", "expiry"):
+            if lin.recurring and cause not in ("cancellation", "expiry"):
                 # Recurring occurrences release per occurrence; cancellation
                 # and expiry terminate the whole lineage below regardless.
                 for entry in lin.occurrences:

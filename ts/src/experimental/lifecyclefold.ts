@@ -403,8 +403,7 @@ export function foldLifecycleEvents(events: readonly AppliedEvent[]): LifecycleS
       attempts.set(tx as string, { ...att, state: "voided", voidCause: fields["cause"] as string });
       const lin = lineages.get(lineageId as string) as LineageFacts;
       const cause = fields["cause"] as string;
-      const occurrence = fields["occurrence_identity"] as string | null;
-      if (lin.recurring && occurrence !== null && cause !== "cancellation" && cause !== "expiry") {
+      if (lin.recurring && cause !== "cancellation" && cause !== "expiry") {
         for (const entry of lin.occurrences) {
           if (entry[2] === tx) {
             lineages.set(lineageId as string, withOccurrence(lin, entry[0], "free", null));

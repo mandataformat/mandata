@@ -897,6 +897,37 @@ class TestRecurrence:
         assert not outcome.accepted
         assert "one-shot" in outcome.refusal
 
+    def test_recurring_void_releases_occurrence_for_fresh_evaluation(self):
+        # The unclaimed void releases the occurrence reservation according
+        # to policy without restoring anything else. A stuck occurrence
+        # reservation would be conservation by paralysis: the occurrence
+        # could never be spent nor released, which is not a state the
+        # contract admits for a policy void.
+        h = self.setup_recurring()
+        state = fold_lifecycle_events(h.store.events_to())
+        version = state.lineages["lineage-1"].head_version
+        assert h.service.authorize(
+            event_id=h.eid("authz"), transaction="tx-jan", lineage="lineage-1",
+            version=version, approval_identity=None,
+            authorization_identity="authz-jan", now_ms=h.clock,
+            occurrence_identity="2027-01",
+        ).accepted
+        outcome = h.service.void(
+            event_id=h.eid("void"), transaction="tx-jan", cause="policy", now_ms=h.clock,
+        )
+        assert outcome.accepted, outcome.refusal
+        state = fold_lifecycle_events(h.store.events_to())
+        from mandata.experimental.lifecyclefold import occurrence_state
+        assert occurrence_state(state.lineages["lineage-1"], "2027-01")[0] == "free"
+        # and the same occurrence evaluates fresh under current authority
+        fresh = h.service.authorize(
+            event_id=h.eid("authz"), transaction="tx-jan-b", lineage="lineage-1",
+            version=version, approval_identity=None,
+            authorization_identity="authz-jan-b", now_ms=h.clock,
+            occurrence_identity="2027-01",
+        )
+        assert fresh.accepted, fresh.refusal
+
     def test_recurring_requires_occurrence_identity(self):
         h = self.setup_recurring()
         state = fold_lifecycle_events(h.store.events_to())
