@@ -3,7 +3,11 @@
 import pytest
 from nacl.signing import SigningKey
 
-from mandata.experimental.anchorpolicy import PolicyError, TrustedCadencePolicy, TrustedWitnessPolicy
+from mandata.experimental.anchorpolicy import (
+    PolicyError,
+    TrustedCadencePolicy,
+    TrustedWitnessPolicy,
+)
 from mandata.experimental.assurance import (
     ROW_EXISTENCE,
     ROW_INDEPENDENT,
