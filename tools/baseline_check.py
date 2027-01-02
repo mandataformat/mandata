@@ -108,27 +108,37 @@ expected_states = {
 # journal_mode=WAL on open, which rewrites the database header even for
 # read-only inspection, so probing the fixture file directly would mutate
 # the very baseline this gate exists to protect. Every probe runs against
-# a temporary byte-copy; the original is never opened writable.
+# a temporary byte-copy inside a managed temporary directory; the original
+# is never opened writable. The connection is closed before cleanup so the
+# WAL and SHM companion files are never removed from underneath an open
+# database, and the directory context guarantees cleanup on failure paths
+# exactly as on success paths.
 import shutil
 import tempfile
 
-_fixture_copy = tempfile.NamedTemporaryFile(prefix="legacy-v050-probe-", suffix=".db", delete=False)
-_fixture_copy.close()
-shutil.copyfile(BASELINE / "fixtures" / "legacy-v050.db", _fixture_copy.name)
-try:
-    store = SQLiteStore(_fixture_copy.name)
-    bad = []
-    for txid, want in expected_states.items():
-        rec = store.get_tx(txid)
-        got = rec.status if rec else "MISSING"
-        if got != want:
-            bad.append(f"{txid}: {got} vs {want}")
-    if bad:
-        failures.append(f"SQLite fixture states diverge: {bad}")
-    else:
-        print(f"  v0.5.0 store readable: {len(expected_states)} transactions in recorded states")
-except Exception as e:  # noqa: BLE001 - the exception type is the recorded behavior
-    failures.append(f"SQLite fixture unreadable: {type(e).__name__}: {e}")
+with tempfile.TemporaryDirectory(prefix="legacy-v050-probe-") as probe_dir:
+    probe_db = str(Path(probe_dir) / "legacy-v050.db")
+    shutil.copyfile(BASELINE / "fixtures" / "legacy-v050.db", probe_db)
+    store = None
+    try:
+        store = SQLiteStore(probe_db)
+        bad = []
+        for txid, want in expected_states.items():
+            rec = store.get_tx(txid)
+            got = rec.status if rec else "MISSING"
+            if got != want:
+                bad.append(f"{txid}: {got} vs {want}")
+        if bad:
+            failures.append(f"SQLite fixture states diverge: {bad}")
+        else:
+            print(f"  v0.5.0 store readable: {len(expected_states)} transactions in recorded states")
+    except Exception as e:  # noqa: BLE001 - the exception type is the recorded behavior
+        failures.append(f"SQLite fixture unreadable: {type(e).__name__}: {e}")
+    finally:
+        if store is not None:
+            # Closing flushes and removes the WAL/SHM companions cleanly
+            # before the temporary directory is removed.
+            store._conn.close()
 
 print("[4/4] historical evidence chain compatibility")
 from mandata.models import EvidenceRecord
