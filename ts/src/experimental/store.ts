@@ -229,6 +229,96 @@ export class AuthoritativeStore {
     return { committed: true, position: head + 1, reason: "committed" };
   }
 
+  transactGroup(
+    expectedPosition: number,
+    items: readonly { eventId: string; eventBytes: Buffer; kind: string; proofs?: Record<string, Buffer | null> }[],
+    timeSource: () => number,
+    authorize: (snapshot: readonly AppliedEvent[], nowMs: number) => string | null,
+  ): TransactResult {
+    // The multi-event atomic mutation path: one serialized decision
+    // commits every item or none. Time is established inside the
+    // serialization: the trusted clock is sampled here, before
+    // evaluation, and the single sample governs authorization,
+    // continuity checking and every item's recorded application time.
+    this.checkNotAuthorizing();
+    if (!Number.isInteger(expectedPosition) || expectedPosition < 0) {
+      throw new StoreError("expected position must be a non-negative integer");
+    }
+    if (!Array.isArray(items) || items.length === 0) {
+      throw new StoreError("a transaction group requires at least one item");
+    }
+    if (typeof timeSource !== "function") {
+      throw new StoreError("the trusted time source must be callable");
+    }
+    const prepared: { eventId: string; eventBytes: Buffer; kind: string; proofs: Record<string, Buffer | null> }[] = [];
+    const seenIds = new Set<string>();
+    for (const item of items) {
+      if (typeof item.eventId !== "string" || item.eventId.length === 0) {
+        throw new StoreError("events require a non-empty unique event identity");
+      }
+      if (seenIds.has(item.eventId)) {
+        throw new StoreError("duplicate event identity within a transaction group");
+      }
+      seenIds.add(item.eventId);
+      if (item.kind !== "registration-event" && item.kind !== "effectiveness-act" && item.kind !== "lifecycle-event" && item.kind !== "freshness-event") {
+        throw new StoreError("unknown event kind: the store admits registry, effectiveness, lifecycle and freshness events only");
+      }
+      if (!Buffer.isBuffer(item.eventBytes)) {
+        throw new TypeError("event bytes must be a Buffer");
+      }
+      const proofCopy: Record<string, Buffer | null> = {};
+      for (const [role, proof] of Object.entries(item.proofs ?? {})) {
+        if (proof !== null && !Buffer.isBuffer(proof)) {
+          throw new TypeError("proofs must be Buffers or null");
+        }
+        proofCopy[role] = proof === null ? null : Buffer.from(proof);
+      }
+      prepared.push({ eventId: item.eventId, eventBytes: Buffer.from(item.eventBytes), kind: item.kind, proofs: proofCopy });
+    }
+    const sample = timeSource();
+    validateTimeMs(sample);
+    const nowMs = sample;
+    if (nowMs < this.maxObservedMs) {
+      return { committed: false, position: this.events.length, reason: "clock_rollback" };
+    }
+    const existing = prepared.filter((item) => this.byId.has(item.eventId));
+    if (existing.length > 0) {
+      const allRedelivered = existing.length === prepared.length && existing.every((item) => this.byId.get(item.eventId)!.equals(item.eventBytes));
+      if (allRedelivered) {
+        this.maxObservedMs = Math.max(this.maxObservedMs, nowMs);
+        return { committed: true, position: this.events.length, reason: "idempotent_redelivery" };
+      }
+      return { committed: false, position: this.events.length, reason: "event_conflict" };
+    }
+    const head = this.events.length;
+    if (expectedPosition !== head) {
+      return { committed: false, position: head, reason: "position_conflict" };
+    }
+    this.maxObservedMs = Math.max(this.maxObservedMs, nowMs);
+    this.authorizing = true;
+    let refusal: string | null;
+    try {
+      refusal = authorize(this.snapshotEvents(), nowMs);
+    } finally {
+      this.authorizing = false;
+    }
+    if (refusal !== null) {
+      return { committed: false, position: head, reason: refusal };
+    }
+    prepared.forEach((item, index) => {
+      this.events.push({
+        position: head + 1 + index,
+        eventId: item.eventId,
+        eventBytes: item.eventBytes,
+        kind: item.kind,
+        proofs: Object.freeze(item.proofs),
+        appliedAtMs: nowMs,
+      });
+      this.byId.set(item.eventId, item.eventBytes);
+    });
+    return { committed: true, position: head + prepared.length, reason: "committed" };
+  }
+
   eventsTo(position?: number): readonly AppliedEvent[] {
     // Positions are exact: negative values, non-integers and positions
     // beyond the head are contract violations, never silent clamping,

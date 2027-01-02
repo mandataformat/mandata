@@ -1,109 +1,89 @@
-/** P8 multi-process worker (EXPERIMENTAL). One child process performing
- * exactly one freshness act against the shared SQLite-backed store,
- * mirroring the Python worker. Real signature verification everywhere:
- * the actor wall is never decoration, not even in a serialization-focused
- * campaign. Not a test file itself; forked by the campaign tests. */
+/** Worker entry for the P8 multiprocess campaigns (EXPERIMENTAL). */
 
-import { FreshnessService } from "../src/experimental/freshness";
-import { PROFILE_ED25519, signPayload, verifyPayload } from "../src/experimental/signatures";
+import { createHash, createPrivateKey, createPublicKey } from "node:crypto";
+import { FreshnessService, ArtifactFacts } from "../src/experimental/freshness";
 import { SqliteAuthoritativeStore } from "../src/experimental/sqlitestore";
-import { privateKeyFromSeedHex, publicKeyHex } from "../src/ed25519";
+import { PROFILE_ED25519, signPayload, verifyPayload } from "../src/experimental/signatures";
 
-const DOMAIN = "freshness-multiprocess";
-const AUTHORITY_SEED_HEX = "07".repeat(32);
+const DOMAIN = "freshness-mp-domain";
+const AUTHORITY_SEED = Buffer.alloc(32, 7);
 
-const authorityKey = privateKeyFromSeedHex(AUTHORITY_SEED_HEX);
-const authorityVkHex = publicKeyHex(authorityKey);
-
-function verifier(artifactBytes: Buffer, proofs: Record<string, Buffer | null>): true | string {
-  const proof = (proofs ?? {})["authority"];
-  if (proof == null) {
-    return "no authority proof presented";
-  }
-  const decision = verifyPayload(authorityVkHex, proof, {
-    expectedProfile: PROFILE_ED25519,
-    purpose: "freshness-artifact",
-    payloadBytes: artifactBytes,
-    expectedSigner: "test-authority",
-  });
-  return decision.valid ? true : `signature invalid: ${decision.reason}`;
+function seedKeypair() {
+  const pkcs8 = Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), AUTHORITY_SEED]);
+  const privateKey = createPrivateKey({ key: pkcs8, format: "der", type: "pkcs8" });
+  const publicKeyHex = createPublicKey(privateKey).export({ format: "der", type: "spki" }).subarray(-32).toString("hex");
+  return { privateKey, publicKeyHex };
 }
 
-function signArtifact(artifactBytes: Buffer): Record<string, Buffer | null> {
+function verifier(binding: Buffer, proofs: Record<string, Buffer | null>): true | string {
+  const proof = (proofs ?? {})["authority"];
+  if (proof == null) return "no authority proof";
+  const decision = verifyPayload(seedKeypair().publicKeyHex, proof, {
+    expectedProfile: PROFILE_ED25519,
+    purpose: "freshness-artifact",
+    payloadBytes: binding,
+    expectedSigner: "mp-authority",
+  });
+  return decision.valid ? true : "invalid";
+}
+
+export function proofsFor(artifactBytes: Buffer): Record<string, Buffer> {
+  const digest = createHash("sha256").update(artifactBytes).digest();
   return {
-    authority: signPayload(authorityKey, {
+    authority: signPayload(seedKeypair().privateKey, {
       profile: PROFILE_ED25519,
       purpose: "freshness-artifact",
-      signer: "test-authority",
+      signer: "mp-authority",
       keyVersion: 1,
-      payloadBytes: artifactBytes,
+      payloadBytes: digest,
     }),
   };
 }
 
-interface Task {
-  mode: "consume" | "challenge" | "crash-loop";
-  path: string;
-  worker: number;
-  artifactIdentity?: string;
-  artifactHex?: string;
-  challengeHex?: string;
-  rounds?: number;
+export function extractor(artifactBytes: Buffer): ArtifactFacts {
+  const parts: Record<string, string> = {};
+  for (const segment of artifactBytes.toString().split("|")) {
+    const idx = segment.indexOf(":");
+    parts[segment.slice(0, idx)] = segment.slice(idx + 1);
+  }
+  return { artifactIdentity: parts["id"], contextBinding: parts["ctx"] || null };
 }
 
-process.on("message", (task: Task) => {
-  void (async () => {
-    try {
-      const store = new SqliteAuthoritativeStore(task.path);
-      const svc = new FreshnessService(store, { trustDomain: DOMAIN, artifactVerifier: verifier });
-      if (task.mode === "crash-loop") {
-        // The crash target: consumption attempts in a tight loop, each
-        // with a distinct identity so every commit is independent
-        // evidence. The parent kills this process with SIGKILL at an
-        // uncontrolled instant; what the campaign pins is what the
-        // STORE looks like afterwards, never the timing.
-        const artifactBytes = Buffer.from(task.artifactHex as string, "hex");
-        for (let index = 0; index < (task.rounds as number); index += 1) {
-          svc.consumeArtifact({
-            eventId: `loop-consume-${index}`,
-            artifactIdentity: `${task.artifactIdentity}-${index}`,
-            artifactBytes,
-            contextBinding: "crash-context",
-            nowMs: 3_000_000 + index,
-            proofs: signArtifact(artifactBytes),
-          });
-        }
-        process.send?.({ status: "done", survived: true });
-        store.close();
-        process.exit(0);
-      }
-      if (task.mode === "consume") {
-        const artifactBytes = Buffer.from(task.artifactHex as string, "hex");
-        const out = svc.consumeArtifact({
-          eventId: `consume-w${task.worker}`,
-          artifactIdentity: task.artifactIdentity as string,
-          artifactBytes,
-          contextBinding: "race-context",
-          nowMs: 2_000_000 + task.worker,
-          proofs: signArtifact(artifactBytes),
-        });
-        process.send?.({ status: "done", committed: out.committed, disposition: out.disposition });
-      } else {
-        const out = svc.consumeChallenge({
-          eventId: `ch-consume-w${task.worker}`,
-          challengeBytes: Buffer.from(task.challengeHex as string, "hex"),
-          expectedVerifier: "race-verifier",
-          expectedPurpose: "race-purpose",
-          contextBinding: "race-proof",
-          nowMs: 2_000_000 + task.worker,
-        });
-        process.send?.({ status: "done", committed: out.committed, disposition: out.disposition });
-      }
-      store.close();
-      process.exit(0);
-    } catch (error) {
-      process.send?.({ status: "error", error: `${(error as Error).name}: ${(error as Error).message}` });
-      process.exit(1);
-    }
-  })();
-});
+export function makeMpService(dbPath: string, startMs: number) {
+  let now = startMs;
+  const clock = () => {
+    const value = now;
+    now += 1;
+    return value;
+  };
+  const store = new SqliteAuthoritativeStore(dbPath);
+  const service = new FreshnessService(store, { trustDomain: DOMAIN, artifactVerifier: verifier, trustedClock: clock });
+  return { service, store };
+}
+
+function main() {
+  const [, , dbPath, artifactB64, context, workerIndexStr, mode] = process.argv;
+  const workerIndex = parseInt(workerIndexStr, 10);
+  const artifact = Buffer.from(artifactB64, "base64");
+  const { service, store } = makeMpService(dbPath, 1700000000000 + 10000 + workerIndex);
+  let outcome;
+  if (mode === "conflict" && workerIndex % 2 === 1) {
+    const conflicting = Buffer.concat([artifact, Buffer.from("|extra:conflicting-content")]);
+    outcome = service.consumeArtifact({
+      eventId: `conflict-${workerIndex}`, artifactBytes: conflicting,
+      extractFacts: extractor, contextBinding: context, proofs: proofsFor(conflicting),
+    });
+  } else {
+    const useContext = mode === "context" ? (workerIndex % 2 === 0 ? "right" : "wrong-transplant-attempt") : context;
+    outcome = service.consumeArtifact({
+      eventId: `consume-${workerIndex}`, artifactBytes: artifact,
+      extractFacts: extractor, contextBinding: useContext, proofs: proofsFor(artifact),
+    });
+  }
+  process.stdout.write(JSON.stringify({ worker: workerIndex, committed: outcome.committed, disposition: outcome.disposition }) + "\n");
+  store.close();
+}
+
+if (require.main === module) {
+  main();
+}

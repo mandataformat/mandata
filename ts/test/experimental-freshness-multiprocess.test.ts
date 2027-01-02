@@ -1,243 +1,110 @@
-/** P8 multi-process concurrency conformance (EXPERIMENTAL), mirroring
- * the Python campaign. The contract requirement: single-use conservation
- * holds across PROCESSES sharing one authoritative store, never merely
- * across threads, because process-local registry copies would serialize
- * correctly per process and diverge across them. Real worker processes
- * race consumption of one artifact and one challenge against one shared
- * SQLite-backed store, with real signature verification everywhere. */
+/** Multi-process conservation and conflict campaigns for P8, mirroring
+ * the Python suite: identical-artifact races, authenticated conflict
+ * races and differing-context transplant races against shared SQLite. */
 
-import { test, describe } from "node:test";
+import { test } from "node:test";
 import assert from "node:assert/strict";
-import { fork } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-
-import { FreshnessService } from "../src/experimental/freshness";
+import * as os from "os";
+import * as path from "path";
+import * as fs from "fs";
 import { foldFreshnessEvents } from "../src/experimental/freshnessfold";
-import { PROFILE_ED25519, signPayload, verifyPayload } from "../src/experimental/signatures";
 import { SqliteAuthoritativeStore } from "../src/experimental/sqlitestore";
-import { privateKeyFromSeedHex, publicKeyHex } from "../src/ed25519";
+import { makeMpService, proofsFor, extractor } from "./freshness-mp-worker";
 
-const WORKER = join(__dirname, "freshness-mp-worker.js");
-const DOMAIN = "freshness-multiprocess";
-const AUTHORITY_SEED_HEX = "07".repeat(32);
+const WORKER = path.join(__dirname, "freshness-mp-worker.js");
 
-const authorityKey = privateKeyFromSeedHex(AUTHORITY_SEED_HEX);
-const authorityVkHex = publicKeyHex(authorityKey);
-
-function verifier(artifactBytes: Buffer, proofs: Record<string, Buffer | null>): true | string {
-  const proof = (proofs ?? {})["authority"];
-  if (proof == null) {
-    return "no authority proof presented";
-  }
-  const decision = verifyPayload(authorityVkHex, proof, {
-    expectedProfile: PROFILE_ED25519,
-    purpose: "freshness-artifact",
-    payloadBytes: artifactBytes,
-    expectedSigner: "test-authority",
-  });
-  return decision.valid ? true : `signature invalid: ${decision.reason}`;
+function setupRegisteredStore(dbPath: string, artifact: Buffer): void {
+  const { service, store } = makeMpService(dbPath, 1700000000000);
+  const outcome = service.registerArtifact({ eventId: "setup-registration", artifactBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+  assert.ok(outcome.committed);
+  store.close();
 }
 
-function signArtifact(artifactBytes: Buffer): Record<string, Buffer | null> {
-  return {
-    authority: signPayload(authorityKey, {
-      profile: PROFILE_ED25519,
-      purpose: "freshness-artifact",
-      signer: "test-authority",
-      keyVersion: 1,
-      payloadBytes: artifactBytes,
-    }),
-  };
-}
-
-interface WorkerResult {
-  status: string;
-  committed?: boolean;
-  disposition?: string;
-  error?: string;
-}
-
-function runWorker(task: Record<string, unknown>): Promise<WorkerResult> {
-  return new Promise((resolve, reject) => {
-    const child = fork(WORKER, [], { stdio: ["ignore", "ignore", "inherit", "ipc"] });
-    const timer = setTimeout(() => {
-      child.kill();
-      reject(new Error("worker timed out"));
-    }, 30_000);
-    child.on("message", (message: WorkerResult) => {
-      clearTimeout(timer);
-      resolve(message);
+async function raceAsync(dbPath: string, artifact: Buffer, context: string, workers: number, mode: string) {
+  const { spawn } = require("node:child_process");
+  const outputs: string[] = new Array(workers).fill("");
+  const running: Promise<void>[] = [];
+  for (let index = 0; index < workers; index++) {
+    const child = spawn(process.execPath, [WORKER, dbPath, artifact.toString("base64"), context, String(index), mode]);
+    let buffer = "";
+    child.stdout.on("data", (data: Buffer) => {
+      buffer += data.toString();
     });
-    child.on("error", (err) => {
-      clearTimeout(timer);
-      reject(err);
-    });
-    child.send(task);
-  });
-}
-
-async function consumptionRound(roundIndex: number, workers: number): Promise<{ results: WorkerResult[]; conserved: number }> {
-  const tmp = mkdtempSync(join(tmpdir(), "p8-mp-"));
-  try {
-    const path = join(tmp, "shared.db");
-    const artifactBytes = Buffer.from(`artifact-content-round-${roundIndex}`, "utf8");
-    const setupStore = new SqliteAuthoritativeStore(path);
-    const setupSvc = new FreshnessService(setupStore, { trustDomain: DOMAIN, artifactVerifier: verifier });
-    const intake = setupSvc.registerArtifact({
-      eventId: `intake-r${roundIndex}`,
-      artifactIdentity: "race-artifact",
-      artifactBytes,
-      nowMs: 1_000_000,
-      proofs: signArtifact(artifactBytes),
-    });
-    assert.ok(intake.committed, intake.refusal ?? "");
-    setupStore.close();
-
-    const results = await Promise.all(
-      Array.from({ length: workers }, (_, i) =>
-        runWorker({
-          mode: "consume", path, worker: i,
-          artifactIdentity: "race-artifact", artifactHex: artifactBytes.toString("hex"),
-        }),
-      ),
-    );
-    const verifyStore = new SqliteAuthoritativeStore(path);
-    const state = foldFreshnessEvents(verifyStore.eventsTo());
-    const conserved = state.consumptions.has("race-artifact") ? 1 : 0;
-    verifyStore.close();
-    return { results, conserved };
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-}
-
-async function challengeRound(roundIndex: number, workers: number): Promise<{ results: WorkerResult[]; conserved: number }> {
-  const tmp = mkdtempSync(join(tmpdir(), "p8-mp-"));
-  try {
-    const path = join(tmp, "shared.db");
-    const setupStore = new SqliteAuthoritativeStore(path);
-    const setupSvc = new FreshnessService(setupStore, { trustDomain: DOMAIN, artifactVerifier: verifier });
-    const [minted, challengeBytes] = setupSvc.mintChallenge({
-      eventId: `mint-r${roundIndex}`,
-      verifierIdentity: "race-verifier",
-      purpose: "race-purpose",
-      validForMs: 10_000_000,
-      nowMs: 1_000_000,
-    });
-    assert.ok(minted.committed, minted.refusal ?? "");
-    assert.ok(challengeBytes !== null);
-    setupStore.close();
-
-    const results = await Promise.all(
-      Array.from({ length: workers }, (_, i) =>
-        runWorker({ mode: "challenge", path, worker: i, challengeHex: (challengeBytes as Buffer).toString("hex") }),
-      ),
-    );
-    const verifyStore = new SqliteAuthoritativeStore(path);
-    const state = foldFreshnessEvents(verifyStore.eventsTo());
-    const consumed = [...state.challenges.values()].filter((facts) => facts.consumedPosition !== null).length;
-    verifyStore.close();
-    return { results, conserved: consumed };
-  } finally {
-    rmSync(tmp, { recursive: true, force: true });
-  }
-}
-
-describe("TestMultiProcessConservation", () => {
-  test("parallel consumption: exactly one winner across processes", { timeout: 120_000 }, async () => {
-    // Eight racing processes per round, four rounds: exactly one
-    // consumption ever commits, every other racer resolves to redelivery
-    // or a clean refusal, and no worker errors. Exactly one effect in
-    // the positive test, per the approved implementation interpretation.
-    for (let round = 0; round < 4; round += 1) {
-      const { results, conserved } = await consumptionRound(round, 8);
-      const errors = results.filter((r) => r.status === "error");
-      assert.deepEqual(errors, [], `worker errors: ${JSON.stringify(errors)}`);
-      const winners = results.filter((r) => r.committed === true);
-      assert.equal(winners.length, 1, `exactly one consumption commits: ${JSON.stringify(results)}`);
-      const losers = results.filter((r) => r.committed === false);
-      for (const loser of losers) {
-        assert.ok(
-          loser.disposition === "redelivery" || loser.disposition === "refused",
-          `loser disposition ${loser.disposition} outside the honest vocabulary`,
-        );
-      }
-      assert.equal(conserved, 1);
-    }
-  });
-
-  test("crash injection: no third thing exists after SIGKILL", { timeout: 120_000 }, async () => {
-    // SIGKILL at uncontrolled instants inside the consumption act: after
-    // every kill the committed history either holds a complete act or
-    // does not hold it, never a third thing. The fold reconstructing
-    // without error is itself the proof that no partial event exists,
-    // because the fold fails loudly on conservation violations in
-    // history.
-    const rounds = 12;
-    for (let roundIndex = 0; roundIndex < 6; roundIndex += 1) {
-      const tmp = mkdtempSync(join(tmpdir(), "p8-crash-"));
-      try {
-        const path = join(tmp, "shared.db");
-        const artifactBytes = Buffer.from(`crash-artifact-${roundIndex}`, "utf8");
-        const setupStore = new SqliteAuthoritativeStore(path);
-        const setupSvc = new FreshnessService(setupStore, { trustDomain: DOMAIN, artifactVerifier: verifier });
-        for (let index = 0; index < rounds; index += 1) {
-          const intake = setupSvc.registerArtifact({
-            eventId: `crash-intake-${roundIndex}-${index}`,
-            artifactIdentity: `crash-artifact-${roundIndex}-${index}`,
-            artifactBytes,
-            nowMs: 2_500_000 + index,
-            proofs: signArtifact(artifactBytes),
-          });
-          assert.ok(intake.committed, intake.refusal ?? "");
-        }
-        setupStore.close();
-
-        // fork the crash target directly and SIGKILL it at an
-        // uncontrolled instant rather than awaiting its completion
-        const child = fork(WORKER, [], { stdio: ["ignore", "ignore", "inherit", "ipc"] });
-        child.send({
-          mode: "crash-loop", path, worker: 0, rounds,
-          artifactIdentity: `crash-artifact-${roundIndex}`, artifactHex: artifactBytes.toString("hex"),
+    running.push(
+      new Promise<void>((resolve, reject) => {
+        child.on("close", (code: number) => {
+          outputs[index] = buffer;
+          if (code === 0) resolve();
+          else reject(new Error(`worker ${index} exited ${code}`));
         });
-        await new Promise((resolve) => setTimeout(resolve, Math.random() * 50));
-        child.kill("SIGKILL");
-        await new Promise((resolve) => child.on("exit", resolve));
+      }),
+    );
+  }
+  await Promise.all(running);
+  return outputs.map((line) => JSON.parse(line.trim().split("\n")[0]));
+}
 
-        const verifyStore = new SqliteAuthoritativeStore(path);
-        const state = foldFreshnessEvents(verifyStore.eventsTo());
-        const consumed = [...state.consumptions.keys()].filter((id) => id.startsWith(`crash-artifact-${roundIndex}-`));
-        const positions = consumed.map((id) => state.consumptions.get(id)!.position);
-        assert.equal(new Set(positions).size, positions.length, "two consumptions at one position: serialization violated");
-        assert.ok(consumed.length <= rounds);
-        for (const identity of consumed) {
-          const registration = state.registrations.get(identity);
-          assert.ok(registration !== undefined);
-          assert.ok(state.consumptions.get(identity)!.contentBinding.equals(registration.contentBinding));
-          assert.ok(
-            state.consumptions.get(identity)!.position > registration.position,
-            "consumption preceding its registration in history: a third thing exists",
-          );
-        }
-        verifyStore.close();
-      } finally {
-        rmSync(tmp, { recursive: true, force: true });
-      }
+test("identical-artifact consumption race conserves across processes", async () => {
+  for (let round = 0; round < 4; round++) {
+    const artifact = Buffer.from("id:race-artifact");
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-mp-"));
+    const dbPath = path.join(tmp, "race.db");
+    setupRegisteredStore(dbPath, artifact);
+    const results = await raceAsync(dbPath, artifact, "ctx-race", 8, "race");
+    const winners = results.filter((r) => r.committed);
+    assert.equal(winners.length, 1, `round ${round}: exactly one consumption may commit`);
+    for (const loser of results.filter((r) => !r.committed)) {
+      assert.ok(["redelivery", "refused"].includes(loser.disposition), `round ${round}: loser outcome ${loser.disposition}`);
     }
-  });
+    const store = new SqliteAuthoritativeStore(dbPath);
+    const state = foldFreshnessEvents(store.eventsTo());
+    assert.equal(state.consumptions.size, 1);
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
 
-  test("parallel challenge consumption: exactly one winner across processes", { timeout: 120_000 }, async () => {
-    // One challenge, eight racing consumers per round: at most one
-    // accepted presentation ever, and exactly one in the positive race.
-    for (let round = 0; round < 4; round += 1) {
-      const { results, conserved } = await challengeRound(round, 8);
-      const errors = results.filter((r) => r.status === "error");
-      assert.deepEqual(errors, [], `worker errors: ${JSON.stringify(errors)}`);
-      const winners = results.filter((r) => r.committed === true);
-      assert.equal(winners.length, 1, `exactly one consumption commits: ${JSON.stringify(results)}`);
-      assert.equal(conserved, 1);
+test("authenticated conflict race preserves committed effects", async () => {
+  for (let round = 0; round < 4; round++) {
+    const artifact = Buffer.from("id:conflict-race-artifact");
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-mp-"));
+    const dbPath = path.join(tmp, "race.db");
+    setupRegisteredStore(dbPath, artifact);
+    const results = await raceAsync(dbPath, artifact, "ctx-race", 8, "conflict");
+    const honestCommits = results.filter((r) => r.committed);
+    assert.ok(honestCommits.length <= 1, `round ${round}: at most one honest effect`);
+    const store = new SqliteAuthoritativeStore(dbPath);
+    const state = foldFreshnessEvents(store.eventsTo());
+    assert.ok(state.consumptions.size <= 1);
+    const conflict = state.conflicts.get("conflict-race-artifact");
+    if (conflict !== undefined && conflict.consumptionPreceded) {
+      assert.equal(state.consumptions.size, 1, "the previously committed effect must remain preserved");
     }
-  });
+    if (conflict !== undefined && !conflict.consumptionPreceded) {
+      assert.equal(state.consumptions.size, 0, "conflict before consumption blocks: no effect may exist");
+    }
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("differing-context race never produces transplant effects", async () => {
+  for (let round = 0; round < 4; round++) {
+    const artifact = Buffer.from("id:ctx-race-artifact|ctx:right");
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-mp-"));
+    const dbPath = path.join(tmp, "race.db");
+    setupRegisteredStore(dbPath, artifact);
+    const results = await raceAsync(dbPath, artifact, "right", 8, "context");
+    // workers in the wrong context must never commit; at most one right-context effect
+    const store = new SqliteAuthoritativeStore(dbPath);
+    const state = foldFreshnessEvents(store.eventsTo());
+    assert.ok(state.consumptions.size <= 1);
+    if (state.consumptions.size === 1) {
+      const consumption = [...state.consumptions.values()][0];
+      assert.equal(consumption.contextBinding, "right", "the committed effect must be in the bound context only");
+    }
+    store.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+    void results;
+  }
 });

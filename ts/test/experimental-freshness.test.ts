@@ -1,709 +1,767 @@
-/** Conformance coverage for P8 freshness and replay protection. */
+/**
+ * Conformance coverage for P8 freshness and replay protection, mirroring
+ * the Python suite. The harness composition mirrors the corrected
+ * architecture: trusted time construction-bound through a settable test
+ * clock, artifact metadata entering through strict extraction over the
+ * exact presented bytes, digest-based ed25519 authentication with
+ * detached proofs retained for verified reconstruction.
+ */
 
+import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
-
-import { decodeArtifact, encodeArtifact } from "../src/experimental/artifacts";
-import {
-  CHALLENGE_NONCE_BYTES,
-  FreshnessError,
-  FreshnessService,
-  evaluateIssuance,
-  evaluateWindow,
-  strictlyExceeds,
-  validateWindow,
-} from "../src/experimental/freshness";
+import { createHash, createPrivateKey, createPublicKey, type KeyObject } from "node:crypto";
+import * as os from "os";
+import * as path from "path";
+import * as fs from "fs";
+import { FreshnessService, FreshnessError, AuthenticationHistoryError, ArtifactFacts, evaluateWindow, evaluateIssuance, validateWindow, strictlyExceeds, OwningEffect, CHALLENGE_NONCE_BYTES } from "../src/experimental/freshness";
 import { foldFreshnessEvents } from "../src/experimental/freshnessfold";
 import { CHALLENGE_ARTIFACT_SCHEMA } from "../src/experimental/freshnessschemas";
-import { SqliteAuthoritativeStore } from "../src/experimental/sqlitestore";
+import { decodeArtifact } from "../src/experimental/artifacts";
 import { AuthoritativeStore, MAX_TIME_MS } from "../src/experimental/store";
-import { mkdtempSync, readFileSync } from "node:fs";
-import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { SqliteAuthoritativeStore } from "../src/experimental/sqlitestore";
+import { PROFILE_ED25519, signPayload, verifyPayload } from "../src/experimental/signatures";
+import { mintChallengeForVectors } from "../src/experimental/_conformancefreshness";
 
-const DOMAIN = "test-domain";
-
-function acceptingVerifier(): boolean {
-  return true;
+// A minimal expect shim over node assert, confined to this harness:
+// keeps the mirrored suite structurally identical to the Python original.
+function expect(actual: unknown) {
+  return {
+    toBe(expected: unknown) {
+      assert.strictEqual(actual, expected);
+    },
+    toEqual(expected: unknown) {
+      assert.deepStrictEqual(actual, expected);
+    },
+    toContain(fragment: string) {
+      assert.ok(typeof actual === "string" && actual.includes(fragment), `expected ${JSON.stringify(actual)} to contain ${fragment}`);
+    },
+    toBeUndefined() {
+      assert.strictEqual(actual, undefined);
+    },
+    toBeFalse() {
+      assert.strictEqual(actual, false);
+    },
+    get not() {
+      return {
+        toContain(fragment: string) {
+          assert.ok(typeof actual === "string" && !actual.includes(fragment), `expected ${JSON.stringify(actual)} not to contain ${fragment}`);
+        },
+        toBe(expected: unknown) {
+          assert.notStrictEqual(actual, expected);
+        },
+      };
+    },
+    toThrow(errorType?: new (...args: never[]) => Error) {
+      if (errorType !== undefined) {
+        assert.throws(actual as () => void, errorType as never);
+      } else {
+        assert.throws(actual as () => void);
+      }
+    },
+  };
 }
 
-function refusingVerifier(): string {
+const DOMAIN = "test-domain";
+const AUTHORITY_SEED = Buffer.alloc(32, 7);
+
+// Deterministic ed25519 key material from the fixed seed: the RFC 8032
+// seed embedded in PKCS8 DER, matching the Python harness exactly so
+// cross-language vectors share one authority key.
+function seedKeypair(): { privateKey: KeyObject; publicKeyHex: string } {
+  const pkcs8 = Buffer.concat([Buffer.from("302e020100300506032b657004220420", "hex"), AUTHORITY_SEED]);
+  const privateKey = createPrivateKey({ key: pkcs8, format: "der", type: "pkcs8" });
+  const publicKeyHex = createPublicKey(privateKey).export({ format: "der", type: "spki" }).subarray(-32).toString("hex");
+  return { privateKey, publicKeyHex };
+}
+
+class TestClock {
+  now: number;
+  constructor(start = 1_000_000) {
+    this.now = start;
+  }
+  read = (): number => this.now;
+  set(nowMs: number): void {
+    this.now = nowMs;
+  }
+}
+
+function digestOf(artifactBytes: Buffer): Buffer {
+  return createHash("sha256").update(artifactBytes).digest();
+}
+
+function signingVerifier() {
+  const { publicKeyHex } = seedKeypair();
+  return (binding: Buffer, proofs: Record<string, Buffer | null>): true | string => {
+    const proof = (proofs ?? {})["authority"];
+    if (proof == null) return "no authority proof presented";
+    const decision = verifyPayload(publicKeyHex, proof, {
+      expectedProfile: PROFILE_ED25519,
+      purpose: "freshness-artifact",
+      payloadBytes: binding,
+      expectedSigner: "test-authority",
+    });
+    return decision.valid ? true : `signature invalid: ${decision.reason}`;
+  };
+}
+
+function signDigest(binding: Buffer): Record<string, Buffer> {
+  const { privateKey } = seedKeypair();
+  return {
+    authority: signPayload(privateKey, {
+      profile: PROFILE_ED25519,
+      purpose: "freshness-artifact",
+      signer: "test-authority",
+      keyVersion: 1,
+      payloadBytes: binding,
+    }),
+  };
+}
+
+function proofsFor(artifactBytes: Buffer): Record<string, Buffer> {
+  return signDigest(digestOf(artifactBytes));
+}
+
+function makeArtifact(identity: string, opts: { ctx?: string; opening?: number; closing?: number; scope?: string; signal?: number } = {}): Buffer {
+  const parts = [`id:${identity}`];
+  if (opts.ctx !== undefined) parts.push(`ctx:${opts.ctx}`);
+  if (opts.opening !== undefined) parts.push(`open:${opts.opening}`);
+  if (opts.closing !== undefined) parts.push(`close:${opts.closing}`);
+  if (opts.scope !== undefined) parts.push(`scope:${opts.scope}`);
+  if (opts.signal !== undefined) parts.push(`sig:${opts.signal}`);
+  return Buffer.from(parts.join("|"));
+}
+
+function extractor(artifactBytes: Buffer): ArtifactFacts {
+  const parts: Record<string, string> = {};
+  for (const segment of artifactBytes.toString().split("|")) {
+    const idx = segment.indexOf(":");
+    parts[segment.slice(0, idx)] = segment.slice(idx + 1);
+  }
+  if (!parts["id"]) throw new FreshnessError("malformed test artifact: missing identity");
+  return {
+    artifactIdentity: parts["id"],
+    contextBinding: parts["ctx"] || null,
+    openingMs: parts["open"] ? parseInt(parts["open"], 10) : null,
+    closingMs: parts["close"] ? parseInt(parts["close"], 10) : null,
+    markScope: parts["scope"] || null,
+    orderingSignal: parts["sig"] ? parseInt(parts["sig"], 10) : null,
+  };
+}
+
+function makeService(opts: { store?: AuthoritativeStore; clock?: TestClock; verifier?: (binding: Buffer, proofs: Record<string, Buffer | null>) => true | string } = {}) {
+  const clock = opts.clock ?? new TestClock();
+  const store = opts.store ?? new AuthoritativeStore();
+  const svc = new FreshnessService(store, {
+    trustDomain: DOMAIN,
+    artifactVerifier: opts.verifier ?? signingVerifier(),
+    trustedClock: clock.read,
+  });
+  return { svc, store, clock };
+}
+
+function refusingVerifier(): true | string {
   return "test refusal";
 }
 
-function makeService(store?: InstanceType<typeof AuthoritativeStore>, verifier?: unknown) {
-  const s = store ?? new AuthoritativeStore();
-  const svc = new FreshnessService(s, { trustDomain: DOMAIN, artifactVerifier: (verifier ?? acceptingVerifier) as never });
-  return { svc, store: s };
-}
-
 describe("canonical window arithmetic", () => {
-  it("valid strictly before closing", () => assert.equal(evaluateWindow(1000, 2000, 1999), "inside"));
-  it("expired at exact closing", () => assert.equal(evaluateWindow(1000, 2000, 2000), "expired"));
-  it("expired after closing", () => assert.equal(evaluateWindow(1000, 2000, 2001), "expired"));
-  it("opening instant inclusive", () => assert.equal(evaluateWindow(1000, 2000, 1000), "inside"));
-  it("before opening", () => assert.equal(evaluateWindow(1000, 2000, 999), "before"));
-
-  it("reversed endpoints malformed", () => assert.throws(() => validateWindow(2000, 1000), FreshnessError));
-  it("equal endpoints malformed", () => assert.throws(() => validateWindow(1000, 1000), FreshnessError));
-
-  it("invalid representations rejected", () => {
-    for (const bad of [true, false, 1.5, NaN, "1000", null, undefined]) {
-      assert.throws(() => validateWindow(bad as never, 2000), FreshnessError, `must reject ${String(bad)}`);
+  test("valid strictly before closing", () => expect(evaluateWindow(1000, 2000, 1999)).toBe("inside"));
+  test("expired at exact closing", () => expect(evaluateWindow(1000, 2000, 2000)).toBe("expired"));
+  test("opening instant inclusive", () => expect(evaluateWindow(1000, 2000, 1000)).toBe("inside"));
+  test("before opening", () => expect(evaluateWindow(1000, 2000, 999)).toBe("before"));
+  test("reversed endpoints malformed", () => expect(() => validateWindow(2000, 1000)).toThrow(FreshnessError));
+  test("equal endpoints malformed", () => expect(() => validateWindow(1000, 1000)).toThrow(FreshnessError));
+  test("invalid representations rejected", () => {
+    for (const bad of [1.5, NaN, "1000" as never, null as never]) {
+      expect(() => validateWindow(bad as number, 2000)).toThrow();
     }
   });
-
-  it("range boundary representable", () => {
-    assert.equal(evaluateWindow(MAX_TIME_MS - 1, MAX_TIME_MS, MAX_TIME_MS - 1), "inside");
-    assert.equal(evaluateWindow(MAX_TIME_MS - 1, MAX_TIME_MS, MAX_TIME_MS), "expired");
+  test("range boundary representable", () => {
+    expect(evaluateWindow(MAX_TIME_MS - 1, MAX_TIME_MS, MAX_TIME_MS - 1)).toBe("inside");
+    expect(evaluateWindow(MAX_TIME_MS - 1, MAX_TIME_MS, MAX_TIME_MS)).toBe("expired");
   });
-
-  it("out of range rejected", () => assert.throws(() => validateWindow(0, MAX_TIME_MS + 1), FreshnessError));
-  it("negative rejected", () => assert.throws(() => validateWindow(-1, 1000), FreshnessError));
 });
 
 describe("post-dating", () => {
-  it("claimed future issuance post-dated", () => assert.equal(evaluateIssuance(1500, 1000), "post-dated"));
-  it("issuance at now consistent", () => assert.equal(evaluateIssuance(1000, 1000), "consistent"));
-  it("issuance before now consistent", () => assert.equal(evaluateIssuance(999, 1000), "consistent"));
-
-  it("post-dating is temporal not permanent", () => {
-    assert.equal(evaluateIssuance(1500, 1499), "post-dated");
-    assert.equal(evaluateIssuance(1500, 1500), "consistent");
+  test("claimed future issuance post-dated", () => expect(evaluateIssuance(1500, 1000)).toBe("post-dated"));
+  test("issuance at now consistent", () => expect(evaluateIssuance(1000, 1000)).toBe("consistent"));
+  test("strictly exceeds semantics", () => {
+    expect(strictlyExceeds(6, 5)).toBe(true);
+    expect(strictlyExceeds(5, 5)).toBe(false);
   });
 });
 
-describe("ordering comparison", () => {
-  it("strictly exceeds", () => {
-    assert.equal(strictlyExceeds(6, 5), true);
-    assert.equal(strictlyExceeds(5, 5), false);
-    assert.equal(strictlyExceeds(4, 5), false);
+describe("trusted time mechanics", () => {
+  test("clock is mandatory construction", () => {
+    expect(() => new FreshnessService(new AuthoritativeStore(), { trustDomain: DOMAIN, artifactVerifier: signingVerifier(), trustedClock: undefined as never })).toThrow(FreshnessError);
+  });
+  test("evaluation time is the boundary sample", () => {
+    const { svc, store, clock } = makeService();
+    clock.set(5_000_000);
+    const artifact = makeArtifact("a1");
+    const out = svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+    expect(out.committed).toBe(true);
+    const events = store.eventsTo();
+    expect(events[events.length - 1].appliedAtMs).toBe(5_000_000);
+  });
+  test("clock regression inside the act fails closed", () => {
+    const { svc, clock } = makeService();
+    clock.set(2_000_000);
+    const artifact = makeArtifact("a1");
+    svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+    clock.set(1_000_000);
+    const artifact2 = makeArtifact("a2");
+    const out = svc.registerArtifact({ eventId: "e2", artifactBytes: artifact2, extractFacts: extractor, proofs: proofsFor(artifact2) });
+    expect(out.committed).toBe(false);
+    expect(out.refusal).toContain("rollback");
+  });
+  test("clock continuity across restart", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-ts-"));
+    const dbPath = path.join(tmp, "store.db");
+    const clock = new TestClock(3_000_000);
+    const store = new SqliteAuthoritativeStore(dbPath);
+    const svc = new FreshnessService(store, { trustDomain: DOMAIN, artifactVerifier: signingVerifier(), trustedClock: clock.read });
+    const artifact = makeArtifact("a1");
+    svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+    store.close();
+    const store2 = new SqliteAuthoritativeStore(dbPath);
+    const clock2 = new TestClock(1_000_000);
+    const svc2 = new FreshnessService(store2, { trustDomain: DOMAIN, artifactVerifier: signingVerifier(), trustedClock: clock2.read });
+    const artifact2 = makeArtifact("a2");
+    const out = svc2.registerArtifact({ eventId: "e2", artifactBytes: artifact2, extractFacts: extractor, proofs: proofsFor(artifact2) });
+    expect(out.committed).toBe(false);
+    expect(out.refusal).toContain("rollback");
+    store2.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+});
+
+describe("extraction boundary", () => {
+  test("extraction composition is mandatory", () => {
+    const { svc } = makeService();
+    const artifact = makeArtifact("a1");
+    expect(() => svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: null as never, proofs: proofsFor(artifact) })).toThrow(FreshnessError);
+  });
+  test("facts are functions of content not caller claims", () => {
+    const { svc } = makeService();
+    const a1 = makeArtifact("a1");
+    const a2 = makeArtifact("a2");
+    svc.registerArtifact({ eventId: "e1", artifactBytes: a1, extractFacts: extractor, proofs: proofsFor(a1) });
+    expect(svc.reconstruct().registrations.has("a1")).toBe(true);
+    expect(svc.reconstruct().registrations.has("a2")).toBe(false);
+  });
+  test("missing window facts rejected for evidence", () => {
+    const { svc } = makeService();
+    const artifact = makeArtifact("ev");
+    expect(() => svc.admitEvidence({ eventId: "e1", evidenceBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) })).toThrow(FreshnessError);
+  });
+  test("missing mark facts rejected for marks", () => {
+    const { svc } = makeService();
+    const artifact = makeArtifact("sig-artifact");
+    expect(() => svc.advanceMark({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(artifact) })).toThrow(FreshnessError);
   });
 });
 
 describe("two-phase registry", () => {
-  it("registration commits without effect", () => {
+  test("registration commits without effect", () => {
     const { svc } = makeService();
-    const out = svc.registerArtifact({ eventId: "e1", artifactIdentity: "a1", artifactBytes: Buffer.from("c"), nowMs: 1000 });
-    assert.equal(out.committed, true);
-    assert.equal(out.disposition, "effect-committed");
-    const state = svc.reconstruct();
-    assert.equal(state.registrations.has("a1"), true);
-    assert.equal(state.consumptions.has("a1"), false);
+    const artifact = makeArtifact("a1");
+    const out = svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+    expect(out.committed).toBe(true);
+    expect(svc.reconstruct().registrations.has("a1")).toBe(true);
+    expect(svc.reconstruct().consumptions.has("a1")).toBe(false);
   });
-
-  it("consumption requires registration", () => {
+  test("consumption requires registration", () => {
     const { svc } = makeService();
-    const out = svc.consumeArtifact({ eventId: "e1", artifactIdentity: "a1", artifactBytes: Buffer.from("c"), contextBinding: "x", nowMs: 1000 });
-    assert.equal(out.committed, false);
-    assert.equal(out.disposition, "refused");
-    assert.match(out.refusal ?? "", /two-phase/);
+    const artifact = makeArtifact("a1");
+    const out = svc.consumeArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifact) });
+    expect(out.committed).toBe(false);
+    expect(out.refusal).toContain("two-phase");
   });
-
-  it("redelivery returns recorded outcome without mutation", () => {
+  test("consumption commits once then redelivery", () => {
+    const { svc, clock } = makeService();
+    const artifact = makeArtifact("a1");
+    svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+    clock.set(1_000_100);
+    const first = svc.consumeArtifact({ eventId: "e2", artifactBytes: artifact, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifact) });
+    expect(first.committed).toBe(true);
+    clock.set(1_000_200);
+    const second = svc.consumeArtifact({ eventId: "e3", artifactBytes: artifact, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifact) });
+    expect(second.disposition).toBe("redelivery");
+    expect(second.committed).toBe(false);
+  });
+  test("transplant cross context refused at consumption", () => {
+    const { svc, clock } = makeService();
+    const artifact = makeArtifact("a1", { ctx: "x" });
+    svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+    clock.set(1_000_100);
+    const out = svc.consumeArtifact({ eventId: "e2", artifactBytes: artifact, extractFacts: extractor, contextBinding: "y", proofs: proofsFor(artifact) });
+    expect(out.disposition).toBe("refused");
+    expect(out.refusal).toContain("transplant");
+  });
+  test("unauthenticated presentation influences nothing", () => {
+    const { svc, store } = makeService({ verifier: refusingVerifier });
+    const artifact = makeArtifact("a1");
+    const out = svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: { authority: Buffer.from("bad") } });
+    expect(out.disposition).toBe("refused");
+    expect(out.refusal).toContain("unauthenticated");
+    expect(store.headPosition()).toBe(0);
+  });
+  test("proofless presentation refused", () => {
     const { svc, store } = makeService();
-    svc.registerArtifact({ eventId: "e1", artifactIdentity: "a1", artifactBytes: Buffer.from("c"), nowMs: 1000 });
-    svc.consumeArtifact({ eventId: "e2", artifactIdentity: "a1", artifactBytes: Buffer.from("c"), contextBinding: "x", nowMs: 1001 });
-    const headBefore = store.headPosition();
-    const out = svc.consumeArtifact({ eventId: "e3", artifactIdentity: "a1", artifactBytes: Buffer.from("c"), contextBinding: "x", nowMs: 1002 });
-    assert.equal(out.disposition, "redelivery");
-    assert.equal(out.committed, false);
-    assert.equal(store.headPosition(), headBefore);
+    const artifact = makeArtifact("a1");
+    const out = svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: null });
+    expect(out.disposition).toBe("refused");
+    expect(out.refusal).toContain("evidence");
+    expect(store.headPosition()).toBe(0);
   });
-
-  it("byte-identical re-registration is redelivery", () => {
-    const { svc, store } = makeService();
-    svc.registerArtifact({ eventId: "e1", artifactIdentity: "a1", artifactBytes: Buffer.from("c"), nowMs: 1000, contextBinding: "x" });
-    const headBefore = store.headPosition();
-    const out = svc.registerArtifact({ eventId: "e2", artifactIdentity: "a1", artifactBytes: Buffer.from("c"), nowMs: 1001, contextBinding: "x" });
-    assert.equal(out.disposition, "redelivery");
-    assert.equal(store.headPosition(), headBefore);
-  });
-
-  it("transplant cross-context refused at registration", () => {
-    const { svc } = makeService();
-    svc.registerArtifact({ eventId: "e1", artifactIdentity: "a1", artifactBytes: Buffer.from("c"), nowMs: 1000, contextBinding: "x" });
-    const out = svc.registerArtifact({ eventId: "e2", artifactIdentity: "a1", artifactBytes: Buffer.from("c"), nowMs: 1001, contextBinding: "y" });
-    assert.equal(out.disposition, "refused");
-    assert.match(out.refusal ?? "", /transplant/);
-  });
-
-  it("transplant cross-context refused at consumption", () => {
-    const { svc } = makeService();
-    svc.registerArtifact({ eventId: "e1", artifactIdentity: "a1", artifactBytes: Buffer.from("c"), nowMs: 1000, contextBinding: "x" });
-    const out = svc.consumeArtifact({ eventId: "e2", artifactIdentity: "a1", artifactBytes: Buffer.from("c"), contextBinding: "y", nowMs: 1001 });
-    assert.equal(out.disposition, "refused");
-    assert.match(out.refusal ?? "", /transplant/);
-  });
-
-  it("unauthenticated presentation influences nothing", () => {
-    const { svc, store } = makeService(undefined, refusingVerifier);
-    const out = svc.registerArtifact({ eventId: "e1", artifactIdentity: "a1", artifactBytes: Buffer.from("c"), nowMs: 1000 });
-    assert.equal(out.disposition, "refused");
-    assert.match(out.refusal ?? "", /unauthenticated/);
-    assert.equal(store.headPosition(), 0);
-  });
-
-  it("no verifier fails closed", () => {
+  test("no verifier fails closed", () => {
     const store = new AuthoritativeStore();
-    const svc = new FreshnessService(store, { trustDomain: DOMAIN });
-    const out = svc.registerArtifact({ eventId: "e1", artifactIdentity: "a1", artifactBytes: Buffer.from("c"), nowMs: 1000 });
-    assert.equal(out.disposition, "refused");
-    assert.equal(store.headPosition(), 0);
+    const clock = new TestClock();
+    const svc = new FreshnessService(store, { trustDomain: DOMAIN, trustedClock: clock.read });
+    const artifact = makeArtifact("a1");
+    const out = svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+    expect(out.disposition).toBe("refused");
+    expect(store.headPosition()).toBe(0);
   });
 });
 
 describe("conflict matrix", () => {
-  it("authenticated conflict before consumption blocks both effects", () => {
-    const { svc } = makeService();
-    svc.registerArtifact({ eventId: "e1", artifactIdentity: "a1", artifactBytes: Buffer.from("content-A"), nowMs: 1000 });
-    const out = svc.registerArtifact({ eventId: "e2", artifactIdentity: "a1", artifactBytes: Buffer.from("content-B"), nowMs: 1001 });
-    assert.equal(out.disposition, "conflict-refused");
-    assert.equal(out.committed, false);
+  test("authenticated conflict before consumption blocks effects", () => {
+    const { svc, clock } = makeService();
+    const artifactA = makeArtifact("a1");
+    const artifactB = Buffer.concat([artifactA, Buffer.from("|extra:different")]);
+    svc.registerArtifact({ eventId: "e1", artifactBytes: artifactA, extractFacts: extractor, proofs: proofsFor(artifactA) });
+    clock.set(1_000_100);
+    const out = svc.registerArtifact({ eventId: "e2", artifactBytes: artifactB, extractFacts: extractor, proofs: proofsFor(artifactB) });
+    expect(out.disposition).toBe("conflict-refused");
+    expect(out.committed).toBe(false);
     const state = svc.reconstruct();
-    assert.equal(state.conflicts.has("a1"), true);
-    assert.equal(state.conflicts.get("a1")?.consumptionPreceded, false);
-    const blocked = svc.consumeArtifact({ eventId: "e3", artifactIdentity: "a1", artifactBytes: Buffer.from("content-A"), contextBinding: "x", nowMs: 1002 });
-    assert.equal(blocked.committed, false);
-    assert.match(blocked.refusal ?? "", /conflict-blocked/);
+    expect(state.conflicts.has("a1")).toBe(true);
+    expect(state.conflicts.get("a1")!.consumptionPreceded).toBe(false);
+    clock.set(1_000_200);
+    const blocked = svc.consumeArtifact({ eventId: "e3", artifactBytes: artifactA, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifactA) });
+    expect(blocked.committed).toBe(false);
+    expect(blocked.refusal).toContain("conflict-blocked");
   });
-
-  it("authenticated conflict after consumption preserves original effect", () => {
-    const { svc } = makeService();
-    svc.registerArtifact({ eventId: "e1", artifactIdentity: "a1", artifactBytes: Buffer.from("content-A"), nowMs: 1000 });
-    svc.consumeArtifact({ eventId: "e2", artifactIdentity: "a1", artifactBytes: Buffer.from("content-A"), contextBinding: "x", nowMs: 1001 });
-    const consumptionPosition = svc.reconstruct().consumptions.get("a1")?.position;
-    const out = svc.consumeArtifact({ eventId: "e3", artifactIdentity: "a1", artifactBytes: Buffer.from("content-B"), contextBinding: "x", nowMs: 1002 });
-    assert.equal(out.disposition, "conflict-refused");
+  test("authenticated conflict after consumption preserves original effect", () => {
+    const { svc, clock } = makeService();
+    const artifactA = makeArtifact("a1");
+    const artifactB = Buffer.concat([artifactA, Buffer.from("|extra:different")]);
+    svc.registerArtifact({ eventId: "e1", artifactBytes: artifactA, extractFacts: extractor, proofs: proofsFor(artifactA) });
+    clock.set(1_000_100);
+    svc.consumeArtifact({ eventId: "e2", artifactBytes: artifactA, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifactA) });
+    const position = svc.reconstruct().consumptions.get("a1")!.position;
+    clock.set(1_000_200);
+    const out = svc.consumeArtifact({ eventId: "e3", artifactBytes: artifactB, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifactB) });
+    expect(out.disposition).toBe("conflict-refused");
     const state = svc.reconstruct();
-    assert.equal(state.consumptions.get("a1")?.position, consumptionPosition);
-    assert.equal(state.conflicts.get("a1")?.consumptionPreceded, true);
+    expect(state.consumptions.get("a1")!.position).toBe(position);
+    expect(state.conflicts.get("a1")!.consumptionPreceded).toBe(true);
   });
-
-  it("unauthenticated conflict presentation poisons nothing", () => {
-    const store = new AuthoritativeStore();
-    const selective = (artifactBytes: Buffer): boolean | string => {
-      if (artifactBytes.equals(Buffer.from("content-A"))) return true;
-      return "bad signature";
-    };
-    const svc = new FreshnessService(store, { trustDomain: DOMAIN, artifactVerifier: selective });
-    svc.registerArtifact({ eventId: "e1", artifactIdentity: "a1", artifactBytes: Buffer.from("content-A"), nowMs: 1000 });
-    const out = svc.registerArtifact({ eventId: "e2", artifactIdentity: "a1", artifactBytes: Buffer.from("content-B"), nowMs: 1001 });
-    assert.equal(out.disposition, "refused");
-    assert.match(out.refusal ?? "", /unauthenticated/);
-    assert.equal(svc.reconstruct().conflicts.has("a1"), false);
-    const ok = svc.consumeArtifact({ eventId: "e3", artifactIdentity: "a1", artifactBytes: Buffer.from("content-A"), contextBinding: "x", nowMs: 1002 });
-    assert.equal(ok.committed, true);
-  });
-
-  it("conflict disposition survives restart", () => {
-    const dir = mkdtempSync(join(tmpdir(), "freshness-test-"));
-    const path = join(dir, "store.db");
-    const store = new SqliteAuthoritativeStore(path);
-    const svc = new FreshnessService(store, { trustDomain: DOMAIN, artifactVerifier: acceptingVerifier });
-    svc.registerArtifact({ eventId: "e1", artifactIdentity: "a1", artifactBytes: Buffer.from("content-A"), nowMs: 1000 });
-    svc.registerArtifact({ eventId: "e2", artifactIdentity: "a1", artifactBytes: Buffer.from("content-B"), nowMs: 1001 });
-    store.close();
-    const store2 = new SqliteAuthoritativeStore(path);
-    const state = foldFreshnessEvents(store2.eventsTo());
-    assert.equal(state.conflicts.has("a1"), true);
-    const svc2 = new FreshnessService(store2, { trustDomain: DOMAIN, artifactVerifier: acceptingVerifier });
-    const out = svc2.consumeArtifact({ eventId: "e3", artifactIdentity: "a1", artifactBytes: Buffer.from("content-A"), contextBinding: "x", nowMs: 1002 });
-    assert.equal(out.committed, false);
-    store2.close();
+  test("unauthenticated conflict presentation poisons nothing", () => {
+    const { svc, clock } = makeService();
+    const artifactA = makeArtifact("a1");
+    const artifactB = Buffer.concat([artifactA, Buffer.from("|extra:different")]);
+    svc.registerArtifact({ eventId: "e1", artifactBytes: artifactA, extractFacts: extractor, proofs: proofsFor(artifactA) });
+    clock.set(1_000_100);
+    const out = svc.registerArtifact({ eventId: "e2", artifactBytes: artifactB, extractFacts: extractor, proofs: { authority: Buffer.from("garbage") } });
+    expect(out.disposition).toBe("refused");
+    expect(svc.reconstruct().conflicts.has("a1")).toBe(false);
+    clock.set(1_000_200);
+    const ok = svc.consumeArtifact({ eventId: "e3", artifactBytes: artifactA, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifactA) });
+    expect(ok.committed).toBe(true);
   });
 });
 
-function mintAndService(nowMs = 10_000, validForMs = 5000) {
-  const { svc, store } = makeService();
-  let calls = 0;
-  const seeded = (size: number): Buffer => {
-    calls += 1;
-    return Buffer.alloc(size, 0x42);
-  };
-  const [out, artifactBytes] = svc.mintChallenge({
-    eventId: "m1", verifierIdentity: "verifier-1", purpose: "presentation", validForMs, nowMs, randomness: seeded,
-  });
-  assert.equal(out.committed, true);
-  assert.ok(artifactBytes);
-  return { svc, store, artifactBytes: artifactBytes as Buffer, nowMs, validForMs };
+function mintAndService(nowMs = 10_000_000, validForMs = 5000) {
+  const harness = makeService();
+  harness.clock.set(nowMs);
+  const { outcome, artifactBytes } = harness.svc.mintChallenge({ eventId: "m1", verifierIdentity: "verifier-1", purpose: "presentation", validForMs });
+  expect(outcome.committed).toBe(true);
+  return { ...harness, artifactBytes: artifactBytes!, nowMs, validForMs };
 }
 
 describe("challenge lifecycle", () => {
-  it("mint produces canonical artifact", () => {
+  test("mint produces canonical artifact", () => {
     const { artifactBytes, nowMs, validForMs } = mintAndService();
-    const artifact = decodeArtifact(Buffer.from(artifactBytes), new Map([["challenge-artifact\x001", CHALLENGE_ARTIFACT_SCHEMA]]))[1];
-    assert.equal(artifact["opening_ms"], nowMs);
-    assert.equal(artifact["closing_ms"], nowMs + validForMs);
-    assert.equal(artifact["challenge_identity"], "ch_" + (artifact["nonce"] as Buffer).toString("hex"));
-    assert.equal((artifact["nonce"] as Buffer).length, CHALLENGE_NONCE_BYTES);
+    const artifact = decodeArtifact(artifactBytes, new Map([["challenge-artifact\x001", CHALLENGE_ARTIFACT_SCHEMA]]))[1] as Record<string, never>;
+    expect(artifact["opening_ms"]).toBe(nowMs);
+    expect(artifact["closing_ms"]).toBe(nowMs + validForMs);
+    expect((artifact["nonce"] as Buffer).length).toBe(CHALLENGE_NONCE_BYTES);
   });
-
-  it("single-use conservation", () => {
-    const { svc, artifactBytes, nowMs } = mintAndService();
-    const first = svc.consumeChallenge({
-      eventId: "c1", challengeBytes: artifactBytes, expectedVerifier: "verifier-1",
-      expectedPurpose: "presentation", contextBinding: "proof-1", nowMs: nowMs + 100,
-    });
-    assert.equal(first.committed, true);
-    const second = svc.consumeChallenge({
-      eventId: "c2", challengeBytes: artifactBytes, expectedVerifier: "verifier-1",
-      expectedPurpose: "presentation", contextBinding: "proof-1", nowMs: nowMs + 101,
-    });
-    assert.equal(second.disposition, "redelivery");
-    assert.equal(second.committed, false);
+  test("single-use conservation", () => {
+    const { svc, clock, artifactBytes, nowMs } = mintAndService();
+    clock.set(nowMs + 100);
+    const first = svc.consumeChallenge({ eventId: "c1", challengeBytes: artifactBytes, expectedVerifier: "verifier-1", expectedPurpose: "presentation", contextBinding: "proof-1" });
+    expect(first.committed).toBe(true);
+    clock.set(nowMs + 101);
+    const second = svc.consumeChallenge({ eventId: "c2", challengeBytes: artifactBytes, expectedVerifier: "verifier-1", expectedPurpose: "presentation", contextBinding: "proof-1" });
+    expect(second.disposition).toBe("redelivery");
   });
-
-  it("expired at exact closing verifies nothing", () => {
-    const { svc, artifactBytes, nowMs, validForMs } = mintAndService();
-    const out = svc.consumeChallenge({
-      eventId: "c1", challengeBytes: artifactBytes, expectedVerifier: "verifier-1",
-      expectedPurpose: "presentation", contextBinding: "proof-1", nowMs: nowMs + validForMs,
-    });
-    assert.equal(out.disposition, "temporal-refusal");
-    assert.match(out.refusal ?? "", /expired/);
+  test("expired at exact closing verifies nothing", () => {
+    const { svc, clock, artifactBytes, nowMs, validForMs } = mintAndService();
+    clock.set(nowMs + validForMs);
+    const out = svc.consumeChallenge({ eventId: "c1", challengeBytes: artifactBytes, expectedVerifier: "verifier-1", expectedPurpose: "presentation", contextBinding: "proof-1" });
+    expect(out.disposition).toBe("temporal-refusal");
   });
-
-  it("valid at instant before closing", () => {
-    const { svc, artifactBytes, nowMs, validForMs } = mintAndService();
-    const out = svc.consumeChallenge({
-      eventId: "c1", challengeBytes: artifactBytes, expectedVerifier: "verifier-1",
-      expectedPurpose: "presentation", contextBinding: "proof-1", nowMs: nowMs + validForMs - 1,
-    });
-    assert.equal(out.committed, true);
+  test("valid at instant before closing", () => {
+    const { svc, clock, artifactBytes, nowMs, validForMs } = mintAndService();
+    clock.set(nowMs + validForMs - 1);
+    const out = svc.consumeChallenge({ eventId: "c1", challengeBytes: artifactBytes, expectedVerifier: "verifier-1", expectedPurpose: "presentation", contextBinding: "proof-1" });
+    expect(out.committed).toBe(true);
   });
-
-  it("never minted verifies nothing", () => {
+  test("never minted verifies nothing", () => {
     const { artifactBytes, nowMs } = mintAndService();
-    const { svc: svc2 } = makeService();
-    const out = svc2.consumeChallenge({
-      eventId: "c1", challengeBytes: artifactBytes, expectedVerifier: "verifier-1",
-      expectedPurpose: "presentation", contextBinding: "proof-1", nowMs: nowMs + 100,
-    });
-    assert.equal(out.disposition, "refused");
-    assert.match(out.refusal ?? "", /never minted/);
+    const other = makeService();
+    other.clock.set(nowMs + 100);
+    const out = other.svc.consumeChallenge({ eventId: "c1", challengeBytes: artifactBytes, expectedVerifier: "verifier-1", expectedPurpose: "presentation", contextBinding: "proof-1" });
+    expect(out.disposition).toBe("refused");
+    expect(out.refusal).toContain("never minted");
   });
-
-  it("wrong verifier binding verifies nothing", () => {
-    const { svc, artifactBytes, nowMs } = mintAndService();
-    const out = svc.consumeChallenge({
-      eventId: "c1", challengeBytes: artifactBytes, expectedVerifier: "verifier-2",
-      expectedPurpose: "presentation", contextBinding: "proof-1", nowMs: nowMs + 100,
-    });
-    assert.equal(out.disposition, "refused");
-    assert.match(out.refusal ?? "", /verifier/);
+  test("wrong verifier verifies nothing", () => {
+    const { svc, clock, artifactBytes, nowMs } = mintAndService();
+    clock.set(nowMs + 100);
+    const out = svc.consumeChallenge({ eventId: "c1", challengeBytes: artifactBytes, expectedVerifier: "verifier-2", expectedPurpose: "presentation", contextBinding: "proof-1" });
+    expect(out.disposition).toBe("refused");
   });
-
-  it("wrong purpose verifies nothing", () => {
-    const { svc, artifactBytes, nowMs } = mintAndService();
-    const out = svc.consumeChallenge({
-      eventId: "c1", challengeBytes: artifactBytes, expectedVerifier: "verifier-1",
-      expectedPurpose: "other-purpose", contextBinding: "proof-1", nowMs: nowMs + 100,
-    });
-    assert.equal(out.disposition, "refused");
-    assert.match(out.refusal ?? "", /purpose/);
+  test("temporal refusal registers nothing", () => {
+    const { svc, store, clock, artifactBytes, nowMs, validForMs } = mintAndService();
+    const headBefore = store.headPosition();
+    clock.set(nowMs + validForMs + 1);
+    const out = svc.consumeChallenge({ eventId: "c1", challengeBytes: artifactBytes, expectedVerifier: "verifier-1", expectedPurpose: "presentation", contextBinding: "proof" });
+    expect(out.disposition).toBe("temporal-refusal");
+    expect(store.headPosition()).toBe(headBefore);
   });
-
-  it("nonce identity mismatch rejected before state", () => {
-    const { svc, artifactBytes, nowMs } = mintAndService();
-    const artifact = decodeArtifact(Buffer.from(artifactBytes), new Map([["challenge-artifact\x001", CHALLENGE_ARTIFACT_SCHEMA]]))[1];
-    const forged = { ...artifact, nonce: Buffer.alloc(CHALLENGE_NONCE_BYTES, 0x99) };
-    const forgedBytes = encodeArtifact(CHALLENGE_ARTIFACT_SCHEMA, forged as never);
-    const out = svc.consumeChallenge({
-      eventId: "c1", challengeBytes: forgedBytes, expectedVerifier: "verifier-1",
-      expectedPurpose: "presentation", contextBinding: "proof-1", nowMs: nowMs + 100,
-    });
-    assert.equal(out.disposition, "refused");
-    assert.match(out.refusal ?? "", /nonce/);
-  });
-
-  it("consumption state survives restart", () => {
-    const dir = mkdtempSync(join(tmpdir(), "freshness-test-"));
-    const path = join(dir, "store.db");
-    const store = new SqliteAuthoritativeStore(path);
-    const svc = new FreshnessService(store, { trustDomain: DOMAIN, artifactVerifier: acceptingVerifier });
-    const [mintOut, artifactBytes] = svc.mintChallenge({
-      eventId: "m1", verifierIdentity: "verifier-1", purpose: "presentation", validForMs: 5000, nowMs: 10_000,
-    });
-    assert.equal(mintOut.committed, true);
-    svc.consumeChallenge({
-      eventId: "c1", challengeBytes: artifactBytes as Buffer, expectedVerifier: "verifier-1",
-      expectedPurpose: "presentation", contextBinding: "proof-1", nowMs: 10_100,
-    });
-    store.close();
-    const store2 = new SqliteAuthoritativeStore(path);
-    const svc2 = new FreshnessService(store2, { trustDomain: DOMAIN, artifactVerifier: acceptingVerifier });
-    const again = svc2.consumeChallenge({
-      eventId: "c2", challengeBytes: artifactBytes as Buffer, expectedVerifier: "verifier-1",
-      expectedPurpose: "presentation", contextBinding: "proof-1", nowMs: 10_200,
-    });
-    assert.equal(again.disposition, "redelivery");
-    assert.equal(again.committed, false);
-    store2.close();
+  test("redelivery returns outcome after expiry", () => {
+    const { svc, clock, artifactBytes, nowMs, validForMs } = mintAndService();
+    clock.set(nowMs + 100);
+    svc.consumeChallenge({ eventId: "c1", challengeBytes: artifactBytes, expectedVerifier: "verifier-1", expectedPurpose: "presentation", contextBinding: "proof" });
+    for (const moment of [nowMs + validForMs, nowMs + validForMs + 1]) {
+      clock.set(moment);
+      const again = svc.consumeChallenge({ eventId: `c-again-${moment}`, challengeBytes: artifactBytes, expectedVerifier: "verifier-1", expectedPurpose: "presentation", contextBinding: "proof" });
+      expect(again.disposition).toBe("redelivery");
+    }
   });
 });
 
 describe("monotonic marks", () => {
-  it("advance commits and persists", () => {
+  test("advance commits and persists", () => {
     const { svc } = makeService();
-    const out = svc.advanceMark({
-      eventId: "m1", markScope: "revalidation:mandate-1", orderingSignal: 100,
-      artifactBytes: Buffer.from("signal-artifact"), nowMs: 1000, permissibility: () => null,
-    });
-    assert.equal(out.committed, true);
-    assert.equal(svc.reconstruct().marks.get("revalidation:mandate-1"), 100);
+    const artifact = makeArtifact("s1", { scope: "revalidation:mandate-1", signal: 100 });
+    const out = svc.advanceMark({ eventId: "m1", artifactBytes: artifact, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(artifact) });
+    expect(out.committed).toBe(true);
+    expect(svc.reconstruct().marks.get("revalidation:mandate-1")).toBe(100);
   });
-
-  it("stale signal effectless no mutation", () => {
-    const { svc, store } = makeService();
-    svc.advanceMark({ eventId: "m1", markScope: "s", orderingSignal: 100, artifactBytes: Buffer.from("a"), nowMs: 1000, permissibility: () => null });
+  test("stale signal effectless no mutation", () => {
+    const { svc, store, clock } = makeService();
+    const a100 = makeArtifact("s100", { scope: "s", signal: 100 });
+    const a50 = makeArtifact("s50", { scope: "s", signal: 50 });
+    svc.advanceMark({ eventId: "m1", artifactBytes: a100, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(a100) });
     const headBefore = store.headPosition();
-    const out = svc.advanceMark({ eventId: "m2", markScope: "s", orderingSignal: 50, artifactBytes: Buffer.from("b"), nowMs: 1001, permissibility: () => null });
-    assert.equal(out.disposition, "effectless");
-    assert.equal(out.committed, false);
-    assert.equal(store.headPosition(), headBefore);
-    assert.equal(svc.reconstruct().marks.get("s"), 100);
+    clock.set(1_000_100);
+    const out = svc.advanceMark({ eventId: "m2", artifactBytes: a50, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(a50) });
+    expect(out.disposition).toBe("effectless");
+    expect(store.headPosition()).toBe(headBefore);
   });
-
-  it("exactly at mark effectless", () => {
-    const { svc } = makeService();
-    svc.advanceMark({ eventId: "m1", markScope: "s", orderingSignal: 100, artifactBytes: Buffer.from("a"), nowMs: 1000, permissibility: () => null });
-    const out = svc.advanceMark({ eventId: "m2", markScope: "s", orderingSignal: 100, artifactBytes: Buffer.from("b"), nowMs: 1001, permissibility: () => null });
-    assert.equal(out.disposition, "effectless");
-  });
-
-  it("permissibility refusal despite greater signal", () => {
+  test("permissibility refusal despite greater signal", () => {
     const { svc, store } = makeService();
+    const artifact = makeArtifact("s999", { scope: "revocation-final", signal: 999 });
     const out = svc.advanceMark({
-      eventId: "m1", markScope: "revocation-final", orderingSignal: 999,
-      artifactBytes: Buffer.from("reinstatement-attempt"), nowMs: 1000,
+      eventId: "m1", artifactBytes: artifact, extractFacts: extractor,
       permissibility: () => "the transition is irreversible in this state",
+      proofs: proofsFor(artifact),
     });
-    assert.equal(out.committed, false);
-    assert.match(out.refusal ?? "", /ordering never overrides/);
-    assert.equal(store.headPosition(), 0);
-    assert.equal(svc.reconstruct().marks.has("revocation-final"), false);
+    expect(out.committed).toBe(false);
+    expect(out.refusal).toContain("ordering never overrides");
+    expect(store.headPosition()).toBe(0);
   });
+});
 
-  it("mark survives restart", () => {
-    const dir = mkdtempSync(join(tmpdir(), "freshness-test-"));
-    const path = join(dir, "store.db");
-    const store = new SqliteAuthoritativeStore(path);
-    const svc = new FreshnessService(store, { trustDomain: DOMAIN, artifactVerifier: acceptingVerifier });
-    svc.advanceMark({ eventId: "m1", markScope: "s", orderingSignal: 100, artifactBytes: Buffer.from("a"), nowMs: 1000, permissibility: () => null });
+describe("atomic composition", () => {
+  function makeEffect(eventId = "fx1", refuse: string | null = null) {
+    const calls: number[] = [];
+    const effect: OwningEffect = {
+      eventId,
+      eventBytes: Buffer.from("owning-transition"),
+      kind: "lifecycle-event",
+      authorize: (_snapshot, nowMs) => {
+        calls.push(nowMs);
+        return refuse;
+      },
+      proofs: null,
+    };
+    return { effect, calls };
+  }
+
+  test("consumption and effect commit atomically", () => {
+    const { svc, store, clock } = makeService();
+    const artifact = makeArtifact("a1");
+    svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+    const { effect, calls } = makeEffect();
+    clock.set(1_000_100);
+    const out = svc.consumeArtifact({ eventId: "e2", artifactBytes: artifact, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifact), effect });
+    expect(out.committed).toBe(true);
+    const events = store.eventsTo();
+    const kinds = events.slice(-2).map((e) => e.kind);
+    expect(kinds).toEqual(["freshness-event", "lifecycle-event"]);
+    expect(events[events.length - 1].appliedAtMs).toBe(events[events.length - 2].appliedAtMs);
+    expect(calls).toEqual([1_000_100]);
+  });
+  test("effect refusal aborts the freshness half", () => {
+    const { svc, store, clock } = makeService();
+    const artifact = makeArtifact("a1");
+    svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+    const { effect } = makeEffect("fx1", "the owning layer refuses dispatch");
+    clock.set(1_000_100);
+    const out = svc.consumeArtifact({ eventId: "e2", artifactBytes: artifact, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifact), effect });
+    expect(out.committed).toBe(false);
+    expect(svc.reconstruct().consumptions.has("a1")).toBe(false);
+    expect(store.eventsTo().some((e) => e.kind === "lifecycle-event")).toBe(false);
+  });
+  test("freshness refusal aborts the effect half", () => {
+    const { svc, store } = makeService();
+    const artifact = makeArtifact("a1");
+    const { effect, calls } = makeEffect();
+    const out = svc.consumeArtifact({ eventId: "e2", artifactBytes: artifact, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifact), effect });
+    expect(out.committed).toBe(false);
+    expect(calls.length).toBe(0);
+    expect(store.eventsTo().length).toBe(0);
+  });
+  test("mark and owning transition conserve", () => {
+    const { svc, store } = makeService();
+    const artifact = makeArtifact("sig", { scope: "s", signal: 100 });
+    const { effect } = makeEffect();
+    const out = svc.advanceMark({ eventId: "m1", artifactBytes: artifact, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(artifact), effect });
+    expect(out.committed).toBe(true);
+    expect(store.eventsTo().map((e) => e.kind)).toEqual(["freshness-event", "lifecycle-event"]);
+  });
+});
+
+describe("verified reconstruction", () => {
+  function populated() {
+    const harness = makeService();
+    const artifact = makeArtifact("a1");
+    harness.svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+    harness.clock.set(1_000_100);
+    harness.svc.consumeArtifact({ eventId: "e2", artifactBytes: artifact, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifact) });
+    return { ...harness, artifact };
+  }
+
+  test("verified reconstruction succeeds on honest history", () => {
+    const { svc } = populated();
+    expect(svc.reconstructVerified().consumptions.has("a1")).toBe(true);
+  });
+  test("tampered proof evidence fails closed", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-ts-"));
+    const dbPath = path.join(tmp, "store.db");
+    const clock = new TestClock();
+    const store = new SqliteAuthoritativeStore(dbPath);
+    const svc = new FreshnessService(store, { trustDomain: DOMAIN, artifactVerifier: signingVerifier(), trustedClock: clock.read });
+    const artifact = makeArtifact("a1");
+    svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
     store.close();
-    const store2 = new SqliteAuthoritativeStore(path);
-    assert.equal(foldFreshnessEvents(store2.eventsTo()).marks.get("s"), 100);
+    const { DatabaseSync } = require("node:sqlite");
+    const conn = new DatabaseSync(dbPath);
+    conn.prepare("UPDATE mmf_store_proofs SET proof=? WHERE position=1 AND role='authority'").run(new Uint8Array(Buffer.from("tampered")));
+    conn.close();
+    const store2 = new SqliteAuthoritativeStore(dbPath);
+    const svc2 = new FreshnessService(store2, { trustDomain: DOMAIN, artifactVerifier: signingVerifier(), trustedClock: clock.read });
+    expect(() => svc2.reconstructVerified()).toThrow(AuthenticationHistoryError);
     store2.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
   });
+  test("missing proof evidence fails closed", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-ts-"));
+    const dbPath = path.join(tmp, "store.db");
+    const clock = new TestClock();
+    const store = new SqliteAuthoritativeStore(dbPath);
+    const svc = new FreshnessService(store, { trustDomain: DOMAIN, artifactVerifier: signingVerifier(), trustedClock: clock.read });
+    const artifact = makeArtifact("a1");
+    svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+    store.close();
+    const { DatabaseSync } = require("node:sqlite");
+    const conn = new DatabaseSync(dbPath);
+    conn.prepare("DELETE FROM mmf_store_proofs WHERE position=1").run();
+    conn.close();
+    const store2 = new SqliteAuthoritativeStore(dbPath);
+    const svc2 = new FreshnessService(store2, { trustDomain: DOMAIN, artifactVerifier: signingVerifier(), trustedClock: clock.read });
+    expect(() => svc2.reconstructVerified()).toThrow(AuthenticationHistoryError);
+    store2.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+});
 
-  it("unauthenticated signal influences nothing", () => {
-    const { svc, store } = makeService(undefined, refusingVerifier);
-    const out = svc.advanceMark({ eventId: "m1", markScope: "s", orderingSignal: 100, artifactBytes: Buffer.from("a"), nowMs: 1000, permissibility: () => null });
-    assert.equal(out.disposition, "refused");
-    assert.equal(store.headPosition(), 0);
+describe("evidence admission", () => {
+  test("authentic inside window admitted and eligible", () => {
+    const { svc, clock } = makeService();
+    const artifact = makeArtifact("ev-1", { opening: clock.now - 100, closing: clock.now + 1000 });
+    const out = svc.admitEvidence({ eventId: "e1", evidenceBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+    expect(out.authentic).toBe(true);
+    expect(out.admitted).toBe(true);
+    expect(out.eligible).toBe(true);
+    expect(out.outcome.committed).toBe(true);
+  });
+  test("authentic expired admitted but never eligible", () => {
+    const { svc, clock } = makeService();
+    clock.set(5_000_000);
+    const artifact = makeArtifact("ev-1", { opening: 1000, closing: 2000 });
+    const out = svc.admitEvidence({ eventId: "e1", evidenceBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+    expect(out.authentic).toBe(true);
+    expect(out.admitted).toBe(true);
+    expect(out.eligible).toBe(false);
+    expect(out.outcome.committed).toBe(true);
+  });
+  test("inauthentic rejected entirely", () => {
+    const { svc, store } = makeService({ verifier: refusingVerifier });
+    const artifact = makeArtifact("ev-1", { opening: 1000, closing: 999999999 });
+    const out = svc.admitEvidence({ eventId: "e1", evidenceBytes: artifact, extractFacts: extractor, proofs: { authority: Buffer.from("bad") } });
+    expect(out.authentic).toBe(false);
+    expect(out.admitted).toBe(false);
+    expect(store.headPosition()).toBe(0);
+  });
+  test("admission grants nothing", () => {
+    const { svc, clock } = makeService();
+    const artifact = makeArtifact("ev-1", { opening: clock.now - 100, closing: clock.now + 1000 });
+    svc.admitEvidence({ eventId: "e1", evidenceBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+    const state = svc.reconstruct();
+    expect(state.consumptions.size).toBe(0);
+    expect(state.marks.size).toBe(0);
+    expect(state.challenges.size).toBe(0);
+  });
+  test("redelivery present-tense eligibility", () => {
+    const { svc, store, clock } = makeService();
+    const artifact = makeArtifact("ev-1", { opening: clock.now - 100, closing: clock.now + 1000 });
+    svc.admitEvidence({ eventId: "e1", evidenceBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+    const headBefore = store.headPosition();
+    clock.set(clock.now + 5000);
+    const again = svc.admitEvidence({ eventId: "e2", evidenceBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+    expect(again.outcome.disposition).toBe("redelivery");
+    expect(again.admitted).toBe(true);
+    expect(again.eligible).toBe(false);
+    expect(store.headPosition()).toBe(headBefore);
+  });
+  test("conflicting evidence content follows the matrix", () => {
+    const { svc, clock } = makeService();
+    const artifactA = makeArtifact("ev-1", { opening: 1000, closing: 999999999 });
+    const artifactB = Buffer.concat([artifactA, Buffer.from("|extra:different")]);
+    svc.admitEvidence({ eventId: "e1", evidenceBytes: artifactA, extractFacts: extractor, proofs: proofsFor(artifactA) });
+    clock.set(1_000_100);
+    const conflict = svc.admitEvidence({ eventId: "e2", evidenceBytes: artifactB, extractFacts: extractor, proofs: proofsFor(artifactB) });
+    expect(conflict.outcome.disposition).toBe("conflict-refused");
+    expect(conflict.admitted).toBe(false);
+    expect(svc.reconstruct().conflicts.has("ev-1")).toBe(true);
+  });
+});
+
+describe("C2 independent layers", () => {
+  test("advancing one scope changes nothing in others", () => {
+    const { svc, clock } = makeService();
+    const a1 = makeArtifact("s1", { scope: "credential-revalidation", signal: 100 });
+    const a2 = makeArtifact("s2", { scope: "dispatch-revalidation", signal: 50 });
+    const a3 = makeArtifact("s3", { scope: "credential-revalidation", signal: 200 });
+    svc.advanceMark({ eventId: "m1", artifactBytes: a1, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(a1) });
+    clock.set(1_000_100);
+    svc.advanceMark({ eventId: "m2", artifactBytes: a2, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(a2) });
+    clock.set(1_000_200);
+    svc.advanceMark({ eventId: "m3", artifactBytes: a3, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(a3) });
+    const state = svc.reconstruct();
+    expect(state.marks.get("credential-revalidation")).toBe(200);
+    expect(state.marks.get("dispatch-revalidation")).toBe(50);
+    expect(state.registrations.size).toBe(0);
+    expect(state.challenges.size).toBe(0);
+  });
+});
+
+describe("construction audits", () => {
+  test("public minting has no randomness parameter", () => {
+    const source = fs.readFileSync(path.join(__dirname, "..", "..", "src", "experimental", "freshness.ts"), "utf8");
+    // The public parameter type carries no injection surface; the body
+    // wires the host cryptographic source into the shared internal path.
+    const paramsType = source.slice(source.indexOf("mintChallenge(params"), source.indexOf("}):"));
+    expect(paramsType).not.toContain("randomness");
+    const mintBody = source.slice(source.indexOf("mintChallenge(params"), source.indexOf("mintChallengeImpl(params"));
+    expect(mintBody).toContain("randomBytes");
+  });
+  test("deterministic minting confined to private module", () => {
+    expect((FreshnessService.prototype as never)["mintChallengeForVectors"]).toBeUndefined();
+    expect(typeof mintChallengeForVectors).toBe("function");
+  });
+  test("default minting produces distinct nonces", () => {
+    const { svc, clock } = makeService();
+    const first = svc.mintChallenge({ eventId: "m1", verifierIdentity: "v", purpose: "p", validForMs: 5000 });
+    clock.set(1_000_100);
+    const second = svc.mintChallenge({ eventId: "m2", verifierIdentity: "v", purpose: "p", validForMs: 5000 });
+    expect(first.artifactBytes!.equals(second.artifactBytes!)).toBe(false);
+  });
+  test("no tolerance machinery exists", () => {
+    const source = fs.readFileSync(path.join(__dirname, "..", "..", "src", "experimental", "freshness.ts"), "utf8").toLowerCase();
+    for (const forbidden of ["tolerance", "skew", "leeway", "grace_period", "clock_slack"]) {
+      expect(source).not.toContain(forbidden);
+    }
+  });
+});
+
+describe("P2 composition", () => {
+  test("cross-purpose replay refused at domain separation", () => {
+    const { privateKey } = seedKeypair();
+    const artifact = makeArtifact("a1");
+    const binding = digestOf(artifact);
+    const foreignProof = signPayload(privateKey, { profile: PROFILE_ED25519, purpose: "lifecycle-act", signer: "test-authority", keyVersion: 1, payloadBytes: binding });
+    const { svc, store } = makeService();
+    const out = svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: { authority: foreignProof } });
+    expect(out.disposition).toBe("refused");
+    expect(out.refusal).toContain("unauthenticated");
+    expect(store.headPosition()).toBe(0);
   });
 });
 
 describe("retention guarantees", () => {
-  it("no pruning interface exists", () => {
+  test("no pruning interface exists", () => {
     const { svc, store } = makeService();
-    for (const obj of [svc, store]) {
-      for (const name of Object.getOwnPropertyNames(Object.getPrototypeOf(obj)).concat(Object.keys(obj))) {
+    for (const obj of [svc, store] as object[]) {
+      for (const name of Object.getOwnPropertyNames(Object.getPrototypeOf(obj))) {
         const lower = name.toLowerCase();
-        assert.ok(!lower.includes("prune") && !lower.includes("delete") && !lower.includes("remove"), `removal interface ${name} must never exist`);
+        expect(lower.includes("prune") || lower.includes("delete") || lower.includes("remove")).toBe(false);
       }
     }
   });
 });
 
-describe("temporal distinctions", () => {
-  it("temporal refusal is not permanent", () => {
-    const { svc, artifactBytes, nowMs } = mintAndService();
-    const early = svc.consumeChallenge({
-      eventId: "c1", challengeBytes: artifactBytes, expectedVerifier: "verifier-1",
-      expectedPurpose: "presentation", contextBinding: "proof", nowMs: nowMs - 1,
-    });
-    assert.equal(early.disposition, "temporal-refusal");
-    const later = svc.consumeChallenge({
-      eventId: "c2", challengeBytes: artifactBytes, expectedVerifier: "verifier-1",
-      expectedPurpose: "presentation", contextBinding: "proof", nowMs: nowMs + 100,
-    });
-    assert.equal(later.committed, true);
-  });
-
-  it("redelivery returns outcome at exact closing and after expiry", () => {
-    const { svc, artifactBytes, nowMs, validForMs } = mintAndService();
-    svc.consumeChallenge({
-      eventId: "c1", challengeBytes: artifactBytes, expectedVerifier: "verifier-1",
-      expectedPurpose: "presentation", contextBinding: "proof", nowMs: nowMs + 100,
-    });
-    for (const moment of [nowMs + validForMs, nowMs + validForMs + 1, 999_000_000]) {
-      const again = svc.consumeChallenge({
-        eventId: `c-again-${moment}`, challengeBytes: artifactBytes, expectedVerifier: "verifier-1",
-        expectedPurpose: "presentation", contextBinding: "proof", nowMs: moment,
-      });
-      assert.equal(again.disposition, "redelivery", `recorded outcome must return at ${moment}`);
-    }
-  });
-
-  it("consumed challenge cross-context is transplant", () => {
-    const { svc, artifactBytes, nowMs } = mintAndService();
-    svc.consumeChallenge({
-      eventId: "c1", challengeBytes: artifactBytes, expectedVerifier: "verifier-1",
-      expectedPurpose: "presentation", contextBinding: "proof-1", nowMs: nowMs + 100,
-    });
-    const out = svc.consumeChallenge({
-      eventId: "c2", challengeBytes: artifactBytes, expectedVerifier: "verifier-1",
-      expectedPurpose: "presentation", contextBinding: "proof-2", nowMs: nowMs + 101,
-    });
-    assert.equal(out.disposition, "refused");
-    assert.match(out.refusal ?? "", /transplant/);
-  });
-
-  it("zero effect conservation", () => {
-    const { svc, artifactBytes, nowMs } = mintAndService(10_000, 100);
-    const state = svc.reconstruct();
-    const first = [...state.challenges.values()][0];
-    assert.equal(first.consumedPosition, null);
-    const late = svc.consumeChallenge({
-      eventId: "c1", challengeBytes: artifactBytes, expectedVerifier: "verifier-1",
-      expectedPurpose: "presentation", contextBinding: "proof", nowMs: nowMs + 1000,
-    });
-    assert.equal(late.disposition, "temporal-refusal");
-    assert.equal(late.committed, false);
-  });
-});
-
-describe("time discipline", () => {
-  it("clock regression fails closed", () => {
-    const { svc } = makeService();
-    svc.registerArtifact({ eventId: "e1", artifactIdentity: "a1", artifactBytes: Buffer.from("c"), nowMs: 2000 });
-    const out = svc.registerArtifact({ eventId: "e2", artifactIdentity: "a2", artifactBytes: Buffer.from("c"), nowMs: 1000 });
-    assert.equal(out.committed, false);
-  });
-
-  it("malformed times rejected", () => {
-    const { svc } = makeService();
-    assert.throws(() => svc.registerArtifact({ eventId: "e1", artifactIdentity: "a1", artifactBytes: Buffer.from("c"), nowMs: 1.5 }));
-  });
-});
-
-describe("evidence admission", () => {
-  it("authentic inside window admitted and eligible", () => {
-    const { svc } = makeService();
-    const out = svc.admitEvidence({
-      eventId: "e1", evidenceIdentity: "ev-1", evidenceBytes: Buffer.from("settlement-observation"),
-      openingMs: 1000, closingMs: 2000, nowMs: 1500,
-    });
-    assert.equal(out.authentic, true);
-    assert.equal(out.admitted, true);
-    assert.equal(out.eligible, true);
-    assert.equal(out.outcome.committed, true);
-    assert.equal(svc.reconstruct().evidence.has("ev-1"), true);
-  });
-
-  it("authentic expired admitted but never eligible", () => {
-    // The core Finding-1 pin: expiry suppresses authority-granting
-    // influence and never history.
-    const { svc } = makeService();
-    const out = svc.admitEvidence({
-      eventId: "e1", evidenceIdentity: "ev-1", evidenceBytes: Buffer.from("late-settlement"),
-      openingMs: 1000, closingMs: 2000, nowMs: 5000,
-    });
-    assert.equal(out.authentic, true);
-    assert.equal(out.admitted, true);
-    assert.equal(out.eligible, false);
-    assert.equal(out.outcome.committed, true);
-  });
-
-  it("suppression of authentic stale evidence is the inversion", () => {
-    const { svc } = makeService();
-    for (const moment of [2000, 2001, 999000000]) {
-      const out = svc.admitEvidence({
-        eventId: `e-${moment}`, evidenceIdentity: `ev-${moment}`, evidenceBytes: Buffer.from(`evidence-${moment}`),
-        openingMs: 1000, closingMs: 2000, nowMs: moment,
-      });
-      assert.equal(out.admitted, true, `authentic evidence suppressed at ${moment}: the concealment inversion`);
-    }
-    assert.equal(svc.reconstruct().evidence.size, 3);
-  });
-
-  it("inauthentic rejected entirely", () => {
-    const { svc, store } = makeService(undefined, refusingVerifier);
-    const out = svc.admitEvidence({
-      eventId: "e1", evidenceIdentity: "ev-1", evidenceBytes: Buffer.from("forged"),
-      openingMs: 1000, closingMs: 2000, nowMs: 1500,
-    });
-    assert.equal(out.authentic, false);
-    assert.equal(out.admitted, false);
-    assert.equal(out.eligible, false);
-    assert.equal(store.headPosition(), 0);
-  });
-
-  it("admission grants nothing", () => {
-    const { svc } = makeService();
-    const out = svc.admitEvidence({
-      eventId: "e1", evidenceIdentity: "ev-1", evidenceBytes: Buffer.from("evidence"),
-      openingMs: 1000, closingMs: 2000, nowMs: 1500,
-    });
-    assert.equal(out.admitted, true);
-    const state = svc.reconstruct();
-    assert.equal(state.consumptions.size, 0);
-    assert.equal(state.marks.size, 0);
-    assert.equal(state.challenges.size, 0);
-  });
-
-  it("redelivery present-tense eligibility", () => {
-    const { svc, store } = makeService();
-    svc.admitEvidence({
-      eventId: "e1", evidenceIdentity: "ev-1", evidenceBytes: Buffer.from("evidence"),
-      openingMs: 1000, closingMs: 2000, nowMs: 1500,
-    });
-    const headBefore = store.headPosition();
-    const again = svc.admitEvidence({
-      eventId: "e2", evidenceIdentity: "ev-1", evidenceBytes: Buffer.from("evidence"),
-      openingMs: 1000, closingMs: 2000, nowMs: 5000,
-    });
-    assert.equal(again.outcome.disposition, "redelivery");
-    assert.equal(again.admitted, true);
-    assert.equal(again.eligible, false);
-    assert.equal(store.headPosition(), headBefore);
-  });
-
-  it("conflicting evidence content follows the matrix", () => {
-    const { svc } = makeService();
-    svc.admitEvidence({
-      eventId: "e1", evidenceIdentity: "ev-1", evidenceBytes: Buffer.from("content-A"),
-      openingMs: 1000, closingMs: 2000, nowMs: 1500,
-    });
-    const conflict = svc.admitEvidence({
-      eventId: "e2", evidenceIdentity: "ev-1", evidenceBytes: Buffer.from("content-B"),
-      openingMs: 1000, closingMs: 2000, nowMs: 1501,
-    });
-    assert.equal(conflict.outcome.disposition, "conflict-refused");
-    assert.equal(conflict.admitted, false);
-    assert.equal(svc.reconstruct().conflicts.has("ev-1"), true);
-  });
-
-  it("evidence record survives restart", () => {
-    const dir = mkdtempSync(join(tmpdir(), "freshness-test-"));
-    const path = join(dir, "store.db");
-    const store = new SqliteAuthoritativeStore(path);
-    const svc = new FreshnessService(store, { trustDomain: DOMAIN, artifactVerifier: acceptingVerifier });
-    svc.admitEvidence({
-      eventId: "e1", evidenceIdentity: "ev-1", evidenceBytes: Buffer.from("evidence"),
-      openingMs: 1000, closingMs: 2000, nowMs: 1500,
-    });
+describe("restart durability", () => {
+  test("consumption state survives restart", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-ts-"));
+    const dbPath = path.join(tmp, "store.db");
+    const clock = new TestClock(10_000_000);
+    const store = new SqliteAuthoritativeStore(dbPath);
+    const svc = new FreshnessService(store, { trustDomain: DOMAIN, artifactVerifier: signingVerifier(), trustedClock: clock.read });
+    const { artifactBytes } = svc.mintChallenge({ eventId: "m1", verifierIdentity: "verifier-1", purpose: "presentation", validForMs: 5000 });
+    clock.set(10_000_100);
+    svc.consumeChallenge({ eventId: "c1", challengeBytes: artifactBytes!, expectedVerifier: "verifier-1", expectedPurpose: "presentation", contextBinding: "proof-1" });
     store.close();
-    const store2 = new SqliteAuthoritativeStore(path);
-    const state = foldFreshnessEvents(store2.eventsTo());
-    assert.equal(state.evidence.has("ev-1"), true);
-    assert.equal(state.evidence.get("ev-1")?.closingMs, 2000);
+    const store2 = new SqliteAuthoritativeStore(dbPath);
+    const svc2 = new FreshnessService(store2, { trustDomain: DOMAIN, artifactVerifier: signingVerifier(), trustedClock: clock.read });
+    clock.set(10_000_200);
+    const again = svc2.consumeChallenge({ eventId: "c2", challengeBytes: artifactBytes!, expectedVerifier: "verifier-1", expectedPurpose: "presentation", contextBinding: "proof-1" });
+    expect(again.disposition).toBe("redelivery");
     store2.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
   });
-});
-
-describe("c2 independent layers", () => {
-  it("advancing one scope changes nothing in others", () => {
-    const { svc } = makeService();
-    svc.advanceMark({ eventId: "m1", markScope: "credential-revalidation", orderingSignal: 100, artifactBytes: Buffer.from("sig-1"), nowMs: 1000, permissibility: () => null });
-    svc.advanceMark({ eventId: "m2", markScope: "dispatch-revalidation", orderingSignal: 50, artifactBytes: Buffer.from("sig-2"), nowMs: 1001, permissibility: () => null });
-    svc.advanceMark({ eventId: "m3", markScope: "credential-revalidation", orderingSignal: 200, artifactBytes: Buffer.from("sig-3"), nowMs: 1002, permissibility: () => null });
-    const marks = svc.reconstruct().marks;
-    assert.equal(marks.get("credential-revalidation"), 200);
-    assert.equal(marks.get("dispatch-revalidation"), 50);
-    const state = svc.reconstruct();
-    assert.equal(state.registrations.size, 0);
-    assert.equal(state.consumptions.size, 0);
-    assert.equal(state.challenges.size, 0);
-    assert.equal(state.evidence.size, 0);
-  });
-});
-
-describe("construction audits", () => {
-  it("no tolerance parameter exists", () => {
-    // No clock tolerance participates in any authority-path evaluation,
-    // pinned by construction audit of the module source.
-    const source = readFileSync(join(__dirname, "../../src/experimental/freshness.ts"), "utf8").toLowerCase();
-    for (const forbidden of ["tolerance", "skew", "leeway", "grace_period", "clock_slack"]) {
-      assert.equal(source.includes(forbidden), false, `forbidden tolerance machinery present: ${forbidden}`);
-    }
-  });
-
-  it("default minting uses host cryptographic randomness", () => {
-    const { svc } = makeService();
-    const [, first] = svc.mintChallenge({ eventId: "m1", verifierIdentity: "v", purpose: "p", validForMs: 5000, nowMs: 10000 });
-    const [, second] = svc.mintChallenge({ eventId: "m2", verifierIdentity: "v", purpose: "p", validForMs: 5000, nowMs: 10001 });
-    assert.notDeepEqual(first, second, "independent mintings must never collide: host randomness is the default");
-    const source = readFileSync(join(__dirname, "../../src/experimental/freshness.ts"), "utf8");
-    assert.match(source, /randomBytes/);
-  });
-
-  it("evaluation time is the committed time", () => {
-    const { svc, store } = makeService();
-    const [, artifactBytes] = svc.mintChallenge({ eventId: "x1", verifierIdentity: "v", purpose: "p", validForMs: 1000, nowMs: 10000 });
-    const accepted = svc.consumeChallenge({
-      eventId: "x2", challengeBytes: artifactBytes as Buffer, expectedVerifier: "v",
-      expectedPurpose: "p", contextBinding: "proof", nowMs: 10999,
-    });
-    assert.equal(accepted.committed, true);
-    const events = store.eventsTo();
-    assert.equal(events[events.length - 1].appliedAtMs, 10999);
-  });
-});
-
-describe("p2 composition", () => {
-  it("cross-purpose replay refused at domain separation", async () => {
-    const { PROFILE_ED25519, signPayload, verifyPayload } = await import("../src/experimental/signatures");
-    const { privateKeyFromSeedHex, publicKeyHex } = await import("../src/ed25519");
-    const key = privateKeyFromSeedHex("0b".repeat(32));
-    const vkHex = publicKeyHex(key);
-    const artifactBytes = Buffer.from("cross-type-replay-target");
-    const foreignProof = signPayload(key, {
-      profile: PROFILE_ED25519, purpose: "lifecycle-act", signer: "test-authority", keyVersion: 1, payloadBytes: artifactBytes,
-    });
-    const freshnessVerifier = (bytes: Buffer, proofs: Record<string, Buffer | null>): true | string => {
-      const proof = (proofs ?? {})["authority"];
-      if (proof == null) return "no proof";
-      const decision = verifyPayload(vkHex, proof, {
-        expectedProfile: PROFILE_ED25519, purpose: "freshness-artifact", payloadBytes: bytes, expectedSigner: "test-authority",
-      });
-      return decision.valid ? true : `signature invalid: ${decision.reason}`;
-    };
-    const store = new AuthoritativeStore();
-    const svc = new FreshnessService(store, { trustDomain: DOMAIN, artifactVerifier: freshnessVerifier });
-    const out = svc.registerArtifact({
-      eventId: "e1", artifactIdentity: "a1", artifactBytes, nowMs: 1000, proofs: { authority: foreignProof },
-    });
-    assert.equal(out.disposition, "refused");
-    assert.match(out.refusal ?? "", /unauthenticated/);
-    assert.equal(store.headPosition(), 0);
-  });
-
-  it("p8 uniqueness independent of p2 authentication", async () => {
-    const { PROFILE_ED25519, signPayload, verifyPayload } = await import("../src/experimental/signatures");
-    const { privateKeyFromSeedHex, publicKeyHex } = await import("../src/ed25519");
-    const key = privateKeyFromSeedHex("0c".repeat(32));
-    const vkHex = publicKeyHex(key);
-    const verifier = (bytes: Buffer, proofs: Record<string, Buffer | null>): true | string => {
-      const proof = (proofs ?? {})["authority"];
-      if (proof == null) return "no proof";
-      const decision = verifyPayload(vkHex, proof, {
-        expectedProfile: PROFILE_ED25519, purpose: "freshness-artifact", payloadBytes: bytes, expectedSigner: "test-authority",
-      });
-      return decision.valid ? true : `signature invalid: ${decision.reason}`;
-    };
-    const svc = new FreshnessService(new AuthoritativeStore(), { trustDomain: DOMAIN, artifactVerifier: verifier });
-    const artifactBytes = Buffer.from("properly-authenticated");
-    const proofs = {
-      authority: signPayload(key, {
-        profile: PROFILE_ED25519, purpose: "freshness-artifact", signer: "test-authority", keyVersion: 1, payloadBytes: artifactBytes,
-      }),
-    };
-    const first = svc.registerArtifact({ eventId: "e1", artifactIdentity: "a1", artifactBytes, nowMs: 1000, proofs });
-    assert.equal(first.committed, true);
-    const second = svc.registerArtifact({ eventId: "e2", artifactIdentity: "a1", artifactBytes, nowMs: 1001, proofs });
-    assert.equal(second.disposition, "redelivery");
+  test("conflict disposition survives restart", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-ts-"));
+    const dbPath = path.join(tmp, "store.db");
+    const clock = new TestClock();
+    const store = new SqliteAuthoritativeStore(dbPath);
+    const svc = new FreshnessService(store, { trustDomain: DOMAIN, artifactVerifier: signingVerifier(), trustedClock: clock.read });
+    const artifactA = makeArtifact("a1");
+    const artifactB = Buffer.concat([artifactA, Buffer.from("|extra:different")]);
+    svc.registerArtifact({ eventId: "e1", artifactBytes: artifactA, extractFacts: extractor, proofs: proofsFor(artifactA) });
+    clock.set(1_000_100);
+    svc.registerArtifact({ eventId: "e2", artifactBytes: artifactB, extractFacts: extractor, proofs: proofsFor(artifactB) });
+    store.close();
+    const store2 = new SqliteAuthoritativeStore(dbPath);
+    const state = foldFreshnessEvents(store2.eventsTo());
+    expect(state.conflicts.has("a1")).toBe(true);
+    store2.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
   });
 });

@@ -1,29 +1,59 @@
 /**
  * P8 freshness and replay protection (EXPERIMENTAL).
- * Mirrors the Python module exactly; see it for the contract narrative.
+ *
+ * The canonical artifact-validity machinery of the approved contract,
+ * composed against the authoritative store so detection, registration
+ * and effect commit in one serialized act. The corrections of the first
+ * code review are structural: trusted time is composition-bound and
+ * sampled inside serialization, freshness facts enter through strict
+ * typed extraction over the exact authenticated bytes, authentication is
+ * digest-based so history stays verifiable, owning-layer effects
+ * conserve with freshness facts in one atomic group transaction, and
+ * deterministic challenge minting is confined to the underscore-private
+ * conformance module exactly as P3 confines deterministic factors.
  */
 
-import { createHash, randomBytes } from "node:crypto";
-
-import { ArtifactError, decodeArtifact, encodeArtifact } from "./artifacts";
-import { foldFreshnessEvents } from "./freshnessfold";
+import { createHash, randomBytes } from "crypto";
+import { decodeArtifact, encodeArtifact, ArtifactError } from "./artifacts";
+import { foldFreshnessEvents, FRESHNESS_REGISTRY, FreshnessState } from "./freshnessfold";
 import { CHALLENGE_ARTIFACT_SCHEMA, FRESHNESS_EVENT_SCHEMA, RECORDS } from "./freshnessschemas";
-import { MAX_TIME_MS, validateTimeMs } from "./store";
+import { MAX_TIME_MS, validateTimeMs, AppliedEvent, TransactResult } from "./store";
 
-export const CHALLENGE_NONCE_BYTES = 32;
+export const CHALLENGE_NONCE_BYTES = 32; // 256 bits, twice the contract's 128-bit entropy floor
+
+// Records driven by externally-presented artifacts, whose authentication
+// evidence verified reconstruction re-verifies.
+const EXTERNAL_RECORDS = new Set([
+  "artifact-registered",
+  "consumption-registered",
+  "conflict-recorded",
+  "mark-advanced",
+  "evidence-admitted",
+]);
 
 export class FreshnessError extends Error {
+  // Contract violations at the freshness boundary: malformed input,
+  // invalid construction. Fail-closed refusals, never silent correction.
   constructor(message: string) {
     super(message);
     this.name = "FreshnessError";
   }
 }
 
-function validateIntMs(value: unknown, name: string): void {
+export class AuthenticationHistoryError extends Error {
+  // Verified reconstruction found authentication evidence missing or
+  // invalid in retained history.
+  constructor(message: string) {
+    super(message);
+    this.name = "AuthenticationHistoryError";
+  }
+}
+
+function validateIntMs(value: number, name: string): void {
   if (!Number.isInteger(value)) {
     throw new FreshnessError(`${name} must be an integer millisecond value`);
   }
-  if ((value as number) < 0 || (value as number) > MAX_TIME_MS) {
+  if (value < 0 || value > MAX_TIME_MS) {
     throw new FreshnessError(`${name} outside the representable integer millisecond range`);
   }
 }
@@ -36,7 +66,7 @@ export function validateWindow(openingMs: number, closingMs: number): void {
   }
 }
 
-export function evaluateWindow(openingMs: number, closingMs: number, nowMs: number): string {
+export function evaluateWindow(openingMs: number, closingMs: number, nowMs: number): "before" | "inside" | "expired" {
   validateWindow(openingMs, closingMs);
   validateTimeMs(nowMs);
   if (nowMs < openingMs) return "before";
@@ -44,7 +74,7 @@ export function evaluateWindow(openingMs: number, closingMs: number, nowMs: numb
   return "inside";
 }
 
-export function evaluateIssuance(claimedIssuanceMs: number, nowMs: number): string {
+export function evaluateIssuance(claimedIssuanceMs: number, nowMs: number): "post-dated" | "consistent" {
   validateIntMs(claimedIssuanceMs, "claimed issuance");
   validateTimeMs(nowMs);
   return claimedIssuanceMs > nowMs ? "post-dated" : "consistent";
@@ -57,6 +87,23 @@ export function strictlyExceeds(candidateSignal: number, recordedSignal: number)
   return candidateSignal > recordedSignal;
 }
 
+export interface ArtifactFacts {
+  artifactIdentity: string;
+  contextBinding?: string | null;
+  openingMs?: number | null;
+  closingMs?: number | null;
+  markScope?: string | null;
+  orderingSignal?: number | null;
+}
+
+export interface OwningEffect {
+  eventId: string;
+  eventBytes: Buffer;
+  kind: string;
+  authorize: (snapshot: readonly AppliedEvent[], nowMs: number) => string | null;
+  proofs?: Record<string, Buffer | null> | null;
+}
+
 export interface FreshnessOutcome {
   committed: boolean;
   eventId: string;
@@ -65,32 +112,6 @@ export interface FreshnessOutcome {
   position: number;
 }
 
-function outcome(committed: boolean, eventId: string, disposition: string, refusal: string | null, position: number): FreshnessOutcome {
-  return { committed, eventId, disposition, refusal, position };
-}
-
-type StoreLike = {
-  transact: (...args: unknown[]) => { committed: boolean; position: number; reason: string };
-  eventsTo: (...args: unknown[]) => readonly never[];
-  headPosition: () => number;
-};
-
-export type ArtifactVerifier = (artifactBytes: Buffer, proofs: Record<string, Buffer | null>) => boolean | string;
-
-function contentBindingOf(artifactBytes: Buffer): Buffer {
-  return createHash("sha256").update(artifactBytes).digest();
-}
-
-/** The three independent determinations of evidence intake, reported
- * separately because conflating any two is the inversion the contract
- * prohibits. authentic is the verifier composition's judgment; admitted
- * is whether the evidence record holds the artifact, unconditional for
- * authentic evidence whatever its temporal position; eligible is
- * whether the evidence is inside its freshness window at the evaluation
- * instant, the only determination expiry governs. Eligibility is always
- * present-tense: on byte-identical re-presentation the admission is
- * recorded history while eligibility is evaluated fresh, because no
- * recorded acceptance ever confers temporal eligibility. */
 export interface EvidenceAdmission {
   authentic: boolean;
   admitted: boolean;
@@ -98,45 +119,183 @@ export interface EvidenceAdmission {
   outcome: FreshnessOutcome;
 }
 
-export class FreshnessService {
-  private readonly store: any;
-  private readonly domain: string;
-  private readonly verifier: ArtifactVerifier | null;
+export function validateFacts(
+  facts: ArtifactFacts,
+  options: { requireWindow?: boolean; requireMark?: boolean } = {},
+): ArtifactFacts {
+  if (facts === null || typeof facts !== "object") {
+    throw new FreshnessError("the extraction composition must return the typed ArtifactFacts object");
+  }
+  if (typeof facts.artifactIdentity !== "string" || facts.artifactIdentity.length === 0) {
+    throw new FreshnessError("extracted artifact identity must be a non-empty string");
+  }
+  if (facts.contextBinding !== null && facts.contextBinding !== undefined && (typeof facts.contextBinding !== "string" || facts.contextBinding.length === 0)) {
+    throw new FreshnessError("extracted context binding, when present, must be a non-empty string");
+  }
+  const hasWindow = facts.openingMs !== null && facts.openingMs !== undefined || facts.closingMs !== null && facts.closingMs !== undefined;
+  if (hasWindow) {
+    if (facts.openingMs === null || facts.openingMs === undefined || facts.closingMs === null || facts.closingMs === undefined) {
+      throw new FreshnessError("extracted windows require both endpoints");
+    }
+    validateWindow(facts.openingMs, facts.closingMs);
+  }
+  if (options.requireWindow && !hasWindow) {
+    throw new FreshnessError("this artifact class requires extracted validity window facts");
+  }
+  const hasMark = facts.markScope !== null && facts.markScope !== undefined || facts.orderingSignal !== null && facts.orderingSignal !== undefined;
+  if (hasMark) {
+    if (facts.markScope === null || facts.markScope === undefined || facts.orderingSignal === null || facts.orderingSignal === undefined) {
+      throw new FreshnessError("extracted ordering facts require both scope and signal");
+    }
+    if (typeof facts.markScope !== "string" || facts.markScope.length === 0) {
+      throw new FreshnessError("extracted mark scope must be a non-empty string");
+    }
+    if (!Number.isInteger(facts.orderingSignal)) {
+      throw new FreshnessError("extracted ordering signal must be an integer");
+    }
+    if (facts.orderingSignal < 0 || facts.orderingSignal > MAX_TIME_MS) {
+      throw new FreshnessError("extracted ordering signal outside the representable range");
+    }
+  }
+  if (options.requireMark && !hasMark) {
+    throw new FreshnessError("this artifact class requires extracted ordering facts");
+  }
+  return facts;
+}
 
-  constructor(store: any, options: { trustDomain: string; artifactVerifier?: ArtifactVerifier | null }) {
-    for (const method of ["transact", "eventsTo", "headPosition"]) {
-      if (typeof store?.[method] !== "function") {
+interface StoreLike {
+  transactGroup(
+    expectedPosition: number,
+    items: readonly { eventId: string; eventBytes: Buffer; kind: string; proofs?: Record<string, Buffer | null> }[],
+    timeSource: () => number,
+    authorize: (snapshot: readonly AppliedEvent[], nowMs: number) => string | null,
+  ): TransactResult;
+  eventsTo(position?: number): readonly AppliedEvent[];
+  headPosition(): number;
+}
+
+function sha256(data: Buffer): Buffer {
+  return createHash("sha256").update(data).digest();
+}
+
+export class FreshnessService {
+  private readonly store: StoreLike;
+  private readonly domain: string;
+  private readonly verifier: ((binding: Buffer, proofs: Record<string, Buffer | null>) => true | string) | null;
+  private readonly clock: () => number;
+
+  constructor(
+    store: StoreLike,
+    options: {
+      trustDomain: string;
+      artifactVerifier?: ((binding: Buffer, proofs: Record<string, Buffer | null>) => true | string) | null;
+      trustedClock: () => number;
+    },
+  ) {
+    for (const method of ["transactGroup", "eventsTo", "headPosition"] as const) {
+      if (typeof (store as never)[method] !== "function") {
         throw new FreshnessError(`the freshness registry requires an authoritative store providing ${method}`);
       }
     }
     if (!options.trustDomain || typeof options.trustDomain !== "string") {
       throw new FreshnessError("the trust domain is required");
     }
-    if (options.artifactVerifier != null && typeof options.artifactVerifier !== "function") {
-      throw new FreshnessError("the artifact verifier must be callable when supplied");
+    if (typeof options.trustedClock !== "function") {
+      throw new FreshnessError(
+        "the trusted clock is mandatory construction configuration: freshness evaluation never consumes caller-supplied time",
+      );
     }
     this.store = store;
     this.domain = options.trustDomain;
     this.verifier = options.artifactVerifier ?? null;
+    this.clock = options.trustedClock;
   }
 
-  reconstruct() {
+  reconstruct(): FreshnessState {
     return foldFreshnessEvents(this.store.eventsTo());
   }
 
-  private verifyArtifact(artifactBytes: Buffer, proofs: Record<string, Buffer | null> | null): string | null {
+  reconstructVerified(): FreshnessState {
+    // Reconstruction with authentication continuity: the fold's
+    // structural and temporal invariants plus re-verification of the
+    // authentication evidence of every externally-driven act in retained
+    // history. Missing evidence or invalid evidence fails closed.
+    const events = this.store.eventsTo();
+    const state = foldFreshnessEvents(events);
+    if (this.verifier === null) {
+      throw new AuthenticationHistoryError(
+        "no artifact verification is configured: authenticated reconstruction is impossible, failing closed",
+      );
+    }
+    for (const applied of events) {
+      if (applied.kind !== "freshness-event") continue;
+      const ev = decodeArtifact(applied.eventBytes, FRESHNESS_REGISTRY)[1] as Record<string, unknown>;
+      const record = ev["record"] as string;
+      if (!EXTERNAL_RECORDS.has(record)) continue;
+      const binding = record !== "conflict-recorded" ? (ev["content_binding"] as Buffer) : (ev["conflicting_content_binding"] as Buffer);
+      const proofs: Record<string, Buffer | null> = { ...applied.proofs };
+      const hasProof = Object.values(proofs).some((proof) => proof !== null);
+      if (!hasProof) {
+        throw new AuthenticationHistoryError(
+          `authentication evidence unavailable for ${record} at position ${applied.position}: retained history cannot re-verify, failing closed`,
+        );
+      }
+      let verdict: true | string;
+      try {
+        verdict = this.verifier(binding, proofs);
+      } catch (exc) {
+        throw new AuthenticationHistoryError(
+          `authentication verification unavailable at position ${applied.position}: ${(exc as Error).name}`,
+        );
+      }
+      if (verdict !== true) {
+        throw new AuthenticationHistoryError(
+          `authentication evidence invalid for ${record} at position ${applied.position}: ${verdict}`,
+        );
+      }
+    }
+    return state;
+  }
+
+  private verifyDigest(binding: Buffer, proofs: Record<string, Buffer | null> | null | undefined): string | null {
     if (this.verifier === null) {
       return "no artifact verification is configured: registry mutations fail closed";
     }
-    let verdict: boolean | string;
+    const hasProof = proofs !== null && proofs !== undefined && Object.values(proofs).some((proof) => proof !== null);
+    if (!hasProof) {
+      return "detached authentication evidence is required: registry mutations without retained proofs can never re-verify";
+    }
+    let verdict: true | string;
     try {
-      verdict = this.verifier(artifactBytes, proofs ?? {});
+      verdict = this.verifier(binding, proofs ?? {});
     } catch (exc) {
-      return `artifact verification unavailable: ${(exc as Error).constructor?.name ?? "Error"}`;
+      return `artifact verification unavailable: ${(exc as Error).name}`;
     }
     if (verdict === true) return null;
     if (typeof verdict === "string") return verdict;
     return "artifact verification refused the presentation";
+  }
+
+  private extract(
+    artifactBytes: Buffer,
+    extractFacts: (bytes: Buffer) => ArtifactFacts,
+    options: { requireWindow?: boolean; requireMark?: boolean } = {},
+  ): { facts: ArtifactFacts; binding: Buffer } {
+    if (!Buffer.isBuffer(artifactBytes) || artifactBytes.length === 0) {
+      throw new FreshnessError("the artifact must be non-empty bytes");
+    }
+    if (typeof extractFacts !== "function") {
+      throw new FreshnessError("the extraction composition is mandatory: freshness facts are extracted, never asserted");
+    }
+    let facts: ArtifactFacts;
+    try {
+      facts = extractFacts(artifactBytes);
+    } catch (exc) {
+      if (exc instanceof FreshnessError) throw exc;
+      throw new FreshnessError(`the extraction composition failed: ${(exc as Error).name}`);
+    }
+    validateFacts(facts, options);
+    return { facts, binding: sha256(artifactBytes) };
   }
 
   private baseFields(record: string, eventId: string): Record<string, unknown> {
@@ -168,81 +327,73 @@ export class FreshnessService {
 
   private commit(
     fields: Record<string, unknown>,
-    proofs: Record<string, Buffer | null> | null,
-    nowMs: number,
-    authorize: (snapshot: readonly unknown[]) => string | null,
-  ): [{ committed: boolean; position: number; reason: string }, string | null] {
-    validateTimeMs(nowMs);
+    proofs: Record<string, Buffer | null> | null | undefined,
+    authorize: (snapshot: readonly AppliedEvent[], nowMs: number) => string | null,
+    effect: OwningEffect | null = null,
+  ): { result: TransactResult; refusal: string | null } {
+    // The single commit path every freshness act shares. Time does not
+    // appear here at all by design: the store samples the trusted clock
+    // inside the serialization and hands the boundary time to the
+    // authorization evaluation.
     const eventBytes = encodeArtifact(FRESHNESS_EVENT_SCHEMA, fields as never);
     const captured: string[] = [];
-    const capturingAuthorize = (snapshot: readonly unknown[]): string | null => {
-      const refusal = authorize(snapshot);
+    const capturingAuthorize = (snapshot: readonly AppliedEvent[], nowMs: number): string | null => {
+      let refusal = authorize(snapshot, nowMs);
+      if (refusal === null && effect !== null) {
+        try {
+          refusal = effect.authorize(snapshot, nowMs);
+        } catch (exc) {
+          refusal = `owning-layer evaluation unavailable: ${(exc as Error).name}`;
+        }
+      }
       if (refusal !== null) captured.push(refusal);
       return refusal;
     };
-    const result = this.store.transact(
-      fields["expected_position"] as number,
-      fields["event_id"] as string,
-      eventBytes,
-      "freshness-event",
-      nowMs,
-      capturingAuthorize,
-      proofs ?? {},
-    );
-    const refusal = captured.length > 0 ? captured[0] : result.committed ? null : result.reason;
-    return [result, refusal];
-  }
-
-  private validatePresentation(
-    artifactIdentity: unknown,
-    artifactBytes: unknown,
-    contextBinding: unknown,
-    nowMs: number,
-  ): Buffer {
-    if (typeof artifactIdentity !== "string" || !artifactIdentity) {
-      throw new FreshnessError("artifact identity must be a non-empty string");
+    const items: { eventId: string; eventBytes: Buffer; kind: string; proofs?: Record<string, Buffer | null> }[] = [
+      { eventId: fields["event_id"] as string, eventBytes, kind: "freshness-event", proofs: proofs ?? {} },
+    ];
+    if (effect !== null) {
+      if (typeof effect.authorize !== "function") {
+        throw new FreshnessError("the owning effect requires its validation composition");
+      }
+      items.push({ eventId: effect.eventId, eventBytes: effect.eventBytes, kind: effect.kind, proofs: effect.proofs ?? {} });
     }
-    if (!Buffer.isBuffer(artifactBytes) || artifactBytes.length === 0) {
-      throw new FreshnessError("the artifact must be non-empty bytes");
-    }
-    if (contextBinding != null && (typeof contextBinding !== "string" || !contextBinding)) {
-      throw new FreshnessError("the context binding, when present, must be a non-empty string");
-    }
-    validateTimeMs(nowMs);
-    return contentBindingOf(artifactBytes as Buffer);
+    const result = this.store.transactGroup(fields["expected_position"] as number, items, this.clock, capturingAuthorize);
+    const refusal = captured.length > 0 ? captured[0] : result.committed ? null : result.reason ?? null;
+    return { result, refusal };
   }
 
   registerArtifact(params: {
     eventId: string;
-    artifactIdentity: string;
     artifactBytes: Buffer;
-    nowMs: number;
-    contextBinding?: string | null;
+    extractFacts: (bytes: Buffer) => ArtifactFacts;
     proofs?: Record<string, Buffer | null> | null;
+    effect?: OwningEffect | null;
   }): FreshnessOutcome {
-    const { eventId, artifactIdentity, artifactBytes, nowMs, proofs = null } = params;
-    const contextBinding = params.contextBinding ?? null;
-    const binding = this.validatePresentation(artifactIdentity, artifactBytes, contextBinding, nowMs);
-    const authRefusal = this.verifyArtifact(artifactBytes, proofs);
+    const { eventId, artifactBytes, extractFacts, proofs = null, effect = null } = params;
+    const { facts, binding } = this.extract(artifactBytes, extractFacts);
+    const authRefusal = this.verifyDigest(binding, proofs);
     if (authRefusal !== null) {
-      return outcome(false, eventId, "refused", `unauthenticated presentation: ${authRefusal}`, this.store.headPosition());
+      return { committed: false, eventId, disposition: "refused", refusal: `unauthenticated presentation: ${authRefusal}`, position: this.store.headPosition() };
     }
+    const artifactIdentity = facts.artifactIdentity;
+    const contextBinding = facts.contextBinding ?? null;
 
     const state = this.reconstruct();
     const prior = state.registrations.get(artifactIdentity);
     if (prior !== undefined) {
       if (prior.contentBinding.equals(binding) && prior.contextBinding === contextBinding) {
-        return outcome(false, eventId, "redelivery", null, prior.position);
+        return { committed: false, eventId, disposition: "redelivery", refusal: null, position: prior.position };
       }
       if (prior.contentBinding.equals(binding)) {
-        return outcome(
-          false, eventId, "refused",
-          "byte-identical artifact re-registered in a different context: transplant attempts fail on binding, never on uniqueness",
-          this.store.headPosition(),
-        );
+        return {
+          committed: false, eventId, disposition: "refused",
+          refusal: "byte-identical artifact re-registered in a different context: transplant attempts fail on binding, never on uniqueness",
+          position: this.store.headPosition(),
+        };
       }
       return this.recordConflict({
-        eventId, artifactIdentity, conflictingBinding: binding, nowMs, proofs,
+        eventId, artifactIdentity, conflictingBinding: binding, proofs,
         detail: "authenticated conflicting content presented at intake before consumption",
       });
     }
@@ -252,8 +403,8 @@ export class FreshnessService {
     fields["content_binding"] = binding;
     fields["context_binding"] = contextBinding;
 
-    const authorize = (snapshot: readonly unknown[]): string | null => {
-      const folded = foldFreshnessEvents(snapshot as never);
+    const authorize = (snapshot: readonly AppliedEvent[]): string | null => {
+      const folded = foldFreshnessEvents(snapshot);
       const existing = folded.registrations.get(artifactIdentity);
       if (existing !== undefined) {
         if (existing.contentBinding.equals(binding) && existing.contextBinding === contextBinding) {
@@ -267,50 +418,58 @@ export class FreshnessService {
       return null;
     };
 
-    const [result, refusal] = this.commit(fields, proofs, nowMs, authorize);
+    const { result, refusal } = this.commit(fields, proofs, authorize, effect);
     return this.interpret(result, refusal, eventId, artifactIdentity, binding, contextBinding);
   }
 
   consumeArtifact(params: {
     eventId: string;
-    artifactIdentity: string;
     artifactBytes: Buffer;
+    extractFacts: (bytes: Buffer) => ArtifactFacts;
     contextBinding: string;
-    nowMs: number;
     proofs?: Record<string, Buffer | null> | null;
+    effect?: OwningEffect | null;
   }): FreshnessOutcome {
-    const { eventId, artifactIdentity, artifactBytes, contextBinding, nowMs, proofs = null } = params;
-    if (typeof contextBinding !== "string" || !contextBinding) {
+    const { eventId, artifactBytes, extractFacts, contextBinding, proofs = null, effect = null } = params;
+    const { facts, binding } = this.extract(artifactBytes, extractFacts);
+    if (typeof contextBinding !== "string" || contextBinding.length === 0) {
       throw new FreshnessError("consumption requires a non-empty context binding");
     }
-    const binding = this.validatePresentation(artifactIdentity, artifactBytes, contextBinding, nowMs);
-    const authRefusal = this.verifyArtifact(artifactBytes, proofs);
-    if (authRefusal !== null) {
-      return outcome(false, eventId, "refused", `unauthenticated presentation: ${authRefusal}`, this.store.headPosition());
+    if (facts.contextBinding !== null && facts.contextBinding !== undefined && facts.contextBinding !== contextBinding) {
+      return {
+        committed: false, eventId, disposition: "refused",
+        refusal: "the presentation context deviates from the context binding inside the artifact's own content: transplant attempts fail on binding",
+        position: this.store.headPosition(),
+      };
     }
+    const authRefusal = this.verifyDigest(binding, proofs);
+    if (authRefusal !== null) {
+      return { committed: false, eventId, disposition: "refused", refusal: `unauthenticated presentation: ${authRefusal}`, position: this.store.headPosition() };
+    }
+    const artifactIdentity = facts.artifactIdentity;
 
     const state = this.reconstruct();
     const consumed = state.consumptions.get(artifactIdentity);
     if (consumed !== undefined) {
       if (consumed.contentBinding.equals(binding) && consumed.contextBinding === contextBinding) {
-        return outcome(false, eventId, "redelivery", null, consumed.position);
+        return { committed: false, eventId, disposition: "redelivery", refusal: null, position: consumed.position };
       }
       if (consumed.contentBinding.equals(binding)) {
-        return outcome(
-          false, eventId, "refused",
-          "byte-identical artifact presented in a different context: transplant attempts fail on binding, never on uniqueness",
-          this.store.headPosition(),
-        );
+        return {
+          committed: false, eventId, disposition: "refused",
+          refusal: "byte-identical artifact presented in a different context: transplant attempts fail on binding, never on uniqueness",
+          position: this.store.headPosition(),
+        };
       }
       return this.recordConflict({
-        eventId, artifactIdentity, conflictingBinding: binding, nowMs, proofs,
+        eventId, artifactIdentity, conflictingBinding: binding, proofs,
         detail: "authenticated conflicting content presented after consumption completed",
       });
     }
     const prior = state.registrations.get(artifactIdentity);
     if (prior !== undefined && !prior.contentBinding.equals(binding)) {
       return this.recordConflict({
-        eventId, artifactIdentity, conflictingBinding: binding, nowMs, proofs,
+        eventId, artifactIdentity, conflictingBinding: binding, proofs,
         detail: "authenticated conflicting content presented at consumption before any effect",
       });
     }
@@ -320,8 +479,8 @@ export class FreshnessService {
     fields["content_binding"] = binding;
     fields["context_binding"] = contextBinding;
 
-    const authorize = (snapshot: readonly unknown[]): string | null => {
-      const folded = foldFreshnessEvents(snapshot as never);
+    const authorize = (snapshot: readonly AppliedEvent[]): string | null => {
+      const folded = foldFreshnessEvents(snapshot);
       const registration = folded.registrations.get(artifactIdentity);
       if (registration === undefined) {
         return "consumption without intake registration: the registry is two-phase and intake establishes the binding";
@@ -345,7 +504,7 @@ export class FreshnessService {
       return null;
     };
 
-    const [result, refusal] = this.commit(fields, proofs, nowMs, authorize);
+    const { result, refusal } = this.commit(fields, proofs, authorize, effect);
     return this.interpret(result, refusal, eventId, artifactIdentity, binding, contextBinding);
   }
 
@@ -353,28 +512,22 @@ export class FreshnessService {
     eventId: string;
     artifactIdentity: string;
     conflictingBinding: Buffer;
-    nowMs: number;
     proofs: Record<string, Buffer | null> | null;
     detail: string;
   }): FreshnessOutcome {
-    const { eventId, artifactIdentity, conflictingBinding, nowMs, proofs, detail } = params;
+    const { eventId, artifactIdentity, conflictingBinding, proofs, detail } = params;
     const fields = this.baseFields("conflict-recorded", eventId);
     fields["artifact_identity"] = artifactIdentity;
     fields["conflicting_content_binding"] = conflictingBinding;
     fields["detail"] = detail;
 
-    const authorize = (snapshot: readonly unknown[]): string | null => {
-      const folded = foldFreshnessEvents(snapshot as never);
+    const authorize = (snapshot: readonly AppliedEvent[]): string | null => {
+      const folded = foldFreshnessEvents(snapshot);
       if (folded.conflicts.has(artifactIdentity)) {
         return "redelivery-race";
       }
-      // The established binding the conflict deviates from lives in
-      // whichever table the identity's class registers into: intake
-      // registrations for consumption-class artifacts, the evidence
-      // record for attestations. One of them must hold a differing
-      // binding or there is no conflict to record.
-      const registration = folded.registrations.get(artifactIdentity);
-      let establishedBinding = registration !== undefined ? registration.contentBinding : null;
+      const established = folded.registrations.get(artifactIdentity);
+      let establishedBinding = established !== undefined ? established.contentBinding : null;
       const evidenceFacts = folded.evidence.get(artifactIdentity);
       if (establishedBinding === null && evidenceFacts !== undefined) {
         establishedBinding = evidenceFacts.contentBinding;
@@ -385,22 +538,22 @@ export class FreshnessService {
       return null;
     };
 
-    const [result, refusal] = this.commit(fields, proofs, nowMs, authorize);
+    const { result, refusal } = this.commit(fields, proofs, authorize);
     if (result.committed) {
-      return outcome(
-        false, eventId, "conflict-refused",
-        "authenticated conflicting content under one identity: the conflict is recorded, no authority effect commits, and the completed history is preserved exactly",
-        result.position,
-      );
+      return {
+        committed: false, eventId, disposition: "conflict-refused",
+        refusal: "authenticated conflicting content under one identity: the conflict is recorded, no authority effect commits, and the completed history is preserved exactly",
+        position: result.position,
+      };
     }
     if (refusal === "redelivery-race") {
-      return outcome(false, eventId, "refused", "the identity is already conflict-blocked", result.position);
+      return { committed: false, eventId, disposition: "refused", refusal: "the identity is already conflict-blocked", position: result.position };
     }
-    return outcome(false, eventId, "refused", refusal ?? "conflict evidence refused", result.position);
+    return { committed: false, eventId, disposition: "refused", refusal: refusal ?? "conflict evidence refused", position: result.position };
   }
 
   private interpret(
-    result: { committed: boolean; position: number; reason: string },
+    result: TransactResult,
     refusal: string | null,
     eventId: string,
     artifactIdentity: string,
@@ -408,61 +561,43 @@ export class FreshnessService {
     contextBinding: string | null,
   ): FreshnessOutcome {
     if (result.committed) {
-      return outcome(true, eventId, "effect-committed", null, result.position);
+      return { committed: true, eventId, disposition: "effect-committed", refusal: null, position: result.position };
     }
     if (refusal === "redelivery-race" || refusal === "idempotent_redelivery") {
       const state = this.reconstruct();
-      const consumed = state.consumptions.get(artifactIdentity);
-      if (consumed !== undefined && consumed.contentBinding.equals(binding)) {
-        return outcome(false, eventId, "redelivery", null, consumed.position);
+      for (const table of [state.consumptions, state.registrations]) {
+        const facts = table.get(artifactIdentity);
+        if (facts !== undefined && facts.contentBinding.equals(binding) && (table === state.consumptions || facts.contextBinding === contextBinding)) {
+          return { committed: false, eventId, disposition: "redelivery", refusal: null, position: facts.position };
+        }
       }
-      const registration = state.registrations.get(artifactIdentity);
-      if (registration !== undefined && registration.contentBinding.equals(binding) && registration.contextBinding === contextBinding) {
-        return outcome(false, eventId, "redelivery", null, registration.position);
-      }
-      return outcome(false, eventId, "redelivery", null, result.position);
+      return { committed: false, eventId, disposition: "redelivery", refusal: null, position: result.position };
     }
     if (refusal === "conflict-race") {
-      return outcome(
-        false, eventId, "refused",
-        "conflicting content committed under this identity during evaluation: the registry state is authoritative",
-        result.position,
-      );
+      return {
+        committed: false, eventId, disposition: "refused",
+        refusal: "conflicting content committed under this identity during evaluation: the registry state is authoritative",
+        position: result.position,
+      };
     }
-    return outcome(false, eventId, "refused", refusal ?? "refused", result.position);
+    return { committed: false, eventId, disposition: "refused", refusal: refusal ?? "refused", position: result.position };
   }
 
-  /** The evidence admission act, attestation intake as the contract
-   * separates it. Three determinations, independent by construction:
-   * authenticity is the verifier composition's; retention is
-   * unconditional for authentic evidence, inside its window or outside
-   * it, because expiry never erases established facts; eligibility is
-   * window evaluation at the serialized instant, the single thing
-   * expiry governs. Inauthentic evidence is rejected entirely: neither
-   * admitted nor eligible, and nothing is recorded. Admission grants
-   * nothing: the record is evidence, never authority. */
   admitEvidence(params: {
     eventId: string;
-    evidenceIdentity: string;
     evidenceBytes: Buffer;
-    openingMs: number;
-    closingMs: number;
-    nowMs: number;
+    extractFacts: (bytes: Buffer) => ArtifactFacts;
     proofs?: Record<string, Buffer | null> | null;
   }): EvidenceAdmission {
-    const { eventId, evidenceIdentity, evidenceBytes, openingMs, closingMs, nowMs, proofs = null } = params;
-    const binding = this.validatePresentation(evidenceIdentity, evidenceBytes, null, nowMs);
-    validateWindow(openingMs, closingMs);
-    const position = evaluateWindow(openingMs, closingMs, nowMs);
-    const eligible = position === "inside";
+    const { eventId, evidenceBytes, extractFacts, proofs = null } = params;
+    const { facts, binding } = this.extract(evidenceBytes, extractFacts, { requireWindow: true });
+    const evidenceIdentity = facts.artifactIdentity;
 
-    const authRefusal = this.verifyArtifact(evidenceBytes, proofs);
+    const authRefusal = this.verifyDigest(binding, proofs);
     if (authRefusal !== null) {
       return {
-        authentic: false,
-        admitted: false,
-        eligible: false,
-        outcome: outcome(false, eventId, "refused", `unauthenticated presentation: ${authRefusal}`, this.store.headPosition()),
+        authentic: false, admitted: false, eligible: false,
+        outcome: { committed: false, eventId, disposition: "refused", refusal: `unauthenticated presentation: ${authRefusal}`, position: this.store.headPosition() },
       };
     }
 
@@ -470,19 +605,11 @@ export class FreshnessService {
     const prior = state.evidence.get(evidenceIdentity);
     if (prior !== undefined) {
       if (prior.contentBinding.equals(binding)) {
-        // Redelivery of recorded evidence: the admission is historical
-        // fact, nothing mutates, and eligibility is evaluated
-        // present-tense because class W artifacts have no redelivery
-        // semantics over temporal eligibility.
-        return {
-          authentic: true,
-          admitted: true,
-          eligible,
-          outcome: outcome(false, eventId, "redelivery", null, prior.position),
-        };
+        const eligible = evaluateWindow(prior.openingMs, prior.closingMs, this.clock()) === "inside";
+        return { authentic: true, admitted: true, eligible, outcome: { committed: false, eventId, disposition: "redelivery", refusal: null, position: prior.position } };
       }
       const conflict = this.recordConflict({
-        eventId, artifactIdentity: evidenceIdentity, conflictingBinding: binding, nowMs, proofs,
+        eventId, artifactIdentity: evidenceIdentity, conflictingBinding: binding, proofs,
         detail: "authenticated conflicting content presented as evidence under one identity",
       });
       return { authentic: true, admitted: false, eligible: false, outcome: conflict };
@@ -491,45 +618,40 @@ export class FreshnessService {
     const fields = this.baseFields("evidence-admitted", eventId);
     fields["artifact_identity"] = evidenceIdentity;
     fields["content_binding"] = binding;
-    fields["opening_ms"] = openingMs;
-    fields["closing_ms"] = closingMs;
+    fields["opening_ms"] = facts.openingMs;
+    fields["closing_ms"] = facts.closingMs;
 
-    const authorize = (snapshot: readonly unknown[]): string | null => {
-      const folded = foldFreshnessEvents(snapshot as never);
+    const capturedEligibility: boolean[] = [];
+    const authorize = (snapshot: readonly AppliedEvent[], nowMs: number): string | null => {
+      capturedEligibility.length = 0;
+      capturedEligibility.push(evaluateWindow(facts.openingMs as number, facts.closingMs as number, nowMs) === "inside");
+      const folded = foldFreshnessEvents(snapshot);
       const existing = folded.evidence.get(evidenceIdentity);
       if (existing !== undefined) {
-        if (existing.contentBinding.equals(binding)) {
-          return "redelivery-race";
-        }
+        if (existing.contentBinding.equals(binding)) return "redelivery-race";
         return "conflict-race";
       }
       return null;
     };
 
-    const [result, refusal] = this.commit(fields, proofs, nowMs, authorize);
+    const { result, refusal } = this.commit(fields, proofs, authorize);
     if (result.committed) {
       return {
-        authentic: true,
-        admitted: true,
-        eligible,
-        outcome: outcome(true, eventId, "effect-committed", null, result.position),
+        authentic: true, admitted: true, eligible: capturedEligibility.length > 0 ? capturedEligibility[0] : false,
+        outcome: { committed: true, eventId, disposition: "effect-committed", refusal: null, position: result.position },
       };
     }
     if (refusal === "redelivery-race" || refusal === "idempotent_redelivery") {
-      const folded = this.reconstruct();
-      const facts = folded.evidence.get(evidenceIdentity);
-      return {
-        authentic: true,
-        admitted: true,
-        eligible,
-        outcome: outcome(false, eventId, "redelivery", null, facts !== undefined ? facts.position : result.position),
-      };
+      const nowState = this.reconstruct();
+      const factsNow = nowState.evidence.get(evidenceIdentity);
+      if (factsNow !== undefined) {
+        const eligible = evaluateWindow(factsNow.openingMs, factsNow.closingMs, this.clock()) === "inside";
+        return { authentic: true, admitted: true, eligible, outcome: { committed: false, eventId, disposition: "redelivery", refusal: null, position: factsNow.position } };
+      }
     }
     return {
-      authentic: true,
-      admitted: false,
-      eligible: false,
-      outcome: outcome(false, eventId, "refused", refusal ?? "evidence admission refused", result.position),
+      authentic: true, admitted: false, eligible: false,
+      outcome: { committed: false, eventId, disposition: "refused", refusal: refusal ?? "evidence admission refused", position: result.position },
     };
   }
 
@@ -538,61 +660,74 @@ export class FreshnessService {
     verifierIdentity: string;
     purpose: string;
     validForMs: number;
-    nowMs: number;
-    randomness?: (size: number) => Buffer;
-  }): [FreshnessOutcome, Buffer | null] {
-    const { eventId, verifierIdentity, purpose, validForMs, nowMs } = params;
-    if (typeof verifierIdentity !== "string" || !verifierIdentity) {
+  }): { outcome: FreshnessOutcome; artifactBytes: Buffer | null } {
+    // The nonce is 256 bits from the host cryptographic source, never
+    // parameterizable in this interface: deterministic generation is
+    // confined to the underscore-private conformance module.
+    return this.mintChallengeImpl({ ...params, randomness: (size: number) => randomBytes(size) });
+  }
+
+  mintChallengeImpl(params: {
+    eventId: string;
+    verifierIdentity: string;
+    purpose: string;
+    validForMs: number;
+    randomness: (size: number) => Buffer;
+  }): { outcome: FreshnessOutcome; artifactBytes: Buffer | null } {
+    const { eventId, verifierIdentity, purpose, validForMs, randomness } = params;
+    if (typeof verifierIdentity !== "string" || verifierIdentity.length === 0) {
       throw new FreshnessError("the verifier identity is required");
     }
-    if (typeof purpose !== "string" || !purpose) {
+    if (typeof purpose !== "string" || purpose.length === 0) {
       throw new FreshnessError("the purpose binding is required");
     }
     validateIntMs(validForMs, "challenge validity span");
-    validateTimeMs(nowMs);
-    const closing = nowMs + validForMs;
-    if (closing > MAX_TIME_MS) {
-      throw new FreshnessError("the challenge window overflows the representable range: narrow the span or the instant");
-    }
-    validateWindow(nowMs, closing);
-    const source = params.randomness ?? ((size: number) => randomBytes(size));
-    if (typeof source !== "function") {
-      throw new FreshnessError("the randomness source must be callable");
-    }
-    const nonce = source(CHALLENGE_NONCE_BYTES);
+    const nonce = randomness(CHALLENGE_NONCE_BYTES);
     if (!Buffer.isBuffer(nonce) || nonce.length !== CHALLENGE_NONCE_BYTES) {
       throw new FreshnessError(`the randomness source must return exactly ${CHALLENGE_NONCE_BYTES} bytes`);
     }
     const challengeIdentity = "ch_" + nonce.toString("hex");
-    const artifactBytes = encodeArtifact(CHALLENGE_ARTIFACT_SCHEMA, {
+
+    const opening = this.clock();
+    validateTimeMs(opening);
+    const closing = opening + validForMs;
+    if (closing > MAX_TIME_MS) {
+      throw new FreshnessError("the challenge window overflows the representable range: narrow the span or the instant");
+    }
+    validateWindow(opening, closing);
+    const artifact = {
       challenge_identity: challengeIdentity,
       verifier_identity: verifierIdentity,
       purpose,
-      opening_ms: nowMs,
+      opening_ms: opening,
       closing_ms: closing,
       nonce,
-    } as never);
+    };
+    const artifactBytes = encodeArtifact(CHALLENGE_ARTIFACT_SCHEMA, artifact as never);
     const fields = this.baseFields("challenge-minted", eventId);
     fields["challenge_identity"] = challengeIdentity;
     fields["verifier_identity"] = verifierIdentity;
     fields["purpose"] = purpose;
-    fields["opening_ms"] = nowMs;
+    fields["opening_ms"] = opening;
     fields["closing_ms"] = closing;
-    fields["content_binding"] = contentBindingOf(artifactBytes);
+    fields["content_binding"] = sha256(artifactBytes);
 
-    const authorize = (snapshot: readonly unknown[]): string | null => {
-      const folded = foldFreshnessEvents(snapshot as never);
+    const authorize = (snapshot: readonly AppliedEvent[], nowMs: number): string | null => {
+      if (nowMs < opening) {
+        return "trusted time at the boundary precedes the minting construction reading: clock regression inside the act fails closed";
+      }
+      const folded = foldFreshnessEvents(snapshot);
       if (folded.challenges.has(challengeIdentity)) {
         return "challenge identity collision: remint with fresh randomness";
       }
       return null;
     };
 
-    const [result, refusal] = this.commit(fields, null, nowMs, authorize);
+    const { result, refusal } = this.commit(fields, null, authorize);
     if (result.committed) {
-      return [outcome(true, eventId, "effect-committed", null, result.position), artifactBytes];
+      return { outcome: { committed: true, eventId, disposition: "effect-committed", refusal: null, position: result.position }, artifactBytes };
     }
-    return [outcome(false, eventId, "refused", refusal ?? "minting refused", result.position), null];
+    return { outcome: { committed: false, eventId, disposition: "refused", refusal: refusal ?? "minting refused", position: result.position }, artifactBytes: null };
   }
 
   consumeChallenge(params: {
@@ -601,54 +736,41 @@ export class FreshnessService {
     expectedVerifier: string;
     expectedPurpose: string;
     contextBinding: string;
-    nowMs: number;
+    effect?: OwningEffect | null;
   }): FreshnessOutcome {
-    const { eventId, challengeBytes, expectedVerifier, expectedPurpose, contextBinding, nowMs } = params;
+    const { eventId, challengeBytes, expectedVerifier, expectedPurpose, contextBinding, effect = null } = params;
     if (!Buffer.isBuffer(challengeBytes) || challengeBytes.length === 0) {
       throw new FreshnessError("the challenge artifact must be non-empty bytes");
     }
-    validateTimeMs(nowMs);
-    if (typeof contextBinding !== "string" || !contextBinding) {
+    if (typeof contextBinding !== "string" || contextBinding.length === 0) {
       throw new FreshnessError("challenge consumption requires a non-empty context binding");
     }
     let artifact: Record<string, unknown>;
     try {
-      artifact = decodeArtifact(Buffer.from(challengeBytes), new Map([["challenge-artifact\x001", CHALLENGE_ARTIFACT_SCHEMA]]))[1] as Record<string, unknown>;
+      artifact = decodeArtifact(challengeBytes, new Map([["challenge-artifact\x001", CHALLENGE_ARTIFACT_SCHEMA]]))[1] as Record<string, unknown>;
     } catch (exc) {
-      if (exc instanceof ArtifactError) {
-        throw new FreshnessError(`the challenge artifact does not decode strictly: ${exc.message}`);
-      }
-      throw exc;
+      throw new FreshnessError(`the challenge artifact does not decode strictly: ${(exc as ArtifactError).message}`);
     }
     validateWindow(artifact["opening_ms"] as number, artifact["closing_ms"] as number);
-    const nonce = artifact["nonce"] as Buffer;
-    if (artifact["challenge_identity"] !== "ch_" + Buffer.from(nonce).toString("hex")) {
-      return outcome(false, eventId, "refused", "the challenge identity does not match its nonce: the self-certifying binding rejects before state evaluation", this.store.headPosition());
+    if (artifact["challenge_identity"] !== "ch_" + (artifact["nonce"] as Buffer).toString("hex")) {
+      return { committed: false, eventId, disposition: "refused", refusal: "the challenge identity does not match its nonce: the self-certifying binding rejects before state evaluation", position: this.store.headPosition() };
     }
     const challengeIdentity = artifact["challenge_identity"] as string;
-    const binding = contentBindingOf(challengeBytes);
+    const binding = sha256(challengeBytes);
 
     const state = this.reconstruct();
     const facts = state.challenges.get(challengeIdentity);
     if (facts !== undefined && facts.consumedPosition !== null) {
       if (facts.contentBinding.equals(binding) && facts.consumedContextBinding === contextBinding) {
-        return outcome(false, eventId, "redelivery", null, facts.consumedPosition);
+        return { committed: false, eventId, disposition: "redelivery", refusal: null, position: facts.consumedPosition };
       }
       if (facts.contentBinding.equals(binding)) {
-        return outcome(
-          false, eventId, "refused",
-          "byte-identical challenge re-presented in a different context: transplant attempts fail on binding",
-          this.store.headPosition(),
-        );
+        return {
+          committed: false, eventId, disposition: "refused",
+          refusal: "byte-identical challenge re-presented in a different context: transplant attempts fail on binding",
+          position: this.store.headPosition(),
+        };
       }
-    }
-
-    const position = evaluateWindow(artifact["opening_ms"] as number, artifact["closing_ms"] as number, nowMs);
-    if (position === "before") {
-      return outcome(false, eventId, "temporal-refusal", "the challenge has not reached its opening instant: a temporary stateless refusal that invalidates nothing", this.store.headPosition());
-    }
-    if (position === "expired") {
-      return outcome(false, eventId, "temporal-refusal", "the challenge is expired: an expired challenge verifies nothing", this.store.headPosition());
     }
 
     const fields = this.baseFields("challenge-consumed", eventId);
@@ -656,8 +778,14 @@ export class FreshnessService {
     fields["context_binding"] = contextBinding;
     fields["content_binding"] = binding;
 
-    const authorize = (snapshot: readonly unknown[]): string | null => {
-      const folded = foldFreshnessEvents(snapshot as never);
+    const authorize = (snapshot: readonly AppliedEvent[], nowMs: number): string | null => {
+      // The window evaluates here, at the boundary time inside
+      // serialization: the instant that decides is the instant of the
+      // authority act itself, never a time read before entry.
+      const position = evaluateWindow(artifact["opening_ms"] as number, artifact["closing_ms"] as number, nowMs);
+      if (position === "before") return "temporal-before-opening";
+      if (position === "expired") return "temporal-expired";
+      const folded = foldFreshnessEvents(snapshot);
       const foldedFacts = folded.challenges.get(challengeIdentity);
       if (foldedFacts === undefined) {
         return "the challenge was never minted in this registry: presenter-supplied pre-formed challenges verify nothing";
@@ -677,63 +805,63 @@ export class FreshnessService {
       return null;
     };
 
-    const [result, refusal] = this.commit(fields, null, nowMs, authorize);
+    const { result, refusal } = this.commit(fields, null, authorize, effect);
     if (result.committed) {
-      return outcome(true, eventId, "effect-committed", null, result.position);
+      return { committed: true, eventId, disposition: "effect-committed", refusal: null, position: result.position };
     }
     if (refusal === "redelivery-race" || refusal === "idempotent_redelivery") {
-      return outcome(false, eventId, "redelivery", null, result.position);
+      return { committed: false, eventId, disposition: "redelivery", refusal: null, position: result.position };
     }
-    return outcome(false, eventId, "refused", refusal ?? "challenge consumption refused", result.position);
+    if (refusal === "temporal-before-opening") {
+      return { committed: false, eventId, disposition: "temporal-refusal", refusal: "the challenge has not reached its opening instant: a temporary stateless refusal that invalidates nothing", position: result.position };
+    }
+    if (refusal === "temporal-expired") {
+      return { committed: false, eventId, disposition: "temporal-refusal", refusal: "the challenge is expired: an expired challenge verifies nothing", position: result.position };
+    }
+    return { committed: false, eventId, disposition: "refused", refusal: refusal ?? "challenge consumption refused", position: result.position };
   }
 
   advanceMark(params: {
     eventId: string;
-    markScope: string;
-    orderingSignal: number;
     artifactBytes: Buffer;
-    nowMs: number;
-    permissibility: (scope: string, signal: number, artifactBytes: Buffer, nowMs: number) => string | null;
+    extractFacts: (bytes: Buffer) => ArtifactFacts;
+    permissibility: (scope: string, signal: number, bytes: Buffer, nowMs: number) => string | null;
     proofs?: Record<string, Buffer | null> | null;
+    effect?: OwningEffect | null;
   }): FreshnessOutcome {
-    const { eventId, markScope, orderingSignal, artifactBytes, nowMs, permissibility, proofs = null } = params;
-    if (typeof markScope !== "string" || !markScope) {
-      throw new FreshnessError("the mark scope is required");
-    }
-    if (!Number.isInteger(orderingSignal) || orderingSignal < 0 || orderingSignal > MAX_TIME_MS) {
-      throw new FreshnessError("the ordering signal must be an integer within the representable range");
-    }
-    if (!Buffer.isBuffer(artifactBytes) || artifactBytes.length === 0) {
-      throw new FreshnessError("the driving artifact must be non-empty bytes");
-    }
+    const { eventId, artifactBytes, extractFacts, permissibility, proofs = null, effect = null } = params;
+    const { facts, binding } = this.extract(artifactBytes, extractFacts, { requireMark: true });
     if (typeof permissibility !== "function") {
       throw new FreshnessError("the permissibility composition is mandatory: ordering never grants transition authority by itself");
     }
-    validateTimeMs(nowMs);
-    const authRefusal = this.verifyArtifact(artifactBytes, proofs);
+    const authRefusal = this.verifyDigest(binding, proofs);
     if (authRefusal !== null) {
-      return outcome(false, eventId, "refused", `unauthenticated presentation: ${authRefusal}`, this.store.headPosition());
+      return { committed: false, eventId, disposition: "refused", refusal: `unauthenticated presentation: ${authRefusal}`, position: this.store.headPosition() };
     }
+    const markScope = facts.markScope as string;
+    const orderingSignal = facts.orderingSignal as number;
 
     const state = this.reconstruct();
     const current = state.marks.get(markScope);
     if (current !== undefined && !strictlyExceeds(orderingSignal, current)) {
-      return outcome(false, eventId, "effectless", null, this.store.headPosition());
+      return { committed: false, eventId, disposition: "effectless", refusal: null, position: this.store.headPosition() };
     }
 
-    const binding = contentBindingOf(artifactBytes);
     const fields = this.baseFields("mark-advanced", eventId);
     fields["mark_scope"] = markScope;
     fields["ordering_signal"] = orderingSignal;
     fields["content_binding"] = binding;
 
-    const authorize = (snapshot: readonly unknown[]): string | null => {
-      const folded = foldFreshnessEvents(snapshot as never);
-      const refusal = permissibility(markScope, orderingSignal, artifactBytes, nowMs);
-      if (refusal !== null && refusal !== undefined) {
-        return typeof refusal === "string"
-          ? `the owning layer refuses the transition: ordering never overrides permissibility (${refusal})`
-          : "the owning layer refuses the transition: ordering never overrides permissibility";
+    const authorize = (snapshot: readonly AppliedEvent[], nowMs: number): string | null => {
+      const folded = foldFreshnessEvents(snapshot);
+      let refusal: string | null;
+      try {
+        refusal = permissibility(markScope, orderingSignal, artifactBytes, nowMs);
+      } catch (exc) {
+        return `the owning layer's permissibility evaluation is unavailable: ${(exc as Error).name}`;
+      }
+      if (refusal !== null) {
+        return `the owning layer refuses the transition: ordering never overrides permissibility (${refusal})`;
       }
       const recorded = folded.marks.get(markScope);
       if (recorded !== undefined && !strictlyExceeds(orderingSignal, recorded)) {
@@ -742,13 +870,13 @@ export class FreshnessService {
       return null;
     };
 
-    const [result, refusal] = this.commit(fields, proofs, nowMs, authorize);
+    const { result, refusal } = this.commit(fields, proofs, authorize, effect);
     if (result.committed) {
-      return outcome(true, eventId, "effect-committed", null, result.position);
+      return { committed: true, eventId, disposition: "effect-committed", refusal: null, position: result.position };
     }
     if (refusal === "stale-race" || refusal === "idempotent_redelivery") {
-      return outcome(false, eventId, "effectless", null, result.position);
+      return { committed: false, eventId, disposition: "effectless", refusal: null, position: result.position };
     }
-    return outcome(false, eventId, "refused", refusal ?? "mark advance refused", result.position);
+    return { committed: false, eventId, disposition: "refused", refusal: refusal ?? "mark advance refused", position: result.position };
   }
 }
