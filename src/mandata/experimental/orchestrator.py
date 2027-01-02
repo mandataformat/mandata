@@ -135,10 +135,7 @@ class AnchoringService:
         self._consistency_ok = False
         self._sequence_identity: bytes | None = None
         self._anchored_chain_head: bytes | None = None
-        # decision-time binding cache: (identity, verified position). Sound
-        # because positions within one sequence identity are immutable, so a
-        # binding once verified never needs recomputation for that identity.
-        self._binding_verified: tuple[bytes, int] | None = None
+        self._last_evaluation_ms: int | None = None
 
     def anchor_now(self, events, position: int, now_ms: int) -> AnchorCycleResult:
         """One anchoring cycle: compute, submit, validate, persist, record.
@@ -165,13 +162,22 @@ class AnchoringService:
                 return AnchorCycleResult("validation_failed", position, validation.reason)
             return self._accept_validated_artifact(artifact, validation, events, now_ms, position, fresh=True)
 
-    def _accept_validated_artifact(self, artifact, validation, events, recorded_ms: int, position: int, fresh: bool) -> AnchorCycleResult:
+    def _accept_validated_artifact(self, artifact, validation, events, operator_ms: int, position: int, fresh: bool) -> AnchorCycleResult:
         """The shared acceptance path for normal anchoring and recovery:
         persist (normal path only), record through the independently retained
         checkpoint machinery with full sequence-continuity and extension
         enforcement, and advance assurance state only on verified consistency
-        — with the binding carried as sequence identity and chain head."""
+        — with the binding carried as sequence identity and chain head.
+
+        The recording time is the medium-authenticated proof timestamp
+        whenever the proof carries one: it sits inside the medium-signed
+        bytes, so the operator cannot rewrite it without invalidating the
+        proof that gives the anchor its force. Persisted timestamp metadata
+        is at most a cross-check, never the source of truth. Only when the
+        medium authenticates no time does the operator-supplied value apply,
+        documented honestly as lacking that protection."""
         commitment: Commitment = commitment_from_anchor_context(validation.anchor.context)
+        recorded_ms = validation.proof_timestamp_ms if validation.proof_timestamp_ms is not None else operator_ms
         if fresh:
             try:
                 self._persistence.store_artifact(artifact, recorded_ms)
@@ -190,7 +196,6 @@ class AnchoringService:
                 self._consistency_ok = True
                 self._sequence_identity = commitment.sequence_identity
                 self._anchored_chain_head = commitment.chain_head
-                self._binding_verified = None  # new binding, not yet verified against the sequence
             else:
                 # A valid anchor that does not extend our checkpoints is
                 # evidence of trouble, not assurance: retain the doubt.
@@ -226,6 +231,18 @@ class AnchoringService:
         never established."""
         validate_time_ms(now_ms)
         events = tuple(events)
+        # Trusted clock continuity: freshness arithmetic assumes time moves
+        # forward. A clock that runs backwards invalidates every elapsed-time
+        # comparison this service has already made, so regression within the
+        # service lifetime refuses closed rather than computing on a broken
+        # time base.
+        with self._state_lock:
+            last = self._last_evaluation_ms
+            if last is not None and now_ms < last:
+                raise OrchestratorError(
+                    f"evaluation clock regressed from {last}ms to {now_ms}ms: trusted clock continuity violated, refusing rather than evaluating on a broken time base"
+                )
+            self._last_evaluation_ms = now_ms
         state = self.assurance_state()
         consistent = state.consistency_ok
         if state.max_anchored_position is not None:
@@ -236,14 +253,15 @@ class AnchoringService:
                 if identity != state.sequence_identity or len(events) < state.max_anchored_position:
                     consistent = False
                 else:
-                    binding = (identity, state.max_anchored_position)
-                    if self._binding_verified != binding:
-                        recomputed = chain_head(events[: state.max_anchored_position], self._domain)
-                        if recomputed != state.chain_head:
-                            consistent = False
-                        else:
-                            self._binding_verified = binding
-                    elif state.chain_head is None:
+                    # No memoisation: sequence identity pins the genesis, not
+                    # the immutability of subsequently presented content, and
+                    # detecting unauthorised changes to that content is the
+                    # reason P6 exists. Correctness over optimisation: the
+                    # chain head is recomputed at every evaluation until an
+                    # independently trusted immutable snapshot mechanism can
+                    # establish cache validity.
+                    recomputed = chain_head(events[: state.max_anchored_position], self._domain)
+                    if state.chain_head is None or recomputed != state.chain_head:
                         consistent = False
         return evaluate_assurance(
             state.max_anchored_position,
@@ -269,17 +287,25 @@ class AnchoringService:
         events = tuple(events)
         outcomes = []
         with self._op_lock:
-            for artifact, recorded_ms in self._persistence.load_artifacts():
+            for artifact, persisted_ms in self._persistence.load_artifacts():
                 validation = validate_anchor(artifact, self._medium)
                 if not validation.valid:
                     outcomes.append(("rejected", validation.reason))
                     continue
                 commitment = commitment_from_anchor_context(validation.anchor.context)
-                result = self._accept_validated_artifact(artifact, validation, events, recorded_ms, commitment.position, fresh=False)
+                # The authoritative recording time is recomputed from the
+                # artifact's own authenticated proof, never trusted from
+                # operator-side persistence metadata. A disagreement is
+                # evidence the metadata was tampered with: reported as such,
+                # with the authenticated value prevailing.
+                tamper_noted = ""
+                if validation.proof_timestamp_ms is not None and persisted_ms != validation.proof_timestamp_ms:
+                    tamper_noted = "; persisted timestamp disagrees with the authenticated proof time, metadata tampering evident"
+                result = self._accept_validated_artifact(artifact, validation, events, persisted_ms, commitment.position, fresh=False)
                 # restore is outcome-transparent: continuity failure is
                 # reported as what it is, never as restored assurance
                 if result.detail == "anchored and checkpointed":
-                    outcomes.append(("restored", f"position {commitment.position}"))
+                    outcomes.append(("restored", f"position {commitment.position}{tamper_noted}"))
                 else:
-                    outcomes.append(("not_restored", result.detail))
+                    outcomes.append(("not_restored", result.detail + tamper_noted))
             return tuple(outcomes)

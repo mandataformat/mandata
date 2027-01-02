@@ -216,6 +216,7 @@ export interface AnchorValidation {
   valid: boolean;
   reason: string;
   anchor: DecodedAnchor | null;
+  proofTimestampMs?: number | null;
 }
 
 export function validateAnchor(data: Buffer, medium: AnchorMedium): AnchorValidation {
@@ -234,5 +235,13 @@ export function validateAnchor(data: Buffer, medium: AnchorMedium): AnchorValida
   if (!medium.validateProof(anchor.contextBytes, anchor.mediumProof)) {
     return { valid: false, reason: "medium_proof_invalid", anchor };
   }
-  return { valid: true, reason: "valid", anchor };
+  // The authenticated timestamp extracted from the validated proof, when
+  // the medium carries one: the only recording time anchoring operations
+  // ever trust.
+  let proofTimestampMs: number | null = null;
+  const extractor = (medium as { proofTimestampMs?: (c: Buffer, p: Buffer) => number | null }).proofTimestampMs;
+  if (typeof extractor === "function") {
+    proofTimestampMs = extractor.call(medium, anchor.contextBytes, anchor.mediumProof);
+  }
+  return { valid: true, reason: "valid", anchor, proofTimestampMs };
 }

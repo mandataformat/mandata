@@ -237,3 +237,34 @@ class TestPolicyImmutabilityAndKeySeparation:
         policy = TrustedWitnessPolicy({"w1": key1, "w2": key2}, 2, ["independent operators"])
         assert policy.witness_count == 2
         assert policy.required_count == 2
+
+
+class TestMechanicalImmutability:
+    """The freeze must be mechanism, not convention: writes, deletes and
+    interior mutations all refuse after construction."""
+
+    def test_cadence_write_delete_and_new_attributes_refuse(self):
+        import pytest
+
+        from mandata.experimental.anchorpolicy import PolicyError
+
+        policy = TrustedCadencePolicy(3, 60000)
+        assert not hasattr(policy, "__dict__"), "slots absent: attribute storage still open"
+        with pytest.raises(PolicyError):
+            policy._max_unanchored_events = 999
+        with pytest.raises(PolicyError):
+            del policy._max_unanchored_events
+        with pytest.raises(PolicyError):
+            policy.extra = 1
+        assert policy.max_unanchored_events == 3
+
+    def test_witness_mapping_interior_mutation_refuses(self):
+        import pytest
+
+        key = bytes(range(32, 64))
+        policy = TrustedWitnessPolicy({"w1": key}, 1, ["independent operators"])
+        with pytest.raises(TypeError):
+            policy._witnesses["w1"] = bytes(32)
+        with pytest.raises(PolicyError):
+            policy._witnesses = {}
+        assert policy.verify_key("w1") == key

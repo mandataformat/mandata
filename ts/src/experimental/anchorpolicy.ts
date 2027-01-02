@@ -23,6 +23,9 @@ function strictNonNegative(value: unknown, name: string): void {
   }
 }
 
+/** Validated and frozen at construction. See the witness policy for the
+ * threat-model honesty note: mechanical enforcement against accidental
+ * mutation and ordinary misuse, never a claim about in-process subversion. */
 export class TrustedCadencePolicy {
   private readonly maxEvents: number;
   private readonly maxMs: number;
@@ -49,14 +52,28 @@ export class TrustedCadencePolicy {
   }
 }
 
+/**
+ * Validated and frozen at construction. The witness lookup is a frozen
+ * plain object, not a Map: Object.freeze cannot seal Map interiors, so the
+ * storage shape itself is the mechanism. Key material is copied in at
+ * construction and copied out at access, so no mutable buffer is ever
+ * shared with callers.
+ *
+ * Threat-model honesty: this protects configuration against accidental
+ * mutation and ordinary programmatic misuse within the trusted process.
+ * It is not, and does not claim to be, protection against arbitrary code
+ * execution inside that process: JavaScript object internals are never a
+ * boundary against deliberate in-process subversion.
+ */
 export class TrustedWitnessPolicy {
-  private readonly witnesses: Map<string, Buffer> = new Map();
+  private readonly witnesses: Readonly<Record<string, Buffer>>;
   private readonly quorum: number;
   private readonly assumptions: readonly string[];
 
   constructor(witnesses: Readonly<Record<string, Buffer>>, requiredCount: number, independenceAssumptions: readonly string[]) {
     const entries = Object.entries(witnesses ?? {});
     const keyOwners = new Map<string, string>();
+    const captured: Record<string, Buffer> = {};
     for (const [identity, key] of entries) {
       if (typeof identity !== "string" || identity.length === 0) {
         throw new PolicyError("witness identities must be non-empty strings");
@@ -78,7 +95,7 @@ export class TrustedWitnessPolicy {
       keyOwners.set(keyHex, identity);
       // Copies at construction: caller buffers are shared storage, and
       // trusted configuration never shares storage with callers.
-      this.witnesses.set(identity, Buffer.from(key));
+      captured[identity] = Buffer.from(key);
     }
     if (!Number.isInteger(requiredCount) || requiredCount < 0) {
       throw new PolicyError("required count must be a non-negative integer");
@@ -107,12 +124,15 @@ export class TrustedWitnessPolicy {
     }
     this.quorum = requiredCount;
     this.assumptions = assumptions;
-    Object.freeze(this);
+    // The lookup is frozen before the object itself: after this line neither
+    // the membership nor any binding can be replaced through the object.
+    this.witnesses = Object.freeze(captured);
     Object.freeze(this.assumptions);
+    Object.freeze(this);
   }
 
   verifyKey(witnessIdentity: string): Buffer | null {
-    const key = this.witnesses.get(witnessIdentity);
+    const key = this.witnesses[witnessIdentity];
     // Copies out as well as in: verification shares nothing mutable.
     return key === undefined ? null : Buffer.from(key);
   }
@@ -122,7 +142,7 @@ export class TrustedWitnessPolicy {
   }
 
   get witnessCount(): number {
-    return this.witnesses.size;
+    return Object.keys(this.witnesses).length;
   }
 
   get independenceAssumptions(): readonly string[] {

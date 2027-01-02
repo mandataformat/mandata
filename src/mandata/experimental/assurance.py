@@ -276,6 +276,16 @@ def evaluate_assurance(
     consistency = bool(consistency_ok)
     unanchored_count = current_head - max_anchored_position
     unanchored_ms = now_ms - anchor_recorded_ms
+    if unanchored_ms < 0:
+        # A recording time in the future of the evaluation clock is
+        # inconsistent input, and negative elapsed time would otherwise
+        # satisfy every freshness bound trivially: this is exactly how a
+        # forged or corrupted timestamp manufactures freshness. Refused
+        # closed, and said plainly.
+        return AssuranceEvaluation(
+            True, False, bool(validation_ok), bool(consistency_ok), False,
+            f"anchor recording time {anchor_recorded_ms}ms is future-dated relative to evaluation time {now_ms}ms: inconsistent, freshness refused",
+        )
     freshness = unanchored_count <= policy.max_unanchored_events and unanchored_ms <= policy.max_unanchored_ms
     sufficient = availability and freshness and authenticity and consistency
     detail = (

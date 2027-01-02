@@ -156,6 +156,28 @@ export class InMemoryMedium implements AnchorMedium {
     return verifyHex(this.verifyKeyHexValue, preimage, fields.get("signature")!.toString("hex"));
   }
 
+  /** The authenticated timestamp carried by a proof, or null when the
+   * proof is structurally unusable. Extraction helper for proofs ALREADY
+   * validated through validateProof: performs no signature verification
+   * itself. The value is integrity-protected because it sits inside the
+   * medium-signed receipt bytes, so recording times derived from it cannot
+   * be rewritten by the operator without invalidating the proof. */
+  proofTimestampMs(commitment: Buffer, proof: Buffer): number | null {
+    let fields: Map<string, Buffer>;
+    try {
+      fields = parseLpFields(proof);
+    } catch {
+      return null;
+    }
+    const commitmentField = fields.get("commitment");
+    if (commitmentField === undefined || !commitmentField.equals(commitment)) return null;
+    const timeField = fields.get("timestamp_ms");
+    if (timeField === undefined) return null;
+    const value = parseInt(timeField.toString("ascii"), 10);
+    if (!Number.isInteger(value) || value < 0) return null;
+    return value;
+  }
+
   verifyKeyHex(): string {
     return this.verifyKeyHexValue;
   }

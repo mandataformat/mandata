@@ -42,11 +42,20 @@ def _strict_non_negative(value, name: str) -> None:
 
 class ImmutablePolicy:
     """Mechanical immutability for trusted policy objects. Once construction
-    completes, every attribute write refuses: the freeze is enforced by the
-    object itself, never by the naming convention of private fields, because
+    completes, every attribute write and delete refuses: the freeze is
+    enforced by the object itself through __setattr__/__delattr__ overrides
+    and __slots__, never by the naming convention of private fields, because
     a convention is a request and trusted configuration requires a mechanism.
     Properties expose exactly what construction validated; nothing else can
-    be written, added or replaced afterward."""
+    be written, added, replaced or removed afterward.
+
+    Threat-model honesty: this protects configuration against accidental
+    mutation and ordinary programmatic misuse within the trusted process.
+    It is not, and does not claim to be, protection against arbitrary code
+    execution inside that process: Python object internals are never a
+    boundary against deliberate in-process subversion."""
+
+    __slots__ = ("_immutable",)
 
     def _freeze(self) -> None:
         object.__setattr__(self, "_immutable", True)
@@ -56,6 +65,11 @@ class ImmutablePolicy:
             raise PolicyError("trusted policy objects are immutable after construction")
         object.__setattr__(self, name, value)
 
+    def __delattr__(self, name):
+        if getattr(self, "_immutable", False):
+            raise PolicyError("trusted policy objects are immutable after construction")
+        object.__delattr__(self, name)
+
 
 class TrustedCadencePolicy(ImmutablePolicy):
     """Validated and frozen at construction; see the module docstring.
@@ -63,6 +77,8 @@ class TrustedCadencePolicy(ImmutablePolicy):
     Zero is a meaningful strictest posture for either dimension. Both zero
     together is not a posture but a vacuous configuration forbidding all
     operation, so it fails at construction rather than at first use."""
+
+    __slots__ = ("_max_unanchored_events", "_max_unanchored_ms")
 
     def __init__(self, max_unanchored_events: int, max_unanchored_ms: int) -> None:
         _strict_non_negative(max_unanchored_events, "max_unanchored_events")
@@ -101,6 +117,8 @@ class TrustedWitnessPolicy(ImmutablePolicy):
     requires a satisfiable quorum and explicit independence assumptions,
     because witnesses without stated independence are assertion without
     argument."""
+
+    __slots__ = ("_independence_assumptions", "_required_count", "_witnesses")
 
     def __init__(self, witnesses, required_count: int, independence_assumptions) -> None:
         if not hasattr(witnesses, "items"):

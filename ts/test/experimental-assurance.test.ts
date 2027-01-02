@@ -227,3 +227,27 @@ describe("policy immutability and key separation", () => {
     assert.equal(result.validTrusted.length, 1);
   });
 });
+
+describe("frozen witness lookup", () => {
+  test("lookup object itself is frozen", () => {
+    const key = Buffer.from(publicKeyHex(privateKeyFromSeedHex(W1)), "hex");
+    const policy = new TrustedWitnessPolicy({ w1: key }, 1, ["independent operators"]);
+    const lookup = (policy as never as { witnesses: Record<string, Buffer> }).witnesses;
+    assert.equal(Object.isFrozen(lookup), true);
+    assert.throws(() => {
+      lookup.w1 = Buffer.alloc(32);
+    }, TypeError);
+    assert.throws(() => {
+      delete lookup.w1;
+    }, TypeError);
+    assert.deepEqual(policy.verifyKey("w1"), key);
+  });
+
+  test("verify keys copied out: mutating the returned buffer never reaches configuration", () => {
+    const key = Buffer.from(publicKeyHex(privateKeyFromSeedHex(W1)), "hex");
+    const policy = new TrustedWitnessPolicy({ w1: key }, 1, ["independent operators"]);
+    const out = policy.verifyKey("w1");
+    out!.fill(0);
+    assert.deepEqual(policy.verifyKey("w1"), key);
+  });
+});

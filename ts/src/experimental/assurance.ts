@@ -258,6 +258,22 @@ export function evaluateAssurance(
   }
   const unanchoredCount = currentHead - maxAnchoredPosition;
   const unanchoredMs = nowMs - (anchorRecordedMs as number);
+  if (unanchoredMs < 0) {
+    // A recording time in the future of the evaluation clock is inconsistent
+    // input, and negative elapsed time would otherwise satisfy every
+    // freshness bound trivially: this is exactly how a forged or corrupted
+    // timestamp manufactures freshness. Refused closed, and said plainly.
+    return {
+      availability: true,
+      freshness: false,
+      authenticity: validationOk,
+      consistency: consistencyOk,
+      sufficient: false,
+      detail:
+        `anchor recording time ${anchorRecordedMs}ms is future-dated relative to evaluation time ` +
+        `${nowMs}ms: inconsistent, freshness refused`,
+    };
+  }
   const freshness = unanchoredCount <= policy.maxUnanchoredEvents && unanchoredMs <= policy.maxUnanchoredMs;
   const sufficient = freshness && validationOk && consistencyOk;
   return {

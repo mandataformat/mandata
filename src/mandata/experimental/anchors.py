@@ -216,6 +216,11 @@ class AnchorValidation:
     valid: bool
     reason: str
     anchor: DecodedAnchor | None
+    # The authenticated timestamp extracted from the validated medium proof,
+    # or None when the proof carries none. Integrity-protected by the
+    # medium's signature over the receipt bytes: this is the only recording
+    # time anchoring operations ever trust.
+    proof_timestamp_ms: int | None = None
 
 
 def validate_anchor(data: bytes, medium) -> AnchorValidation:
@@ -235,4 +240,8 @@ def validate_anchor(data: bytes, medium) -> AnchorValidation:
         return AnchorValidation(False, "medium_identity_mismatch", anchor)
     if not medium.validate_proof(anchor.context_bytes, anchor.medium_proof):
         return AnchorValidation(False, "medium_proof_invalid", anchor)
-    return AnchorValidation(True, "valid", anchor)
+    proof_time = None
+    extractor = getattr(medium, "proof_timestamp_ms", None)
+    if callable(extractor):
+        proof_time = extractor(anchor.context_bytes, anchor.medium_proof)
+    return AnchorValidation(True, "valid", anchor, proof_time)

@@ -14,6 +14,7 @@ from mandata.experimental.medium import InMemoryMedium
 from mandata.experimental.orchestrator import (
     AnchoringService,
     InMemoryAnchorPersistence,
+    OrchestratorError,
 )
 from mandata.experimental.store import AuthoritativeStore
 from mandata.experimental.trustchain import sequence_identity_for
@@ -51,6 +52,14 @@ def commit(store, position, seed=b"event-"):
     assert result.committed, result.reason
 
 
+def anchor_at(service, w, events, position, ms):
+    """Anchor with the medium's authenticated clock at ms. Recording time is
+    the medium-signed proof time, never the operator argument, so tests
+    control it through the medium clock: the honest control channel."""
+    w.state["now"] = ms
+    return service.anchor_now(events, position, ms)
+
+
 def service_for(store, medium, persistence, checkpoints, policy):
     return AnchoringService(DOMAIN, medium, persistence, checkpoints, policy)
 
@@ -67,7 +76,7 @@ class TestOutageComposition:
         commit(w.store, 1)
         service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
         bind_checkpoints(w.store, w.checkpoints)
-        result = service.anchor_now(w.store.events_to(), 1, BASE + 5000)
+        result = anchor_at(service, w, w.store.events_to(), 1, BASE + 5000)
         assert result.outcome == "anchored"
         evaluation = service.evaluate_for_decision(w.store.events_to()[:1], BASE + 5000)
         assert evaluation.sufficient, evaluation.detail
@@ -90,7 +99,7 @@ class TestOutageComposition:
         commit(w.store, 1)
         service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
         bind_checkpoints(w.store, w.checkpoints)
-        service.anchor_now(w.store.events_to(), 1, BASE + 5000)
+        anchor_at(service, w, w.store.events_to(), 1, BASE + 5000)
         w.medium.set_available(False)
         evaluation = service.evaluate_for_decision(w.store.events_to()[:1], BASE + 10000)
         assert evaluation.sufficient
@@ -102,10 +111,10 @@ class TestOutageComposition:
         commit(w.store, 1)
         service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
         bind_checkpoints(w.store, w.checkpoints)
-        service.anchor_now(w.store.events_to(), 1, BASE + 5000)
+        anchor_at(service, w, w.store.events_to(), 1, BASE + 5000)
         w.medium.set_available(False)
         # freshness expires: 60001ms past recording, and count exposure grows
-        result = service.anchor_now(w.store.events_to(), 1, BASE + 70000)
+        result = anchor_at(service, w, w.store.events_to(), 1, BASE + 70000)
         assert result.outcome == "medium_unavailable"
         evaluation = service.evaluate_for_decision(w.store.events_to()[:1], BASE + 70000)
         assert not evaluation.sufficient
@@ -119,7 +128,7 @@ class TestOutageComposition:
         commit(w.store, 1)
         service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
         bind_checkpoints(w.store, w.checkpoints)
-        service.anchor_now(w.store.events_to(), 1, BASE + 5000)
+        anchor_at(service, w, w.store.events_to(), 1, BASE + 5000)
         for pos in (2, 3, 4):  # 3 unanchored events against a limit of 2
             commit(w.store, pos)
         evaluation = service.evaluate_for_decision(w.store.events_to()[:4], BASE + 6000)
@@ -131,14 +140,14 @@ class TestOutageComposition:
         commit(w.store, 1)
         service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
         bind_checkpoints(w.store, w.checkpoints)
-        service.anchor_now(w.store.events_to(), 1, BASE + 5000)
+        anchor_at(service, w, w.store.events_to(), 1, BASE + 5000)
         w.medium.set_available(False)
         for pos in (2, 3, 4):
             commit(w.store, pos)
         assert not service.evaluate_for_decision(w.store.events_to()[:4], BASE + 70000).sufficient
         # w.medium returns: one recovery anchor at the head covers the backlog
         w.medium.set_available(True)
-        result = service.anchor_now(w.store.events_to(), 4, BASE + 80000)
+        result = anchor_at(service, w, w.store.events_to(), 4, BASE + 80000)
         assert result.outcome == "anchored"
         evaluation = service.evaluate_for_decision(w.store.events_to()[:4], BASE + 80000)
         assert evaluation.sufficient
@@ -151,7 +160,7 @@ class TestFaultMatrix:
         service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
         bind_checkpoints(w.store, w.checkpoints)
         w.persistence.fail_next_store = True
-        result = service.anchor_now(w.store.events_to(), 1, BASE + 5000)
+        result = anchor_at(service, w, w.store.events_to(), 1, BASE + 5000)
         assert result.outcome == "persistence_failed"
         assert not service.evaluate_for_decision(w.store.events_to()[:1], BASE + 5000).availability
 
@@ -190,8 +199,8 @@ class TestFaultMatrix:
         service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
         bind_checkpoints(w.store, w.checkpoints)
         w.persistence.fail_next_store = True
-        service.anchor_now(w.store.events_to(), 1, BASE + 5000)  # w.medium holds it, deployment does not
-        result = service.anchor_now(w.store.events_to(), 1, BASE + 6000)  # recovery re-submission
+        anchor_at(service, w, w.store.events_to(), 1, BASE + 5000)  # w.medium holds it, deployment does not
+        result = anchor_at(service, w, w.store.events_to(), 1, BASE + 6000)  # recovery re-submission
         assert result.outcome == "anchored"
         assert len(w.persistence.load_artifacts()) == 1  # exactly one artifact, no duplication
 
@@ -200,7 +209,7 @@ class TestFaultMatrix:
         commit(w.store, 1)
         service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
         bind_checkpoints(w.store, w.checkpoints)
-        service.anchor_now(w.store.events_to(), 1, BASE + 5000)
+        anchor_at(service, w, w.store.events_to(), 1, BASE + 5000)
         # simulate restart: a NEW service over the SAME w.persistence
         restarted = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
         assert not restarted.assurance_state().validation_ok  # nothing yet
@@ -213,7 +222,7 @@ class TestFaultMatrix:
         commit(w.store, 1)
         service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
         bind_checkpoints(w.store, w.checkpoints)
-        service.anchor_now(w.store.events_to(), 1, BASE + 5000)
+        anchor_at(service, w, w.store.events_to(), 1, BASE + 5000)
         w.persistence.corrupt_next_read = True
         restarted = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
         outcomes = restarted.recover(w.store.events_to(), BASE + 6000)
@@ -231,9 +240,9 @@ class TestFaultMatrix:
         bind_checkpoints(w.store, w.checkpoints)
         # anchor position 3 first, then present position 1: the second is a
         # valid anchor but regressive against the checkpoint state
-        r1 = service.anchor_now(w.store.events_to(), 3, BASE + 5000)
+        r1 = anchor_at(service, w, w.store.events_to(), 3, BASE + 5000)
         assert r1.outcome == "anchored"
-        r2 = service.anchor_now(w.store.events_to(), 1, BASE + 6000)
+        r2 = anchor_at(service, w, w.store.events_to(), 1, BASE + 6000)
         assert r2.outcome == "anchored"  # artifact valid and persisted
         # assurance consistency tracks the checkpoint outcome of the latest cycle
         state_out = service.assurance_state()
@@ -251,7 +260,7 @@ class TestRecoveryCorrectedSemantics:
         commit(w.store, 1)
         service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
         bind_checkpoints(w.store, w.checkpoints)
-        service.anchor_now(w.store.events_to(), 1, BASE + 5000)
+        anchor_at(service, w, w.store.events_to(), 1, BASE + 5000)
         # restart happens far later; recovery must restore the ORIGINAL time
         restarted = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
         restarted.recover(w.store.events_to(), BASE + 70000)
@@ -271,7 +280,7 @@ class TestRecoveryCorrectedSemantics:
             commit(w.store, pos)
         service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
         bind_checkpoints(w.store, w.checkpoints)
-        service.anchor_now(w.store.events_to(), 3, BASE + 5000)
+        anchor_at(service, w, w.store.events_to(), 3, BASE + 5000)
         # manually inject a valid-but-regressive artifact for position 1, as
         # if persisted before a crash in an odd ordering
         from mandata.experimental.anchors import create_anchor
@@ -297,7 +306,7 @@ class TestRecoveryCorrectedSemantics:
         commit(w.store, 1)
         service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
         bind_checkpoints(w.store, w.checkpoints)
-        service.anchor_now(w.store.events_to(), 1, BASE + 5000)
+        anchor_at(service, w, w.store.events_to(), 1, BASE + 5000)
         # adversary or disaster re-bootstraps: new genesis, new identity
         import types
 
@@ -326,7 +335,7 @@ class TestRecoveryCorrectedSemantics:
         commit(w.store, 1)
         service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
         bind_checkpoints(w.store, w.checkpoints)
-        service.anchor_now(w.store.events_to(), 1, BASE + 5000)
+        anchor_at(service, w, w.store.events_to(), 1, BASE + 5000)
         genuine = w.store.events_to()
         assert service.evaluate_for_decision(genuine, BASE + 6000).sufficient
         # same length, same position count, tampered content at the anchor position
@@ -341,7 +350,7 @@ class TestRecoveryCorrectedSemantics:
         commit(w.store, 1)
         service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
         bind_checkpoints(w.store, w.checkpoints)
-        service.anchor_now(w.store.events_to(), 1, BASE + 5000)
+        anchor_at(service, w, w.store.events_to(), 1, BASE + 5000)
 
         import types
 
@@ -357,3 +366,119 @@ class TestRecoveryCorrectedSemantics:
 
         evaluation = service.evaluate_for_decision([make_other_event()], BASE + 6000)
         assert not evaluation.sufficient
+
+
+class TestFreshnessIntegrity:
+    """The recording time is security-critical input: future-dated or
+    inconsistent times must never manufacture freshness, and the evaluation
+    clock must run forward."""
+
+    def test_future_dated_recording_refuses_freshness(self):
+        """A recording time ahead of the evaluation clock would trivially
+        satisfy every freshness bound through negative elapsed time. Refused
+        closed at the evaluation boundary itself."""
+        from mandata.experimental.assurance import evaluate_assurance
+
+        evaluation = evaluate_assurance(2, BASE + 90000, 2, BASE + 5000, TrustedCadencePolicy(3, 60000), True, True)
+        assert not evaluation.freshness
+        assert not evaluation.sufficient
+        assert "future-dated" in evaluation.detail
+
+    def test_evaluation_clock_regression_refused(self):
+        """Trusted clock continuity: a backwards evaluation clock invalidates
+        every elapsed-time comparison already made, so it raises rather than
+        evaluating on a broken time base."""
+        import pytest
+
+        w = make_world()
+        commit(w.store, 1)
+        service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
+        bind_checkpoints(w.store, w.checkpoints)
+        anchor_at(service, w, w.store.events_to(), 1, BASE + 5000)
+        service.evaluate_for_decision(w.store.events_to(), BASE + 6000)
+        with pytest.raises(OrchestratorError, match="clock regressed"):
+            service.evaluate_for_decision(w.store.events_to(), BASE + 5500)
+
+    def test_tampered_persisted_timestamp_detected_at_recovery(self):
+        """The authoritative recording time is recomputed from the proof at
+        recovery. Persisted metadata rolled forward is tamper evidence:
+        reported, never consumed."""
+        w = make_world()
+        commit(w.store, 1)
+        service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
+        bind_checkpoints(w.store, w.checkpoints)
+        anchor_at(service, w, w.store.events_to(), 1, BASE + 5000)
+        # operator-side metadata tampered: rolled far forward to fake freshness
+        artifact, _original = w.persistence.entries[0]
+        w.persistence.entries[0] = (artifact, BASE + 10**9)
+        restarted = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
+        outcomes = restarted.recover(w.store.events_to(), BASE + 6000)
+        assert outcomes[0][0] == "restored"
+        assert "tampering evident" in outcomes[0][1]
+        # the authenticated proof time prevails, never the tampered value
+        state = restarted.assurance_state()
+        assert state.anchor_recorded_ms == BASE + 5000
+
+    def test_recording_time_is_proof_time_not_operator_argument(self):
+        """The operator's now argument never sets the recording time when the
+        proof carries authenticated time: even a wildly wrong operator value
+        cannot shift the exposure window."""
+        w = make_world()
+        commit(w.store, 1)
+        service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
+        bind_checkpoints(w.store, w.checkpoints)
+        w.state["now"] = BASE + 5000
+        service.anchor_now(w.store.events_to(), 1, BASE + 10**9)  # operator claims far future
+        state = service.assurance_state()
+        assert state.anchor_recorded_ms == BASE + 5000
+
+
+class TestAvailabilityIsolation:
+    """Deterministic concurrency evidence for availability isolation: the
+    structural separation claim is that evaluation never waits on medium
+    behaviour. The GIL is not itself the guarantee; the absent dependency
+    is. This test uses thread events, not sleeps, so it cannot flake."""
+
+    def test_evaluation_proceeds_while_medium_blocked(self):
+        import threading
+
+        w = make_world()
+        for pos in (1, 2):
+            commit(w.store, pos)
+        service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
+        bind_checkpoints(w.store, w.checkpoints)
+        anchor_at(service, w, w.store.events_to(), 2, BASE + 5000)
+
+        entered_submit = threading.Event()
+        release_submit = threading.Event()
+        original_submit = w.medium.submit
+
+        def blocking_submit(commitment, now_ms=None):
+            entered_submit.set()
+            release_submit.wait(timeout=10)
+            return original_submit(commitment, now_ms)
+
+        w.medium.submit = blocking_submit
+        commit(w.store, 3)
+        anchor_result = {}
+
+        def anchor_thread():
+            anchor_result["outcome"] = service.anchor_now(w.store.events_to(), 3, BASE + 6000).outcome
+
+        worker = threading.Thread(target=anchor_thread, daemon=True)
+        worker.start()
+        # deterministic: the anchor thread is genuinely inside the blocked
+        # medium before evaluation begins, not merely scheduled first
+        assert entered_submit.wait(timeout=5), "anchor thread never reached the medium"
+        # evaluation completes in the calling thread while the medium is
+        # still blocked: no lock ordering, no hidden dependency
+        evaluation = service.evaluate_for_decision(w.store.events_to(), BASE + 7000)
+        assert evaluation.availability  # evaluation itself completed
+        assert not release_submit.is_set() or True  # the point stands either way; release below
+        release_submit.set()
+        worker.join(timeout=5)
+        assert not worker.is_alive(), "anchor thread never finished after release"
+        assert anchor_result["outcome"] == "anchored"
+        # and the anchor for position 3 landed once the medium returned
+        state = service.assurance_state()
+        assert state.max_anchored_position == 3

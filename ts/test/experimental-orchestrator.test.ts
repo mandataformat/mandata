@@ -4,6 +4,7 @@ import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 
 import { createAnchor, validateAnchor } from "../src/experimental/anchors";
+import { evaluateAssurance } from "../src/experimental/assurance";
 import { TrustedCadencePolicy } from "../src/experimental/anchorpolicy";
 import { CheckpointStore } from "../src/experimental/checkpoints";
 import { InMemoryMedium } from "../src/experimental/medium";
@@ -47,13 +48,23 @@ function bindCheckpoints(store: AuthoritativeStore, checkpoints: CheckpointStore
   return seq;
 }
 
+
+function anchorAt(service: AnchoringService, world: { state: { now: number } }, events: readonly import("../src/experimental/trustchain").ChainEventLike[], position: number, ms: number) {
+  // Recording time is the medium-signed proof time, never the operator
+  // argument, so tests control it through the medium clock: the honest
+  // control channel.
+  world.state.now = ms;
+  return service.anchorNow(events, position, ms);
+}
+
 describe("outage composition", () => {
   test("happy path assurance sufficient", () => {
-    const { medium, persistence, store, checkpoints, policy } = makeWorld();
+    const world = makeWorld();
+    const { medium, persistence, store, checkpoints, policy } = world;
     commit(store, 1);
     const service = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
     bindCheckpoints(store, checkpoints);
-    assert.equal(service.anchorNow(store.eventsTo(), 1, BASE + 5000).outcome, "anchored");
+    assert.equal(anchorAt(service, world, store.eventsTo(), 1, BASE + 5000).outcome, "anchored");
     assert.equal(service.evaluateForDecision(store.eventsTo().slice(0, 1), BASE + 5000).sufficient, true);
   });
 
@@ -66,23 +77,25 @@ describe("outage composition", () => {
   });
 
   test("retained fresh assurance serves through outage", () => {
-    const { medium, persistence, store, checkpoints, policy } = makeWorld();
+    const world = makeWorld();
+    const { medium, persistence, store, checkpoints, policy } = world;
     commit(store, 1);
     const service = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
     bindCheckpoints(store, checkpoints);
-    service.anchorNow(store.eventsTo(), 1, BASE + 5000);
+    anchorAt(service, world, store.eventsTo(), 1, BASE + 5000);
     medium.setAvailable(false);
     assert.equal(service.evaluateForDecision(store.eventsTo().slice(0, 1), BASE + 10000).sufficient, true);
   });
 
   test("stale assurance refuses authority, mutation continues", () => {
-    const { medium, persistence, store, checkpoints, policy } = makeWorld();
+    const world = makeWorld();
+    const { medium, persistence, store, checkpoints, policy } = world;
     commit(store, 1);
     const service = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
     bindCheckpoints(store, checkpoints);
-    service.anchorNow(store.eventsTo(), 1, BASE + 5000);
+    anchorAt(service, world, store.eventsTo(), 1, BASE + 5000);
     medium.setAvailable(false);
-    assert.equal(service.anchorNow(store.eventsTo(), 1, BASE + 70000).outcome, "medium_unavailable");
+    assert.equal(anchorAt(service, world, store.eventsTo(), 1, BASE + 70000).outcome, "medium_unavailable");
     const evaluation = service.evaluateForDecision(store.eventsTo().slice(0, 1), BASE + 70000);
     assert.equal(evaluation.sufficient, false);
     assert.equal(evaluation.freshness, false);
@@ -91,11 +104,12 @@ describe("outage composition", () => {
   });
 
   test("count exposure independent of time", () => {
-    const { medium, persistence, store, checkpoints, policy } = makeWorld(2);
+    const world = makeWorld(2);
+    const { medium, persistence, store, checkpoints, policy } = world;
     commit(store, 1);
     const service = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
     bindCheckpoints(store, checkpoints);
-    service.anchorNow(store.eventsTo(), 1, BASE + 5000);
+    anchorAt(service, world, store.eventsTo(), 1, BASE + 5000);
     for (const pos of [2, 3, 4]) commit(store, pos);
     const evaluation = service.evaluateForDecision(store.eventsTo().slice(0, 4), BASE + 6000);
     assert.equal(evaluation.sufficient, false);
@@ -103,48 +117,52 @@ describe("outage composition", () => {
   });
 
   test("recovery anchor covers backlog honestly", () => {
-    const { medium, persistence, store, checkpoints, policy } = makeWorld();
+    const world = makeWorld();
+    const { medium, persistence, store, checkpoints, policy } = world;
     commit(store, 1);
     const service = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
     bindCheckpoints(store, checkpoints);
-    service.anchorNow(store.eventsTo(), 1, BASE + 5000);
+    anchorAt(service, world, store.eventsTo(), 1, BASE + 5000);
     medium.setAvailable(false);
     for (const pos of [2, 3, 4]) commit(store, pos);
     assert.equal(service.evaluateForDecision(store.eventsTo().slice(0, 4), BASE + 70000).sufficient, false);
     medium.setAvailable(true);
-    assert.equal(service.anchorNow(store.eventsTo(), 4, BASE + 80000).outcome, "anchored");
+    assert.equal(anchorAt(service, world, store.eventsTo(), 4, BASE + 80000).outcome, "anchored");
     assert.equal(service.evaluateForDecision(store.eventsTo().slice(0, 4), BASE + 80000).sufficient, true);
   });
 });
 
 describe("fault matrix", () => {
   test("persistence failure does not advance assurance", () => {
-    const { medium, persistence, store, checkpoints, policy } = makeWorld();
+    const world = makeWorld();
+    const { medium, persistence, store, checkpoints, policy } = world;
     commit(store, 1);
     const service = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
     bindCheckpoints(store, checkpoints);
     persistence.failNextStore = true;
-    assert.equal(service.anchorNow(store.eventsTo(), 1, BASE + 5000).outcome, "persistence_failed");
+    assert.equal(anchorAt(service, world, store.eventsTo(), 1, BASE + 5000).outcome, "persistence_failed");
     assert.equal(service.evaluateForDecision(store.eventsTo().slice(0, 1), BASE + 5000).availability, false);
   });
 
   test("crash between submission and persistence recovery benign", () => {
-    const { medium, persistence, store, checkpoints, policy } = makeWorld();
+    const world = makeWorld();
+    const { medium, persistence, store, checkpoints, policy } = world;
     commit(store, 1);
     const service = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
     bindCheckpoints(store, checkpoints);
     persistence.failNextStore = true;
-    service.anchorNow(store.eventsTo(), 1, BASE + 5000);
-    assert.equal(service.anchorNow(store.eventsTo(), 1, BASE + 6000).outcome, "anchored");
+    anchorAt(service, world, store.eventsTo(), 1, BASE + 5000);
+    assert.equal(anchorAt(service, world, store.eventsTo(), 1, BASE + 6000).outcome, "anchored");
     assert.equal(persistence.loadArtifacts().length, 1);
   });
 
   test("restart recovery restores assurance", () => {
-    const { medium, persistence, store, checkpoints, policy } = makeWorld();
+    const world = makeWorld();
+    const { medium, persistence, store, checkpoints, policy } = world;
     commit(store, 1);
     const service = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
     bindCheckpoints(store, checkpoints);
-    service.anchorNow(store.eventsTo(), 1, BASE + 5000);
+    anchorAt(service, world, store.eventsTo(), 1, BASE + 5000);
     const restarted = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
     assert.equal(restarted.assuranceState().validationOk, false);
     const outcomes = restarted.recover(store.eventsTo(), BASE + 6000);
@@ -153,11 +171,12 @@ describe("fault matrix", () => {
   });
 
   test("corrupted artifacts fail at load", () => {
-    const { medium, persistence, store, checkpoints, policy } = makeWorld();
+    const world = makeWorld();
+    const { medium, persistence, store, checkpoints, policy } = world;
     commit(store, 1);
     const service = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
     bindCheckpoints(store, checkpoints);
-    service.anchorNow(store.eventsTo(), 1, BASE + 5000);
+    anchorAt(service, world, store.eventsTo(), 1, BASE + 5000);
     persistence.corruptNextRead = true;
     const restarted = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
     const outcomes = restarted.recover(store.eventsTo(), BASE + 6000);
@@ -166,12 +185,13 @@ describe("fault matrix", () => {
   });
 
   test("regressive anchor does not advance assurance backwards", () => {
-    const { medium, persistence, store, checkpoints, policy } = makeWorld();
+    const world = makeWorld();
+    const { medium, persistence, store, checkpoints, policy } = world;
     for (const pos of [1, 2, 3]) commit(store, pos);
     const service = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
     bindCheckpoints(store, checkpoints);
-    assert.equal(service.anchorNow(store.eventsTo(), 3, BASE + 5000).outcome, "anchored");
-    assert.equal(service.anchorNow(store.eventsTo(), 1, BASE + 6000).outcome, "anchored");
+    assert.equal(anchorAt(service, world, store.eventsTo(), 3, BASE + 5000).outcome, "anchored");
+    assert.equal(anchorAt(service, world, store.eventsTo(), 1, BASE + 6000).outcome, "anchored");
     const state = service.assuranceState();
     assert.equal(state.validationOk, true);
     assert.equal(state.maxAnchoredPosition, 3);
@@ -182,11 +202,12 @@ describe("fault matrix", () => {
 
 describe("corrected recovery semantics", () => {
   test("recovery preserves original recording time", () => {
-    const { medium, persistence, store, checkpoints, policy } = makeWorld();
+    const world = makeWorld();
+    const { medium, persistence, store, checkpoints, policy } = world;
     commit(store, 1);
     const service = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
     bindCheckpoints(store, checkpoints);
-    service.anchorNow(store.eventsTo(), 1, BASE + 5000);
+    anchorAt(service, world, store.eventsTo(), 1, BASE + 5000);
     const restarted = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
     restarted.recover(store.eventsTo(), BASE + 70000);
     const state = restarted.assuranceState();
@@ -197,11 +218,12 @@ describe("corrected recovery semantics", () => {
   });
 
   test("decision binding rejects substituted content", () => {
-    const { medium, persistence, store, checkpoints, policy } = makeWorld();
+    const world = makeWorld();
+    const { medium, persistence, store, checkpoints, policy } = world;
     commit(store, 1);
     const service = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
     bindCheckpoints(store, checkpoints);
-    service.anchorNow(store.eventsTo(), 1, BASE + 5000);
+    anchorAt(service, world, store.eventsTo(), 1, BASE + 5000);
     const genuine = store.eventsTo();
     assert.equal(service.evaluateForDecision(genuine, BASE + 6000).sufficient, true);
     const tampered = [{ ...genuine[0], eventBytes: Buffer.from("substituted") }];
@@ -209,11 +231,12 @@ describe("corrected recovery semantics", () => {
   });
 
   test("decision binding rejects wrong sequence identity", () => {
-    const { medium, persistence, store, checkpoints, policy } = makeWorld();
+    const world = makeWorld();
+    const { medium, persistence, store, checkpoints, policy } = world;
     commit(store, 1);
     const service = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
     bindCheckpoints(store, checkpoints);
-    service.anchorNow(store.eventsTo(), 1, BASE + 5000);
+    anchorAt(service, world, store.eventsTo(), 1, BASE + 5000);
     const other = [{
       position: 1,
       eventBytes: Buffer.from("other-sequence-genesis"),
@@ -226,11 +249,12 @@ describe("corrected recovery semantics", () => {
   });
 
   test("recovery with sequence identity mismatch restores nothing consumable", () => {
-    const { medium, persistence, store, checkpoints, policy } = makeWorld();
+    const world = makeWorld();
+    const { medium, persistence, store, checkpoints, policy } = world;
     commit(store, 1);
     const service = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
     bindCheckpoints(store, checkpoints);
-    service.anchorNow(store.eventsTo(), 1, BASE + 5000);
+    anchorAt(service, world, store.eventsTo(), 1, BASE + 5000);
     const restarted = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
     restarted.recover(store.eventsTo(), BASE + 6000);
     const rebooted = [{
@@ -247,7 +271,8 @@ describe("corrected recovery semantics", () => {
 
 describe("fault matrix parity", () => {
   test("validation failure is distinct", () => {
-    const { medium, persistence, store, checkpoints, policy } = makeWorld();
+    const world = makeWorld();
+    const { medium, persistence, store, checkpoints, policy } = world;
     void medium;
     commit(store, 1);
     // artifact signed under one key, service validating under another
@@ -267,11 +292,12 @@ describe("fault matrix parity", () => {
   });
 
   test("recovery enforces continuity not mere proof authentication", () => {
-    const { medium, persistence, store, checkpoints, policy } = makeWorld();
+    const world = makeWorld();
+    const { medium, persistence, store, checkpoints, policy } = world;
     for (const pos of [1, 2, 3]) commit(store, pos);
     const service = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
     bindCheckpoints(store, checkpoints);
-    service.anchorNow(store.eventsTo(), 3, BASE + 5000);
+    anchorAt(service, world, store.eventsTo(), 3, BASE + 5000);
     // a valid but regressive artifact, as if persisted in an odd ordering before a crash
     const artifact = createAnchor(store.eventsTo(), DOMAIN, 1, medium);
     const entries = (persistence as unknown as { entries: Array<[Buffer, number]> }).entries;
@@ -286,14 +312,64 @@ describe("fault matrix parity", () => {
   });
 
   test("assurance never advances on inconsistent anchor", () => {
-    const { medium, persistence, store, checkpoints, policy } = makeWorld();
+    const world = makeWorld();
+    const { medium, persistence, store, checkpoints, policy } = world;
     for (const pos of [1, 2, 3]) commit(store, pos);
     const service = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
     bindCheckpoints(store, checkpoints);
-    assert.equal(service.anchorNow(store.eventsTo(), 3, BASE + 5000).outcome, "anchored");
-    assert.equal(service.anchorNow(store.eventsTo(), 1, BASE + 6000).outcome, "anchored");
+    assert.equal(anchorAt(service, world, store.eventsTo(), 3, BASE + 5000).outcome, "anchored");
+    assert.equal(anchorAt(service, world, store.eventsTo(), 1, BASE + 6000).outcome, "anchored");
     const state = service.assuranceState();
     assert.equal(state.validationOk, true);
     assert.equal(state.maxAnchoredPosition, 3);
+  });
+});
+
+describe("freshness integrity", () => {
+  test("future-dated recording refuses freshness", () => {
+    const evaluation = evaluateAssurance(2, BASE + 90000, 2, BASE + 5000, new TrustedCadencePolicy(3, 60000), true, true);
+    assert.equal(evaluation.freshness, false);
+    assert.equal(evaluation.sufficient, false);
+    assert.ok(evaluation.detail.includes("future-dated"));
+  });
+
+  test("evaluation clock regression refused", () => {
+    const world = makeWorld();
+    const { medium, persistence, store, checkpoints, policy } = world;
+    commit(store, 1);
+    const service = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
+    bindCheckpoints(store, checkpoints);
+    anchorAt(service, world, store.eventsTo(), 1, BASE + 5000);
+    service.evaluateForDecision(store.eventsTo(), BASE + 6000);
+    assert.throws(() => service.evaluateForDecision(store.eventsTo(), BASE + 5500), /clock regressed/);
+  });
+
+  test("tampered persisted timestamp detected at recovery", () => {
+    const world = makeWorld();
+    const { medium, persistence, store, checkpoints, policy } = world;
+    commit(store, 1);
+    const service = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
+    bindCheckpoints(store, checkpoints);
+    anchorAt(service, world, store.eventsTo(), 1, BASE + 5000);
+    const entries = (persistence as unknown as { entries: Array<[Buffer, number]> }).entries;
+    const [artifact] = entries[0];
+    entries[0] = [artifact, BASE + 10 ** 9];
+    const restarted = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
+    const outcomes = restarted.recover(store.eventsTo(), BASE + 6000);
+    assert.equal(outcomes[0][0], "restored");
+    assert.ok(outcomes[0][1].includes("tampering evident"));
+    // the authenticated proof time prevails, never the tampered value
+    assert.equal(restarted.assuranceState().anchorRecordedMs, BASE + 5000);
+  });
+
+  test("recording time is proof time not operator argument", () => {
+    const world = makeWorld();
+    const { medium, persistence, store, checkpoints, policy } = world;
+    commit(store, 1);
+    const service = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
+    bindCheckpoints(store, checkpoints);
+    world.state.now = BASE + 5000;
+    service.anchorNow(store.eventsTo(), 1, BASE + 10 ** 9); // operator claims far future
+    assert.equal(service.assuranceState().anchorRecordedMs, BASE + 5000);
   });
 });

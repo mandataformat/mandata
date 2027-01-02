@@ -84,7 +84,7 @@ export class AnchoringService {
   private consistencyOk = false;
   private sequenceIdentity: Buffer | null = null;
   private anchoredChainHead: Buffer | null = null;
-  private bindingVerified: { identity: Buffer; position: number } | null = null;
+  private lastEvaluationMs: number | null = null;
 
   constructor(
     trustDomain: string,
@@ -133,17 +133,24 @@ export class AnchoringService {
     if (!validation.valid) {
       return { outcome: "validation_failed", position, detail: validation.reason };
     }
-    return this.acceptValidatedArtifact(artifact, validation.anchor!.context, events, nowMs, position, true);
+    return this.acceptValidatedArtifact(artifact, validation.anchor!.context, events, nowMs, validation.proofTimestampMs ?? null, position, true);
   }
 
   private acceptValidatedArtifact(
     artifact: Buffer,
     context: AnchorContextValues,
     events: readonly ChainEventLike[],
-    recordedMs: number,
+    operatorMs: number,
+    proofTimestampMs: number | null,
     position: number,
     fresh: boolean,
   ): AnchorCycleResult {
+    // The recording time is the medium-authenticated proof timestamp
+    // whenever the proof carries one: it sits inside the medium-signed
+    // bytes, so the operator cannot rewrite it without invalidating the
+    // proof that gives the anchor its force. Persisted metadata is at most
+    // a cross-check, never the source of truth.
+    const recordedMs = proofTimestampMs !== null && proofTimestampMs !== undefined ? proofTimestampMs : operatorMs;
     const commitment: Commitment = {
       trust_domain: context.trust_domain,
       sequence_identity: context.sequence_identity,
@@ -170,7 +177,6 @@ export class AnchoringService {
       this.consistencyOk = true;
       this.sequenceIdentity = Buffer.from(commitment.sequence_identity);
       this.anchoredChainHead = Buffer.from(commitment.chain_head);
-      this.bindingVerified = null;
     } else {
       this.validationOk = true;
       this.consistencyOk = false;
@@ -193,6 +199,17 @@ export class AnchoringService {
     if (!Number.isInteger(nowMs) || nowMs < 0) {
       throw new OrchestratorError("evaluation time must be a non-negative integer millisecond value");
     }
+    // Trusted clock continuity: freshness arithmetic assumes time moves
+    // forward. A clock that runs backwards invalidates every elapsed-time
+    // comparison this service has already made, so regression within the
+    // service lifetime refuses closed rather than evaluating on a broken
+    // time base.
+    if (this.lastEvaluationMs !== null && nowMs < this.lastEvaluationMs) {
+      throw new OrchestratorError(
+        `evaluation clock regressed from ${this.lastEvaluationMs}ms to ${nowMs}ms: trusted clock continuity violated, refusing rather than evaluating on a broken time base`,
+      );
+    }
+    this.lastEvaluationMs = nowMs;
     const state = {
       maxAnchored: this.maxAnchored,
       recorded: this.anchorRecorded,
@@ -212,15 +229,14 @@ export class AnchoringService {
         } else if (events.length < state.maxAnchored) {
           consistent = false;
         } else {
-          const cached = this.bindingVerified;
-          const cacheValid = cached !== null && cached.position === state.maxAnchored && cached.identity.equals(identity);
-          if (!cacheValid) {
-            const recomputed = chainHead(events.slice(0, state.maxAnchored), this.domain);
-            if (state.head === null || !recomputed.equals(state.head)) {
-              consistent = false;
-            } else {
-              this.bindingVerified = { identity: Buffer.from(identity), position: state.maxAnchored };
-            }
+          // No memoisation: sequence identity pins the genesis, not the
+          // immutability of subsequently presented content, and detecting
+          // unauthorised changes to that content is the reason P6 exists.
+          // Correctness over optimisation until an independently trusted
+          // immutable snapshot mechanism can establish cache validity.
+          const recomputed = chainHead(events.slice(0, state.maxAnchored), this.domain);
+          if (state.head === null || !recomputed.equals(state.head)) {
+            consistent = false;
           }
         }
       }
@@ -248,11 +264,20 @@ export class AnchoringService {
         continue;
       }
       const context = validation.anchor!.context;
-      const result = this.acceptValidatedArtifact(artifact, context, events, recordedMs, context.position, false);
+      // The authoritative recording time is recomputed from the artifact's
+      // own authenticated proof, never trusted from operator-side metadata.
+      // A disagreement is tamper evidence: reported, authenticated value
+      // prevailing.
+      const proofTime = validation.proofTimestampMs ?? null;
+      let tamperNoted = "";
+      if (proofTime !== null && recordedMs !== proofTime) {
+        tamperNoted = "; persisted timestamp disagrees with the authenticated proof time, metadata tampering evident";
+      }
+      const result = this.acceptValidatedArtifact(artifact, context, events, recordedMs, proofTime, context.position, false);
       if (result.detail === "anchored and checkpointed") {
-        outcomes.push(["restored", `position ${context.position}`]);
+        outcomes.push(["restored", `position ${context.position}${tamperNoted}`]);
       } else {
-        outcomes.push(["not_restored", result.detail]);
+        outcomes.push(["not_restored", result.detail + tamperNoted]);
       }
     }
     return outcomes;

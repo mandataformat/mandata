@@ -181,6 +181,26 @@ class InMemoryMedium:
             return False
         return True
 
+    def proof_timestamp_ms(self, commitment: bytes, proof: bytes) -> int | None:
+        """The authenticated timestamp carried by a proof, or None when the
+        proof is structurally unusable. This is an extraction helper for
+        proofs ALREADY validated through validate_proof: it performs no
+        signature verification itself. The value is integrity-protected
+        because it sits inside the medium-signed receipt bytes, so recording
+        times derived from it cannot be rewritten by the operator without
+        invalidating the proof that gives the anchor its force."""
+        try:
+            fields = decode_receipt(proof)
+        except (MediumError, ValueError, IndexError):
+            return None
+        if fields["commitment"][1] != commitment:
+            return None
+        try:
+            value = int(fields["timestamp_ms"][1])
+        except ValueError:
+            return None
+        return value if value >= 0 else None
+
     def verify_key_hex(self) -> str:
         return self._verify_key.encode().hex()
 
