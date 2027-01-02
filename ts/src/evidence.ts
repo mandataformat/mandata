@@ -65,6 +65,7 @@ export interface EvidenceFields {
   effectiveCap?: number | null;
   artifactDigest?: string;
   destinationCommitment?: string;
+  anchorDigest?: string;
 }
 
 /**
@@ -134,6 +135,7 @@ export class EvidenceLog {
       effectiveCap: fields.effectiveCap,
       artifactDigest: fields.artifactDigest,
       destinationCommitment: fields.destinationCommitment,
+      anchorDigest: fields.anchorDigest,
     });
     if (this.signingKey) {
       record.signature = signHex(this.signingKey, record.hash);

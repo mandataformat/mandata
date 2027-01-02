@@ -54,7 +54,7 @@ from .registry import (
 )
 from .revocation import apply_act
 from .store import AuthoritativeStore
-from .trustchain import chain_head, sequence_identity_for
+from .trustchain import ChainError, chain_head, sequence_identity_for
 
 VERIFIED = "verified"
 REFUTED = "refuted"
@@ -227,7 +227,7 @@ def audit_sequence(
 def _evaluate_sequence_integrity(events, trust_domain, seq_id, checkpoints) -> Determination:
     try:
         chain_head(events, trust_domain)  # totality of construction
-    except Exception as exc:
+    except (ChainError, TypeError, ValueError) as exc:
         return _determination(5, REFUTED, f"the sequence is not a valid dense total chain: {exc}")
     if checkpoints is None:
         return _determination(5, INCOMPLETE, "no independently trusted checkpoints available: consistency unestablished")
