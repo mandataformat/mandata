@@ -53,13 +53,17 @@ export class SqliteAuthoritativeStore {
     if (typeof path !== "string" || !path) {
       throw new StoreError("the backing requires a database path");
     }
-    this.conn = new DatabaseSync(path);
+    // The constructor timeout IS the linearization discipline made
+    // practical: contending writers wait for the lock holder's commit
+    // instead of erroring, exactly as the Python backing's connect timeout
+    // provides. It must be installed at open time, not by pragma after:
+    // the pragma demonstrably leaves contention shapes in WAL mode that
+    // error instead of waiting, which the multi-process CI campaign caught
+    // and the constructor option eliminates. Thirty seconds mirrors the
+    // reference backing; the pragma repeats it as belt and braces.
+    this.conn = new DatabaseSync(path, { timeout: 30_000 });
     this.conn.exec("PRAGMA journal_mode=WAL");
     this.conn.exec("PRAGMA synchronous=NORMAL");
-    // The busy timeout IS the linearization discipline made practical:
-    // contending writers wait for the lock holder's commit instead of
-    // erroring, exactly as the Python backing's connect timeout provides.
-    // Thirty seconds mirrors the reference backing.
     this.conn.exec("PRAGMA busy_timeout=30000");
     this.conn.exec(SCHEMA);
     this.roleProfilePolicy = roleProfilePolicy;
