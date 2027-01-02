@@ -33,7 +33,17 @@ RECORDS = (
     "challenge-consumed",
     "mark-advanced",
     "evidence-admitted",
+    "consumption-maintained",
+    "mark-maintained",
 )
+
+# Records denoting standalone registry maintenance: conservation state
+# without authority. They exist so recovery and reconciliation can bring
+# the registry level with effects already conserved elsewhere, and they
+# are structurally incapable of representing authority-bearing acts:
+# the fold validates that authority-bearing consumptions pair with their
+# owning-layer effect in history, and maintenance records never pair.
+MAINTENANCE_RECORDS = ("consumption-maintained", "mark-maintained")
 
 CHALLENGE_ARTIFACT_SCHEMA = ArtifactSchema(
     "challenge-artifact",
@@ -79,6 +89,13 @@ FRESHNESS_EVENT_SCHEMA = ArtifactSchema(
         ("mark_scope", "string?"),
         ("ordering_signal", "int?"),
         ("detail", "string?"),
+        # The exact presented artifact bytes for externally-driven acts:
+        # retention makes every recorded fact independently recoverable,
+        # because extraction is a pure function of content and any holder
+        # of history can re-extract and compare against the recorded
+        # interpretation. Null for internal acts (challenge lifecycle),
+        # whose content already lives in the minted artifact itself.
+        ("artifact_bytes", "bytes?"),
         # The authoritative head the acting component observed, exactly as
         # the registry and lifecycle layers bind it.
         ("expected_position", "int"),

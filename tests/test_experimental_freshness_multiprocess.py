@@ -18,7 +18,7 @@ from nacl.signing import SigningKey
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from mandata.experimental.freshness import ArtifactFacts, FreshnessService
+from mandata.experimental.freshness import ArtifactFacts, FreshnessService, OwningEffect
 from mandata.experimental.freshnessfold import fold_freshness_events
 from mandata.experimental.signatures import PROFILE_ED25519, sign_payload, verify_payload
 from mandata.experimental.sqlitestore import SqliteAuthoritativeStore
@@ -40,6 +40,12 @@ class MonoClock:
         value = self.now
         self.now += 1
         return value
+
+
+def mp_effect(event_id):
+    def authorize(snapshot, now_ms):
+        return None
+    return OwningEffect(event_id=event_id + "-effect", event_bytes=b"mp-transition-" + event_id.encode(), kind="lifecycle-event", authorize=authorize, proofs=None)
 
 
 def extractor(artifact_bytes: bytes) -> ArtifactFacts:
@@ -74,7 +80,7 @@ def _race_consumption_worker(db_path, artifact, context, worker_index, result_qu
     service = FreshnessService(store, trust_domain=DOMAIN, artifact_verifier=verifier, trusted_clock=clock)
     outcome = service.consume_artifact(
         event_id=f"consume-{worker_index}", artifact_bytes=artifact,
-        extract_facts=extractor, context_binding=context, proofs=proofs_for(artifact),
+        extract_facts=extractor, context_binding=context, proofs=proofs_for(artifact), effect=mp_effect(f"consume-{worker_index}")
     )
     result_queue.put({
         "worker": worker_index,
@@ -95,14 +101,14 @@ def _race_conflict_worker(db_path, artifact, context, worker_index, result_queue
     if worker_index % 2 == 0:
         outcome = service.consume_artifact(
             event_id=f"honest-{worker_index}", artifact_bytes=artifact,
-            extract_facts=extractor, context_binding=context, proofs=proofs_for(artifact),
+            extract_facts=extractor, context_binding=context, proofs=proofs_for(artifact), effect=mp_effect(f"honest-{worker_index}")
         )
         role = "honest"
     else:
         conflicting = artifact + b"|extra:conflicting-content"
         outcome = service.consume_artifact(
             event_id=f"conflict-{worker_index}", artifact_bytes=conflicting,
-            extract_facts=extractor, context_binding=context, proofs=proofs_for(conflicting),
+            extract_facts=extractor, context_binding=context, proofs=proofs_for(conflicting), effect=mp_effect(f"conflict-{worker_index}")
         )
         role = "conflict"
     result_queue.put({"worker": worker_index, "role": role, "disposition": outcome.disposition, "committed": outcome.committed})
@@ -116,7 +122,7 @@ def _race_context_worker(db_path, artifact, worker_index, result_queue):
     context = "right" if worker_index % 2 == 0 else "wrong-transplant-attempt"
     outcome = service.consume_artifact(
         event_id=f"ctx-consume-{worker_index}", artifact_bytes=artifact,
-        extract_facts=extractor, context_binding=context, proofs=proofs_for(artifact),
+        extract_facts=extractor, context_binding=context, proofs=proofs_for(artifact), effect=mp_effect(f"ctx-consume-{worker_index}")
     )
     result_queue.put({"worker": worker_index, "context": context, "committed": outcome.committed, "disposition": outcome.disposition})
     store.close()
@@ -200,7 +206,7 @@ def test_authenticated_conflict_race_preserves_committed_effects(round_index):
         service = FreshnessService(store, trust_domain=DOMAIN, artifact_verifier=verifier, trusted_clock=clock)
         late = service.consume_artifact(
             event_id="late-consumption", artifact_bytes=artifact,
-            extract_facts=extractor, context_binding="ctx-race", proofs=proofs_for(artifact),
+            extract_facts=extractor, context_binding="ctx-race", proofs=proofs_for(artifact), effect=mp_effect("late-consumption")
         )
         if "conflict-race-artifact" in state.conflicts and not state.conflicts["conflict-race-artifact"].consumption_preceded:
             assert not late.committed, "the recorded conflict must govern later authority decisions"

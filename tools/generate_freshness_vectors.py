@@ -23,7 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "src"))
 from nacl.signing import SigningKey
 
 from mandata.experimental._conformance_freshness import mint_challenge_for_vectors
-from mandata.experimental.freshness import ArtifactFacts, FreshnessService
+from mandata.experimental.freshness import ArtifactFacts, FreshnessService, OwningEffect
 from mandata.experimental.freshnessfold import fold_freshness_events
 from mandata.experimental.signatures import PROFILE_ED25519, sign_payload, verify_payload
 from mandata.experimental.store import AuthoritativeStore
@@ -95,14 +95,14 @@ def state_digest(state) -> str:
         for identity, f in state.registrations.items()
     )
     consumptions = sorted(
-        [identity, {"content_binding": f.content_binding.hex(), "context_binding": f.context_binding, "position": f.position}]
+        [identity, {"content_binding": f.content_binding.hex(), "context_binding": f.context_binding, "position": f.position, "authority_bearing": f.authority_bearing}]
         for identity, f in state.consumptions.items()
     )
     conflicts = sorted(
         [identity, {"conflicting_content_binding": f.conflicting_content_binding.hex(), "position": f.position, "consumption_preceded": f.consumption_preceded}]
         for identity, f in state.conflicts.items()
     )
-    marks = sorted([[scope, signal] for scope, signal in state.marks.items()])
+    marks = sorted([[scope, {"signal": f.signal, "authority_bearing": f.authority_bearing}] for scope, f in state.marks.items()])
     challenges = sorted(
         [
             identity,
@@ -163,6 +163,18 @@ def build_scenario():
     return steps
 
 
+def vector_effect(event_id):
+    def authorize(snapshot, now_ms):
+        return None
+    return OwningEffect(
+        event_id=event_id + "-effect",
+        event_bytes=b"vector-owning-transition-" + event_id.encode(),
+        kind="lifecycle-event",
+        authorize=authorize,
+        proofs=None,
+    )
+
+
 def execute_scenario(steps):
     store = AuthoritativeStore()
     clock_state = {"now": 0}
@@ -194,6 +206,7 @@ def execute_scenario(steps):
                 event_id=step["event_id"], artifact_bytes=artifact,
                 extract_facts=extractor, context_binding=step["context"],
                 proofs=sign_digest(digest_of(artifact)),
+                effect=vector_effect(step["event_id"]),
             )
         elif op == "mint":
             outcome, artifact_bytes = mint_challenge_for_vectors(
@@ -223,6 +236,7 @@ def execute_scenario(steps):
                 event_id=step["event_id"], artifact_bytes=artifact,
                 extract_facts=extractor, permissibility=lambda *args: None,
                 proofs=sign_digest(digest_of(artifact)),
+                effect=vector_effect(step["event_id"]),
             )
         else:
             raise AssertionError(f"unknown scenario op {op}")
@@ -230,13 +244,19 @@ def execute_scenario(steps):
         if not outcome.committed and outcome.disposition != "conflict-refused":
             raise AssertionError(f"scenario step {step['event_id']} ({op}) did not commit: {outcome.refusal}")
 
-        applied = store.events_to()[-1]
+        events = store.events_to()
+        # capture every event committed since the previous step: the group
+        # composition means a step commits the freshness event and the
+        # owning effect together, and the vector pins both byte streams
+        prior_count = sum(len(r["events"]) for r in records)
+        group = list(events[prior_count:])
         state = fold_freshness_events(store.events_to())
         records.append({
             "event_id": step["event_id"],
-            "position": applied.position,
-            "event_bytes_hex": applied.event_bytes.hex(),
-            "applied_at_ms": applied.applied_at_ms,
+            "events": [
+                {"position": applied.position, "event_bytes_hex": applied.event_bytes.hex(), "applied_at_ms": applied.applied_at_ms, "kind": applied.kind}
+                for applied in group
+            ],
             "state_digest": state_digest(state),
         })
     return records

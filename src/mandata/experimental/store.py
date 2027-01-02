@@ -354,7 +354,7 @@ class AuthoritativeStore:
                 )
                 if all_redelivered:
                     self._max_observed_ms = max(self._max_observed_ms, now_ms)
-                    return TransactResult(True, len(self._events), "idempotent_redelivery")
+                    return TransactResult(False, len(self._events), "group_redelivery")
                 return TransactResult(False, len(self._events), "event_conflict")
             head = len(self._events)
             if expected_position != head:

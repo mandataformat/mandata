@@ -81,6 +81,27 @@ def proofs_for(artifact_bytes: bytes) -> dict:
     return sign_digest(digest_of(artifact_bytes))
 
 
+def passing_effect(event_id: str = None) -> OwningEffect:
+    """The mandatory owning-layer composition of the harness: a transition
+    that validates and commits, standing in for the owning layer's real
+    authority-bearing effect."""
+    counter = {"n": 0}
+
+    def authorize(snapshot, now_ms):
+        return None
+
+    def make(eid: str) -> OwningEffect:
+        return OwningEffect(event_id=eid, event_bytes=b"owning-transition-" + eid.encode(), kind="lifecycle-event", authorize=authorize, proofs=None)
+
+    return make(event_id) if event_id is not None else make
+
+
+def fx(event_id: str) -> OwningEffect:
+    def authorize(snapshot, now_ms):
+        return None
+    return OwningEffect(event_id=event_id, event_bytes=b"owning-transition-" + event_id.encode(), kind="lifecycle-event", authorize=authorize, proofs=None)
+
+
 def make_artifact(identity: str, *, ctx=None, opening=None, closing=None, scope=None, signal=None) -> bytes:
     """The test artifact type: a pipe-delimited format the extraction
     composition parses strictly. Facts live inside the bytes, so the
@@ -305,7 +326,7 @@ class TestExtractionBoundary:
         svc, _, _ = make_service()
         artifact = make_artifact("sig-artifact")
         with pytest.raises(FreshnessError):
-            svc.advance_mark(event_id="e1", artifact_bytes=artifact, extract_facts=extractor, permissibility=lambda *a: None, proofs=proofs_for(artifact))
+            svc.advance_mark(event_id="e1", artifact_bytes=artifact, extract_facts=extractor, permissibility=lambda *a: None, proofs=proofs_for(artifact), effect=fx("fx-e1"))
 
 
 class TestTwoPhaseRegistry:
@@ -320,7 +341,7 @@ class TestTwoPhaseRegistry:
     def test_consumption_requires_registration(self):
         svc, _, _ = make_service()
         artifact = make_artifact("a1")
-        out = svc.consume_artifact(event_id="e1", artifact_bytes=artifact, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact))
+        out = svc.consume_artifact(event_id="e1", artifact_bytes=artifact, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact), effect=fx("fx-e1"))
         assert not out.committed and "two-phase" in out.refusal
 
     def test_consumption_commits_once(self):
@@ -328,10 +349,10 @@ class TestTwoPhaseRegistry:
         artifact = make_artifact("a1")
         svc.register_artifact(event_id="e1", artifact_bytes=artifact, extract_facts=extractor, proofs=proofs_for(artifact))
         clock.set(1_000_100)
-        first = svc.consume_artifact(event_id="e2", artifact_bytes=artifact, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact))
+        first = svc.consume_artifact(event_id="e2", artifact_bytes=artifact, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact), effect=fx("fx-e2"))
         assert first.committed
         clock.set(1_000_200)
-        second = svc.consume_artifact(event_id="e3", artifact_bytes=artifact, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact))
+        second = svc.consume_artifact(event_id="e3", artifact_bytes=artifact, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact), effect=fx("fx-e3"))
         assert second.disposition == "redelivery" and not second.committed
 
     def test_redelivery_returns_recorded_outcome_without_mutation(self):
@@ -339,10 +360,10 @@ class TestTwoPhaseRegistry:
         artifact = make_artifact("a1")
         svc.register_artifact(event_id="e1", artifact_bytes=artifact, extract_facts=extractor, proofs=proofs_for(artifact))
         clock.set(1_000_100)
-        svc.consume_artifact(event_id="e2", artifact_bytes=artifact, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact))
+        svc.consume_artifact(event_id="e2", artifact_bytes=artifact, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact), effect=fx("fx-e2"))
         head_before = store.head_position()
         clock.set(1_000_200)
-        out = svc.consume_artifact(event_id="e3", artifact_bytes=artifact, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact))
+        out = svc.consume_artifact(event_id="e3", artifact_bytes=artifact, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact), effect=fx("fx-e3"))
         assert out.disposition == "redelivery" and not out.committed
         assert store.head_position() == head_before
 
@@ -372,7 +393,7 @@ class TestTwoPhaseRegistry:
         artifact = make_artifact("a1", ctx="x")
         svc.register_artifact(event_id="e1", artifact_bytes=artifact, extract_facts=extractor, proofs=proofs_for(artifact))
         clock.set(1_000_100)
-        out = svc.consume_artifact(event_id="e2", artifact_bytes=artifact, extract_facts=extractor, context_binding="y", proofs=proofs_for(artifact))
+        out = svc.consume_artifact(event_id="e2", artifact_bytes=artifact, extract_facts=extractor, context_binding="y", proofs=proofs_for(artifact), effect=fx("fx-e2"))
         assert out.disposition == "refused" and "transplant" in out.refusal
 
     def test_consumption_context_must_match_registration(self):
@@ -380,7 +401,7 @@ class TestTwoPhaseRegistry:
         artifact = make_artifact("a1", ctx="x")
         svc.register_artifact(event_id="e1", artifact_bytes=artifact, extract_facts=extractor, proofs=proofs_for(artifact))
         clock.set(1_000_100)
-        out = svc.consume_artifact(event_id="e2", artifact_bytes=artifact, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact))
+        out = svc.consume_artifact(event_id="e2", artifact_bytes=artifact, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact), effect=fx("fx-e2"))
         assert out.committed
 
     def test_unauthenticated_presentation_influences_nothing(self):
@@ -423,7 +444,7 @@ class TestConflictMatrix:
         assert "a1" in state.conflicts
         assert state.conflicts["a1"].consumption_preceded is False
         clock.set(1_000_200)
-        blocked = svc.consume_artifact(event_id="e3", artifact_bytes=artifact_a, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact_a))
+        blocked = svc.consume_artifact(event_id="e3", artifact_bytes=artifact_a, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact_a), effect=fx("fx-e3"))
         assert not blocked.committed and "conflict-blocked" in blocked.refusal
 
     def test_authenticated_conflict_after_consumption_preserves_original_effect(self):
@@ -432,10 +453,10 @@ class TestConflictMatrix:
         artifact_b = artifact_a + b"|extra:different"
         svc.register_artifact(event_id="e1", artifact_bytes=artifact_a, extract_facts=extractor, proofs=proofs_for(artifact_a))
         clock.set(1_000_100)
-        svc.consume_artifact(event_id="e2", artifact_bytes=artifact_a, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact_a))
+        svc.consume_artifact(event_id="e2", artifact_bytes=artifact_a, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact_a), effect=fx("fx-e2"))
         consumption_position = svc.reconstruct().consumptions["a1"].position
         clock.set(1_000_200)
-        out = svc.consume_artifact(event_id="e3", artifact_bytes=artifact_b, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact_b))
+        out = svc.consume_artifact(event_id="e3", artifact_bytes=artifact_b, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact_b), effect=fx("fx-e3"))
         assert out.disposition == "conflict-refused"
         state = svc.reconstruct()
         assert state.consumptions["a1"].position == consumption_position
@@ -451,7 +472,7 @@ class TestConflictMatrix:
         assert out.disposition == "refused" and "unauthenticated" in out.refusal
         assert "a1" not in svc.reconstruct().conflicts
         clock.set(1_000_200)
-        ok = svc.consume_artifact(event_id="e3", artifact_bytes=artifact_a, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact_a))
+        ok = svc.consume_artifact(event_id="e3", artifact_bytes=artifact_a, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact_a), effect=fx("fx-e3"))
         assert ok.committed
 
     def test_conflict_disposition_survives_restart(self):
@@ -472,7 +493,7 @@ class TestConflictMatrix:
             assert "a1" in state.conflicts
             svc2 = FreshnessService(store2, trust_domain=DOMAIN, artifact_verifier=signing_verifier(), trusted_clock=clock)
             clock.set(1_000_200)
-            out = svc2.consume_artifact(event_id="e3", artifact_bytes=artifact_a, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact_a))
+            out = svc2.consume_artifact(event_id="e3", artifact_bytes=artifact_a, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact_a), effect=fx("fx-e3"))
             assert not out.committed
             store2.close()
 
@@ -607,29 +628,29 @@ class TestMonotonicMarks:
     def test_advance_commits_and_persists(self):
         svc, _, _ = make_service()
         artifact = make_artifact("s1", scope="revalidation:mandate-1", signal=100)
-        out = svc.advance_mark(event_id="m1", artifact_bytes=artifact, extract_facts=extractor, permissibility=lambda *a: None, proofs=proofs_for(artifact))
+        out = svc.advance_mark(event_id="m1", artifact_bytes=artifact, extract_facts=extractor, permissibility=lambda *a: None, proofs=proofs_for(artifact), effect=fx("fx-m1"))
         assert out.committed
-        assert svc.reconstruct().marks["revalidation:mandate-1"] == 100
+        assert svc.reconstruct().marks["revalidation:mandate-1"].signal == 100
 
     def test_stale_signal_effectless_no_mutation(self):
         svc, store, clock = make_service()
         a100 = make_artifact("s100", scope="s", signal=100)
         a50 = make_artifact("s50", scope="s", signal=50)
-        svc.advance_mark(event_id="m1", artifact_bytes=a100, extract_facts=extractor, permissibility=lambda *a: None, proofs=proofs_for(a100))
+        svc.advance_mark(event_id="m1", artifact_bytes=a100, extract_facts=extractor, permissibility=lambda *a: None, proofs=proofs_for(a100), effect=fx("fx-m1"))
         head_before = store.head_position()
         clock.set(1_000_100)
-        out = svc.advance_mark(event_id="m2", artifact_bytes=a50, extract_facts=extractor, permissibility=lambda *a: None, proofs=proofs_for(a50))
+        out = svc.advance_mark(event_id="m2", artifact_bytes=a50, extract_facts=extractor, permissibility=lambda *a: None, proofs=proofs_for(a50), effect=fx("fx-m2"))
         assert out.disposition == "effectless" and not out.committed
         assert store.head_position() == head_before
-        assert svc.reconstruct().marks["s"] == 100
+        assert svc.reconstruct().marks["s"].signal == 100
 
     def test_exactly_at_mark_effectless(self):
         svc, _, clock = make_service()
         a100 = make_artifact("s100", scope="s", signal=100)
-        svc.advance_mark(event_id="m1", artifact_bytes=a100, extract_facts=extractor, permissibility=lambda *a: None, proofs=proofs_for(a100))
+        svc.advance_mark(event_id="m1", artifact_bytes=a100, extract_facts=extractor, permissibility=lambda *a: None, proofs=proofs_for(a100), effect=fx("fx-m1"))
         clock.set(1_000_100)
         a100b = make_artifact("s100b", scope="s", signal=100)
-        out = svc.advance_mark(event_id="m2", artifact_bytes=a100b, extract_facts=extractor, permissibility=lambda *a: None, proofs=proofs_for(a100b))
+        out = svc.advance_mark(event_id="m2", artifact_bytes=a100b, extract_facts=extractor, permissibility=lambda *a: None, proofs=proofs_for(a100b), effect=fx("fx-m2"))
         assert out.disposition == "effectless"
 
     def test_permissibility_refusal_despite_greater_signal(self):
@@ -638,7 +659,7 @@ class TestMonotonicMarks:
         out = svc.advance_mark(
             event_id="m1", artifact_bytes=artifact, extract_facts=extractor,
             permissibility=lambda *a: "the transition is irreversible in this state",
-            proofs=proofs_for(artifact),
+            proofs=proofs_for(artifact), effect=fx("fx-m1")
         )
         assert not out.committed and "ordering never overrides" in out.refusal
         assert store.head_position() == 0
@@ -652,16 +673,16 @@ class TestMonotonicMarks:
             store = SqliteAuthoritativeStore(path)
             svc = FreshnessService(store, trust_domain=DOMAIN, artifact_verifier=signing_verifier(), trusted_clock=clock)
             artifact = make_artifact("s100", scope="s", signal=100)
-            svc.advance_mark(event_id="m1", artifact_bytes=artifact, extract_facts=extractor, permissibility=lambda *a: None, proofs=proofs_for(artifact))
+            svc.advance_mark(event_id="m1", artifact_bytes=artifact, extract_facts=extractor, permissibility=lambda *a: None, proofs=proofs_for(artifact), effect=fx("fx-m1"))
             store.close()
             store2 = SqliteAuthoritativeStore(path)
-            assert fold_freshness_events(store2.events_to()).marks["s"] == 100
+            assert fold_freshness_events(store2.events_to()).marks["s"].signal == 100
             store2.close()
 
     def test_unauthenticated_signal_influences_nothing(self):
         svc, store, _ = make_service(verifier=refusing_verifier)
         artifact = make_artifact("s100", scope="s", signal=100)
-        out = svc.advance_mark(event_id="m1", artifact_bytes=artifact, extract_facts=extractor, permissibility=lambda *a: None, proofs={"authority": b"bad"})
+        out = svc.advance_mark(event_id="m1", artifact_bytes=artifact, extract_facts=extractor, permissibility=lambda *a: None, proofs={"authority": b"bad"}, effect=fx("fx-m1"))
         assert out.disposition == "refused"
         assert store.head_position() == 0
 
@@ -755,7 +776,7 @@ class TestVerifiedReconstruction:
         artifact = make_artifact("a1")
         svc.register_artifact(event_id="e1", artifact_bytes=artifact, extract_facts=extractor, proofs=proofs_for(artifact))
         clock.set(1_000_100)
-        svc.consume_artifact(event_id="e2", artifact_bytes=artifact, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact))
+        svc.consume_artifact(event_id="e2", artifact_bytes=artifact, extract_facts=extractor, context_binding="x", proofs=proofs_for(artifact), effect=fx("fx-e2"))
         return svc, store, clock, artifact
 
     def test_verified_reconstruction_succeeds_on_honest_history(self):
@@ -925,14 +946,14 @@ class TestC2IndependentLayers:
         a1 = make_artifact("s1", scope="credential-revalidation", signal=100)
         a2 = make_artifact("s2", scope="dispatch-revalidation", signal=50)
         a3 = make_artifact("s3", scope="credential-revalidation", signal=200)
-        svc.advance_mark(event_id="m1", artifact_bytes=a1, extract_facts=extractor, permissibility=lambda *a: None, proofs=proofs_for(a1))
+        svc.advance_mark(event_id="m1", artifact_bytes=a1, extract_facts=extractor, permissibility=lambda *a: None, proofs=proofs_for(a1), effect=fx("fx-m1"))
         clock.set(1_000_100)
-        svc.advance_mark(event_id="m2", artifact_bytes=a2, extract_facts=extractor, permissibility=lambda *a: None, proofs=proofs_for(a2))
+        svc.advance_mark(event_id="m2", artifact_bytes=a2, extract_facts=extractor, permissibility=lambda *a: None, proofs=proofs_for(a2), effect=fx("fx-m2"))
         clock.set(1_000_200)
-        svc.advance_mark(event_id="m3", artifact_bytes=a3, extract_facts=extractor, permissibility=lambda *a: None, proofs=proofs_for(a3))
+        svc.advance_mark(event_id="m3", artifact_bytes=a3, extract_facts=extractor, permissibility=lambda *a: None, proofs=proofs_for(a3), effect=fx("fx-m3"))
         marks = svc.reconstruct().marks
-        assert marks["credential-revalidation"] == 200
-        assert marks["dispatch-revalidation"] == 50
+        assert marks["credential-revalidation"].signal == 200
+        assert marks["dispatch-revalidation"].signal == 50
         state = svc.reconstruct()
         assert not state.registrations and not state.consumptions and not state.challenges and not state.evidence
 

@@ -61,6 +61,17 @@ class ConsumptionFacts:
     content_binding: bytes
     context_binding: str
     position: int
+    authority_bearing: bool
+
+
+@dataclasses.dataclass(frozen=True)
+class MarkFacts:
+    """The high-water state of one scope, distinguishing how it got
+    there: authority-bearing advancement paired with its owning-layer
+    transition, or standalone maintenance explicitly bereft of
+    transition authority."""
+    signal: int
+    authority_bearing: bool
 
 
 @dataclasses.dataclass(frozen=True)
@@ -151,7 +162,7 @@ def fold_freshness_events(events) -> FreshnessState:
                 raise FreshnessFoldError(f"duplicate registration act under {identity!r} at position {pos}")
             registrations[identity] = RegistrationFacts(ev["content_binding"], ev["context_binding"], pos)
 
-        elif record == "consumption-registered":
+        elif record in ("consumption-registered", "consumption-maintained"):
             identity = ev["artifact_identity"]
             if identity not in registrations:
                 raise FreshnessFoldError(f"consumption without intake registration under {identity!r} at position {pos}")
@@ -159,7 +170,25 @@ def fold_freshness_events(events) -> FreshnessState:
                 raise FreshnessFoldError(f"second consumption under {identity!r} at position {pos}: conservation violated in history")
             if registrations[identity].content_binding != ev["content_binding"]:
                 raise FreshnessFoldError(f"consumption content deviates from registration under {identity!r} at position {pos}")
-            consumptions[identity] = ConsumptionFacts(ev["content_binding"], ev["context_binding"], pos)
+            if record == "consumption-registered":
+                # The atomic-composition invariant: an authority-bearing
+                # consumption exists in history only paired with the owning
+                # layer's effect event committed in the same group, exactly
+                # the contiguous position at the same boundary time.
+                following = events[pos] if pos < len(events) else None
+                if (
+                    following is None
+                    or following.kind == "freshness-event"
+                    or following.applied_at_ms != applied.applied_at_ms
+                    or following.position != pos + 1
+                ):
+                    raise FreshnessFoldError(
+                        f"authority-bearing consumption unpaired with its owning-layer effect at position {pos}: "
+                        "the atomic-composition invariant is violated in history, failing closed"
+                    )
+            consumptions[identity] = ConsumptionFacts(
+                ev["content_binding"], ev["context_binding"], pos, authority_bearing=record == "consumption-registered"
+            )
 
         elif record == "conflict-recorded":
             identity = ev["artifact_identity"]
@@ -211,14 +240,26 @@ def fold_freshness_events(events) -> FreshnessState:
             _validate_window_shape(ev["opening_ms"], ev["closing_ms"], pos)
             evidence[identity] = EvidenceFacts(ev["content_binding"], ev["opening_ms"], ev["closing_ms"], pos)
 
-        elif record == "mark-advanced":
+        elif record in ("mark-advanced", "mark-maintained"):
             scope = ev["mark_scope"]
             signal = ev["ordering_signal"]
-            if scope in marks and signal <= marks[scope]:
+            if scope in marks and signal <= marks[scope].signal:
                 raise FreshnessFoldError(
                     f"non-advancing mark in history for scope {scope!r} at position {pos}: rewind violated in history"
                 )
-            marks[scope] = signal
+            if record == "mark-advanced":
+                following = events[pos] if pos < len(events) else None
+                if (
+                    following is None
+                    or following.kind == "freshness-event"
+                    or following.applied_at_ms != applied.applied_at_ms
+                    or following.position != pos + 1
+                ):
+                    raise FreshnessFoldError(
+                        f"authority-bearing mark advancement unpaired with its owning-layer effect at position {pos}: "
+                        "the atomic-composition invariant is violated in history, failing closed"
+                    )
+            marks[scope] = MarkFacts(signal, authority_bearing=record == "mark-advanced")
 
     from types import MappingProxyType
 

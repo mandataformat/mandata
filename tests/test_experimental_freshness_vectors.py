@@ -33,11 +33,14 @@ def test_every_event_and_digest_regenerates_byte_identically():
     assert len(records) == len(VECTORS["records"])
     for expected, actual in zip(VECTORS["records"], records, strict=True):
         assert actual["event_id"] == expected["event_id"]
-        assert actual["position"] == expected["position"]
-        assert actual["event_bytes_hex"] == expected["event_bytes_hex"], (
-            f"canonical event bytes diverge at {expected['event_id']}"
-        )
-        assert actual["applied_at_ms"] == expected["applied_at_ms"]
+        assert len(actual["events"]) == len(expected["events"])
+        for expected_event, actual_event in zip(expected["events"], actual["events"], strict=True):
+            assert actual_event["position"] == expected_event["position"]
+            assert actual_event["kind"] == expected_event["kind"]
+            assert actual_event["event_bytes_hex"] == expected_event["event_bytes_hex"], (
+                f"canonical event bytes diverge at {expected['event_id']}"
+            )
+            assert actual_event["applied_at_ms"] == expected_event["applied_at_ms"]
         assert actual["state_digest"] == expected["state_digest"], (
             f"state history diverges at {expected['event_id']}"
         )

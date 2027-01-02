@@ -331,7 +331,7 @@ class SqliteAuthoritativeStore:
                             (max(prior_time, now_ms),),
                         )
                         self._conn.execute("COMMIT")
-                        return TransactResult(True, head, "idempotent_redelivery")
+                        return TransactResult(False, head, "group_redelivery")
                     self._conn.execute("ROLLBACK")
                     return TransactResult(False, head, "event_conflict")
                 head = self._count()
