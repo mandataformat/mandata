@@ -19,10 +19,17 @@ independently:
 
 import hashlib
 import random
+import sys
+from pathlib import Path
 
 from mandata.experimental.lifecyclefold import fold_lifecycle_events
 from mandata.experimental.sqlitestore import SqliteAuthoritativeStore  # noqa: F401  (parity wiring exercised in the mp suite)
-from tests.test_experimental_lifecycle import AuthorizedHarness, content
+
+# The tests directory is not a package: sibling harness reuse goes through
+# an explicit path insertion, never an implicit pytest import-mode accident.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from test_experimental_lifecycle import AuthorizedHarness, content
 
 
 def drive_campaign(seed: int, steps: int = 120) -> AuthorizedHarness:
