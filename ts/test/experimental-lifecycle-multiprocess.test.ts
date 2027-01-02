@@ -59,6 +59,11 @@ describe("TestMultiProcessConservation", () => {
       const service = new LifecycleService(store, new FactorCustody(), {
         trustDomain: "multiprocess-test",
         authorityVerifier: null,
+        presentTense: {
+          mandateValidity: () => true,
+          revocationEffectiveness: () => true,
+          anchoringAssurance: () => true,
+        },
       });
       const state = foldLifecycleEvents(store.eventsTo());
       const version = state.lineages.get("lineage-1")!.headVersion!;

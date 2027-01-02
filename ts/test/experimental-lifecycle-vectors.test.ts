@@ -65,6 +65,7 @@ interface VectorFile {
   format: string;
   trust_domain: string;
   customer_seed_hex: string;
+  recon_seed_hex: string;
   factors_hex: string[];
   steps: VectorStep[];
   records: VectorRecord[];
@@ -136,6 +137,7 @@ function stateDigest(state: LifecycleState): string {
         halt_reason: lin.haltReason,
         state_entered_at_ms: lin.stateEnteredAtMs,
         position: lin.position,
+        awaiting_reconciliation: [...lin.awaitingReconciliation],
         occurrences: lin.occurrences.map((entry) => [...entry]),
       },
     ] as [string, unknown])
@@ -162,6 +164,7 @@ function stateDigest(state: LifecycleState): string {
         version_binding: hx(appr.versionBinding),
         approving_authority: appr.approvingAuthority,
         valid_until_ms: appr.validUntilMs,
+        occurrence_binding: appr.occurrenceBinding,
         consumed: appr.consumed,
         consuming_authorization: appr.consumingAuthorization,
         position: appr.position,
@@ -207,21 +210,22 @@ function stateDigest(state: LifecycleState): string {
   return createHash("sha256").update(canonicalJson(canonical), "utf8").digest("hex");
 }
 
-function approvalBytes(version: Buffer, approvalId: string, validUntil: number): Buffer {
+function approvalBytes(version: Buffer, approvalId: string, validUntil: number, occurrence?: string | null): Buffer {
   return encodeArtifact(APPROVAL_ARTIFACT_SCHEMA, {
     approval_identity: approvalId,
     trust_domain: VECTORS.trust_domain,
     version_binding: version,
     approving_authority: "customer-authority",
     valid_until_ms: validUntil,
+    occurrence_binding: occurrence ?? null,
   } as never);
 }
 
 describe("lifecycle golden vectors", () => {
   test("format and inputs pinned", () => {
     assert.equal(VECTORS.format, "experimental-lifecycle-vectors-v1");
-    assert.equal(VECTORS.steps.length, 26);
-    assert.equal(VECTORS.records.length, 26);
+    assert.equal(VECTORS.steps.length, 29);
+    assert.equal(VECTORS.records.length, 29);
   });
 
   test("every event, proof and state digest reproduces byte-identically", () => {
@@ -265,9 +269,40 @@ describe("lifecycle golden vectors", () => {
         });
         return decision.valid ? true : `signature invalid: ${decision.reason}`;
       };
+      const reconKey = privateKeyFromSeedHex(VECTORS.recon_seed_hex);
+      const reconVkHex = publicKeyHex(reconKey);
+      const reconciliationVerifier = ({ transaction, outcome, evidence }: {
+        transaction: string;
+        outcome: string;
+        evidence: Buffer;
+        state: unknown;
+      }): true | string => {
+        const payload = Buffer.from(`${transaction}:${outcome}`);
+        const decision = verifyPayload(reconVkHex, evidence, {
+          expectedProfile: PROFILE_ED25519,
+          purpose: "reconciliation-outcome",
+          payloadBytes: payload,
+          expectedSigner: "reconciliation-authority",
+        });
+        return decision.valid ? true : `evidence invalid: ${decision.reason}`;
+      };
+      const reconEvidence = (transaction: string, outcome: string): Buffer =>
+        signPayload(reconKey, {
+          profile: PROFILE_ED25519,
+          purpose: "reconciliation-outcome",
+          signer: "reconciliation-authority",
+          keyVersion: 1,
+          payloadBytes: Buffer.from(`${transaction}:${outcome}`),
+        });
       const service = new LifecycleService(store, custody, {
         trustDomain: VECTORS.trust_domain,
         authorityVerifier: verifier,
+        presentTense: {
+          mandateValidity: () => true,
+          revocationEffectiveness: () => true,
+          anchoringAssurance: () => true,
+        },
+        reconciliationVerifier,
       });
       const sign = (actBytes: Buffer): Record<string, Buffer | null> => ({
         authority: signPayload(customerKey, {
@@ -327,7 +362,7 @@ describe("lifecycle golden vectors", () => {
             const version = state.lineages.get(step.version_of!.lineage)!.headVersion!;
             outcome = service.intakeApproval({
               eventId: step.event_id,
-              approvalBytes: approvalBytes(version, step.approval_id!, step.valid_until!),
+              approvalBytes: approvalBytes(version, step.approval_id!, step.valid_until!, step.occurrence),
               proofs: null,
               nowMs: now,
               sign,
@@ -370,6 +405,7 @@ describe("lifecycle golden vectors", () => {
             outcome = service.applyExecution({
               eventId: step.event_id,
               transaction: step.transaction!,
+              reconciliationEvidence: reconEvidence(step.transaction!, "execution"),
               nowMs: now,
             });
             break;
@@ -377,6 +413,7 @@ describe("lifecycle golden vectors", () => {
             outcome = service.applyReversal({
               eventId: step.event_id,
               transaction: step.transaction!,
+              reconciliationEvidence: reconEvidence(step.transaction!, "reversal"),
               nowMs: now,
             });
             break;

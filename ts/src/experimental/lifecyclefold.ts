@@ -51,6 +51,7 @@ export interface ApprovalFacts {
   readonly versionBinding: Buffer;
   readonly approvingAuthority: string;
   readonly validUntilMs: number;
+  readonly occurrenceBinding: string | null;
   readonly consumed: boolean;
   readonly consumingAuthorization: string | null;
   readonly position: number;
@@ -90,6 +91,10 @@ export interface LineageFacts {
   readonly haltReason: string | null;
   readonly stateEnteredAtMs: number;
   readonly position: number;
+  // Transaction identities claimed and never resolved, preserved through
+  // cancellation and expiry exactly as the contract requires: termination
+  // ends execution eligibility, never reconciliation accounting.
+  readonly awaitingReconciliation: readonly string[];
   readonly occurrences: readonly OccurrenceEntry[];
 }
 
@@ -239,6 +244,7 @@ export function foldLifecycleEvents(events: readonly AppliedEvent[]): LifecycleS
           haltReason: null,
           stateEnteredAtMs: fields["boundary_time_ms"] as number,
           position: applied.position,
+          awaitingReconciliation: Object.freeze([]),
           occurrences: Object.freeze([]),
         }),
       );
@@ -345,6 +351,7 @@ export function foldLifecycleEvents(events: readonly AppliedEvent[]): LifecycleS
           versionBinding: Buffer.from(fields["approval_binding_version"] as Buffer),
           approvingAuthority: (fields["detail"] as string | null) ?? "",
           validUntilMs: (fields["approval_valid_until_ms"] as number | null) ?? 0,
+          occurrenceBinding: (fields["approval_occurrence_binding"] as string | null) ?? null,
           consumed: false,
           consumingAuthorization: null,
           position: applied.position,
@@ -393,7 +400,11 @@ export function foldLifecycleEvents(events: readonly AppliedEvent[]): LifecycleS
       attempts.set(tx as string, { ...att, state: "claimed", claimant: fields["claimant"] as string });
       // A claimed attempt whose outcome is not yet authoritatively resolved
       // IS the uncertain-execution state: blocking preserved in full.
-      const lin = lineages.get(lineageId as string) as LineageFacts;
+      let lin = lineages.get(lineageId as string) as LineageFacts;
+      if (!lin.awaitingReconciliation.includes(tx as string)) {
+        lin = { ...lin, awaitingReconciliation: Object.freeze([...lin.awaitingReconciliation, tx as string]) };
+        lineages.set(lineageId as string, lin);
+      }
       if (lin.entitlementHolder === tx && lin.entitlement === "reserved") {
         lineages.set(lineageId as string, { ...lin, entitlement: "blocked" });
       } else {
@@ -450,10 +461,31 @@ export function foldLifecycleEvents(events: readonly AppliedEvent[]): LifecycleS
     ) {
       requireFold(attempts.has(tx as string), "consequence for unknown transaction");
       const att = attempts.get(tx as string) as AttemptFacts;
-      const lin = lineages.get(lineageId as string) as LineageFacts;
+      // Resolution always completes the dispatch dimension and clears the
+      // awaiting-reconciliation accounting, whatever the lineage's lifecycle
+      // state. Termination never erases financial history.
+      attempts.set(tx as string, { ...att, state: "resolved" });
+      let lin = lineages.get(lineageId as string) as LineageFacts;
+      lin = {
+        ...lin,
+        awaitingReconciliation: Object.freeze(lin.awaitingReconciliation.filter((t) => t !== tx)),
+      };
+      const terminal = lin.state === "cancelled" || lin.state === "expired";
+      lineages.set(lineageId as string, lin);
+      if (transition === "reversal-observation") {
+        // Historical consumption preserved absolutely; nothing moves, which
+        // is exactly the point.
+        continue;
+      }
+      if (terminal) {
+        // A consequence applying to an attempt claimed before termination
+        // resolves dispatch and records the financial outcome only.
+        // Execution eligibility is never revived and terminal history is
+        // never overwritten.
+        continue;
+      }
       const occurrence = fields["occurrence_identity"] as string | null;
       if (transition === "execution-consequence") {
-        attempts.set(tx as string, { ...att, state: "resolved" });
         if (lin.recurring && occurrence !== null) {
           lineages.set(lineageId as string, withOccurrence(lin, occurrence, "consumed", null));
         } else {
@@ -465,16 +497,13 @@ export function foldLifecycleEvents(events: readonly AppliedEvent[]): LifecycleS
             entitlementHolder: null,
           });
         }
-      } else if (transition === "non-execution-consequence") {
-        attempts.set(tx as string, { ...att, state: "resolved" });
+      } else {
         if (lin.recurring && occurrence !== null) {
           lineages.set(lineageId as string, withOccurrence(lin, occurrence, "free", null));
         } else {
           lineages.set(lineageId as string, { ...lin, entitlement: "free", entitlementHolder: null });
         }
       }
-      // reversal-observation: historical consumption preserved absolutely;
-      // nothing moves, which is exactly the point.
       continue;
     }
 

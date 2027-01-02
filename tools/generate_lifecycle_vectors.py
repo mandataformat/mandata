@@ -33,6 +33,7 @@ from mandata.experimental.store import AuthoritativeStore
 DOMAIN = "lifecycle-vector-domain"
 BASE_MS = 1700000000000
 CUSTOMER_SEED = bytes.fromhex("aa" * 32)
+RECON_SEED = bytes.fromhex("bb" * 32)
 
 # Fixed blinding factors, one per correction the scenario performs, in
 # execution order. These are vector INPUTS: conformance vectors pin
@@ -104,6 +105,7 @@ def state_digest(state) -> str:
                 "halt_reason": lin.halt_reason,
                 "state_entered_at_ms": lin.state_entered_at_ms,
                 "position": lin.position,
+                "awaiting_reconciliation": list(lin.awaiting_reconciliation),
                 "occurrences": [list(entry) for entry in lin.occurrences],
             },
         ])
@@ -135,6 +137,7 @@ def state_digest(state) -> str:
                 "version_binding": hx(appr.version_binding),
                 "approving_authority": appr.approving_authority,
                 "valid_until_ms": appr.valid_until_ms,
+                "occurrence_binding": appr.occurrence_binding,
                 "consumed": appr.consumed,
                 "consuming_authorization": appr.consuming_authorization,
                 "position": appr.position,
@@ -199,7 +202,7 @@ def make_verifier(customer_vk):
     return verifier
 
 
-def approval_bytes(version: bytes, approval_id: str, valid_until: int) -> bytes:
+def approval_bytes(version: bytes, approval_id: str, valid_until: int, occurrence: str | None = None) -> bytes:
     return encode_artifact(
         APPROVAL_ARTIFACT_SCHEMA,
         {
@@ -208,8 +211,25 @@ def approval_bytes(version: bytes, approval_id: str, valid_until: int) -> bytes:
             "version_binding": version,
             "approving_authority": "customer-authority",
             "valid_until_ms": valid_until,
+            "occurrence_binding": occurrence,
         },
     )
+
+
+class VectorPresentTense:
+    """The vector run's present-tense composition: pass-through
+    determinations, identically implemented in both languages. What the
+    vectors pin is that the consumption happens inside the boundary in both
+    implementations; the determination logic itself is owned elsewhere."""
+
+    def mandate_validity(self, *, state, lineage, version, transaction, now_ms):
+        return True
+
+    def revocation_effectiveness(self, *, state, lineage, version, transaction, now_ms):
+        return True
+
+    def anchoring_assurance(self, *, state, lineage, version, transaction, now_ms):
+        return True
 
 
 def content(seed: str) -> bytes:
@@ -263,32 +283,43 @@ def build_scenario():
          "now_ms": BASE_MS + 13000},
         {"op": "correct", "event_id": "evt-015", "lineage": "lineage-2", "content_seed": "l2-v1",
          "factor_index": 2, "now_ms": BASE_MS + 14000},
-        {"op": "authorize", "event_id": "evt-016", "transaction": "tx-jan", "lineage": "lineage-2",
-         "approval_id": None, "authorization_id": "authz-jan", "occurrence": "2027-01",
+        {"op": "intake", "event_id": "evt-016", "approval_id": "approval-jan",
+         "version_of": {"lineage": "lineage-2"}, "valid_until": BASE_MS + 10 ** 8,
+         "occurrence": "2027-01", "now_ms": BASE_MS + 14500},
+        {"op": "authorize", "event_id": "evt-017", "transaction": "tx-jan", "lineage": "lineage-2",
+         "approval_id": "approval-jan", "authorization_id": "authz-jan", "occurrence": "2027-01",
          "now_ms": BASE_MS + 15000},
-        {"op": "claim", "event_id": "evt-017", "transaction": "tx-jan", "claimant": "dispatcher-1",
+        {"op": "claim", "event_id": "evt-018", "transaction": "tx-jan", "claimant": "dispatcher-1",
          "now_ms": BASE_MS + 16000},
-        {"op": "execute", "event_id": "evt-018", "transaction": "tx-jan", "now_ms": BASE_MS + 17000},
-        {"op": "authorize", "event_id": "evt-019", "transaction": "tx-feb", "lineage": "lineage-2",
-         "approval_id": None, "authorization_id": "authz-feb", "occurrence": "2027-02",
+        {"op": "execute", "event_id": "evt-019", "transaction": "tx-jan", "now_ms": BASE_MS + 17000},
+        {"op": "intake", "event_id": "evt-020", "approval_id": "approval-feb",
+         "version_of": {"lineage": "lineage-2"}, "valid_until": BASE_MS + 10 ** 8,
+         "occurrence": "2027-02", "now_ms": BASE_MS + 17500},
+        {"op": "authorize", "event_id": "evt-021", "transaction": "tx-feb", "lineage": "lineage-2",
+         "approval_id": "approval-feb", "authorization_id": "authz-feb", "occurrence": "2027-02",
          "now_ms": BASE_MS + 18000},
         # Cancellation with post-cancellation settlement observation:
         # terminal lifecycle status preserved, financial history append-only.
-        {"op": "register", "event_id": "evt-020", "principal": "principal-3",
+        {"op": "register", "event_id": "evt-022", "principal": "principal-3",
          "authority": "authority-1", "instruction": "instruction-3", "entitlement": "lineage-3",
          "recurring": False, "content_seed": "original-3", "authenticated": True, "now_ms": BASE_MS + 19000},
-        {"op": "lineage", "event_id": "evt-021", "lineage": "lineage-3",
+        {"op": "lineage", "event_id": "evt-023", "lineage": "lineage-3",
          "principal": "principal-3", "authority": "authority-1", "instruction": "instruction-3",
          "now_ms": BASE_MS + 20000},
-        {"op": "correct", "event_id": "evt-022", "lineage": "lineage-3", "content_seed": "l3-v1",
+        {"op": "correct", "event_id": "evt-024", "lineage": "lineage-3", "content_seed": "l3-v1",
          "factor_index": 3, "now_ms": BASE_MS + 21000},
-        {"op": "authorize", "event_id": "evt-023", "transaction": "tx-3", "lineage": "lineage-3",
+        {"op": "authorize", "event_id": "evt-025", "transaction": "tx-3", "lineage": "lineage-3",
          "approval_id": None, "authorization_id": "authz-tx-3", "now_ms": BASE_MS + 22000},
-        {"op": "claim", "event_id": "evt-024", "transaction": "tx-3", "claimant": "dispatcher-1",
+        {"op": "claim", "event_id": "evt-026", "transaction": "tx-3", "claimant": "dispatcher-1",
          "now_ms": BASE_MS + 23000},
-        {"op": "cancel", "event_id": "evt-025", "lineage": "lineage-3", "now_ms": BASE_MS + 24000},
-        {"op": "observe", "event_id": "evt-026", "transaction": "tx-3", "outcome": "execution",
+        {"op": "cancel", "event_id": "evt-027", "lineage": "lineage-3", "now_ms": BASE_MS + 24000},
+        {"op": "observe", "event_id": "evt-028", "transaction": "tx-3", "outcome": "execution",
          "evidence_seed": None, "now_ms": BASE_MS + 25000},
+        # The termination-versus-reconciliation correction, pinned cross-language:
+        # cancelled, ineligible, awaiting reconciliation, then authenticated
+        # evidence arrives. Resolution completes the dispatch and financial
+        # record while the terminal lifecycle state is never overwritten.
+        {"op": "execute", "event_id": "evt-029", "transaction": "tx-3", "now_ms": BASE_MS + 26000},
     ]
     return steps
 
@@ -303,8 +334,28 @@ def execute_scenario(steps):
         store = AuthoritativeStore()
         custody = FactorCustody()
         customer_sk = SigningKey(CUSTOMER_SEED)
+        recon_sk = SigningKey(RECON_SEED)
         verifier = make_verifier(customer_sk.verify_key)
-        service = LifecycleService(store, custody, trust_domain=DOMAIN, authority_verifier=verifier)
+        recon_vk = recon_sk.verify_key
+
+        def reconciliation_verifier(*, transaction, outcome, evidence, state):
+            payload = f"{transaction}:{outcome}".encode()
+            decision = verify_payload(
+                recon_vk, evidence, PROFILE_ED25519, "reconciliation-outcome", payload,
+                expected_signer="reconciliation-authority",
+            )
+            return True if decision.valid else f"evidence invalid: {decision.reason}"
+
+        service = LifecycleService(
+            store, custody, trust_domain=DOMAIN, authority_verifier=verifier,
+            present_tense=VectorPresentTense(), reconciliation_verifier=reconciliation_verifier,
+        )
+
+        def recon_evidence(transaction: str, outcome: str) -> bytes:
+            payload = f"{transaction}:{outcome}".encode()
+            return sign_payload(
+                recon_sk, PROFILE_ED25519, "reconciliation-outcome", "reconciliation-authority", 1, payload
+            )
 
         def sign(act_bytes: bytes) -> dict:
             return {
@@ -356,7 +407,9 @@ def execute_scenario(steps):
                 version = state.lineages[step["version_of"]["lineage"]].head_version
                 outcome = service.intake_approval(
                     event_id=step["event_id"],
-                    approval_bytes=approval_bytes(version, step["approval_id"], step["valid_until"]),
+                    approval_bytes=approval_bytes(
+                        version, step["approval_id"], step["valid_until"], step.get("occurrence")
+                    ),
                     proofs=None,
                     now_ms=now,
                     sign=sign,
@@ -394,11 +447,13 @@ def execute_scenario(steps):
                 )
             elif op == "execute":
                 outcome = service.apply_execution(
-                    event_id=step["event_id"], transaction=step["transaction"], now_ms=now
+                    event_id=step["event_id"], transaction=step["transaction"],
+                    reconciliation_evidence=recon_evidence(step["transaction"], "execution"), now_ms=now
                 )
             elif op == "reversal":
                 outcome = service.apply_reversal(
-                    event_id=step["event_id"], transaction=step["transaction"], now_ms=now
+                    event_id=step["event_id"], transaction=step["transaction"],
+                    reconciliation_evidence=recon_evidence(step["transaction"], "reversal"), now_ms=now
                 )
             elif op == "cancel":
                 outcome = service.cancel(
@@ -436,6 +491,7 @@ def main():
         "format": "experimental-lifecycle-vectors-v1",
         "trust_domain": DOMAIN,
         "customer_seed_hex": CUSTOMER_SEED.hex(),
+        "recon_seed_hex": RECON_SEED.hex(),
         "factors_hex": [f.hex() for f in FACTORS],
         "steps": steps,
         "records": records,

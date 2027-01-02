@@ -12,6 +12,8 @@ import { encodeArtifact } from "../src/experimental/artifacts";
 import {
   FactorCustody,
   LifecycleService,
+  SqliteFactorPersistence,
+  type CustodyPersistence,
   type TransitionOutcome,
 } from "../src/experimental/lifecycle";
 import { foldLifecycleEvents } from "../src/experimental/lifecyclefold";
@@ -41,13 +43,43 @@ function keypair(): Keypair {
   return { privateKey: pair.privateKey, publicKeyHex: publicKeyHex(pair.privateKey) };
 }
 
+class PassingPresentTense {
+  /** The harness composition of the section 4.7 inputs. Each method records
+   * its invocations so tests can prove the determinations are actively
+   * consumed at the serialized boundary rather than assumed. */
+  readonly calls: Array<[string, string, string]> = [];
+
+  mandateValidity(input: { lineage: string; transaction: string }): true {
+    this.calls.push(["mandateValidity", input.lineage, input.transaction]);
+    return true;
+  }
+
+  revocationEffectiveness(input: { lineage: string; transaction: string }): true {
+    this.calls.push(["revocationEffectiveness", input.lineage, input.transaction]);
+    return true;
+  }
+
+  anchoringAssurance(input: { lineage: string; transaction: string }): true {
+    this.calls.push(["anchoringAssurance", input.lineage, input.transaction]);
+    return true;
+  }
+}
+
 class Harness {
   readonly store = new AuthoritativeStore();
   readonly custody = new FactorCustody();
   readonly customer = keypair();
   readonly agent = keypair();
+  readonly recon = keypair();
   clock = NOW;
   counter = 0;
+  readonly presentTense = new PassingPresentTense();
+  readonly reconciliationVerifier: (input: {
+    transaction: string;
+    outcome: string;
+    evidence: Buffer;
+    state: unknown;
+  }) => true | string;
   readonly service: LifecycleService;
 
   constructor() {
@@ -65,9 +97,37 @@ class Harness {
       });
       return decision.valid ? true : `signature invalid: ${decision.reason}`;
     };
+    const reconVkHex = this.recon.publicKeyHex;
+    this.reconciliationVerifier = ({ transaction, outcome, evidence }) => {
+      // The harness composition of the attestation layer's determination:
+      // the evidence must be the reconciliation authority's valid signature
+      // over the transaction-bound outcome payload.
+      const payload = Buffer.from(`${transaction}:${outcome}`);
+      const decision = verifyPayload(reconVkHex, evidence, {
+        expectedProfile: PROFILE_ED25519,
+        purpose: "reconciliation-outcome",
+        payloadBytes: payload,
+        expectedSigner: "reconciliation-authority",
+      });
+      return decision.valid ? true : `evidence invalid: ${decision.reason}`;
+    };
     this.service = new LifecycleService(this.store, this.custody, {
       trustDomain: DOMAIN,
       authorityVerifier: verifier,
+      presentTense: this.presentTense,
+      reconciliationVerifier: this.reconciliationVerifier,
+    });
+  }
+
+  reconciliation(transaction: string, outcome: string): Buffer {
+    /** Authenticated reconciliation evidence for one outcome on one
+     * transaction, signed by the harness reconciliation authority. */
+    return signPayload(this.recon.privateKey, {
+      profile: PROFILE_ED25519,
+      purpose: "reconciliation-outcome",
+      signer: "reconciliation-authority",
+      keyVersion: 1,
+      payloadBytes: Buffer.from(`${transaction}:${outcome}`),
     });
   }
 
@@ -169,14 +229,42 @@ class Harness {
     });
   }
 
-  approval(version: Buffer, approvalId = "approval-1", validUntil?: number): Buffer {
+  approval(version: Buffer, approvalId = "approval-1", validUntil?: number, occurrence?: string | null): Buffer {
     return encodeArtifact(APPROVAL_ARTIFACT_SCHEMA, {
       approval_identity: approvalId,
       trust_domain: DOMAIN,
       version_binding: version,
       approving_authority: "customer-authority",
       valid_until_ms: validUntil ?? NOW + 10 ** 9,
+      occurrence_binding: occurrence ?? null,
     } as never);
+  }
+
+  authorizeRecurring(args: { tx: string; occurrence: string; version: Buffer; lineage?: string }) {
+    /** One recurring authorization under the corrected authority shape: a
+     * fresh occurrence-bound approval intaken and consumed per execution,
+     * because the occurrence identifier alone carries no authority. */
+    const lineage = args.lineage ?? "lineage-1";
+    const approvalId = `appr-${args.tx}`;
+    const artifact = this.approval(args.version, approvalId, undefined, args.occurrence);
+    const intake = this.service.intakeApproval({
+      eventId: this.eid("appr"),
+      approvalBytes: artifact,
+      proofs: null,
+      nowMs: this.clock,
+      sign: this.signAsCustomer,
+    });
+    assert.ok(intake.accepted, intake.refusal ?? "");
+    return this.service.authorize({
+      eventId: this.eid("authz"),
+      transaction: args.tx,
+      lineage,
+      version: args.version,
+      approvalIdentity: approvalId,
+      authorizationIdentity: `authz-${args.tx}`,
+      occurrenceIdentity: args.occurrence,
+      nowMs: this.clock,
+    });
   }
 }
 
@@ -448,7 +536,7 @@ describe("TestEntitlementConservation", () => {
     const h = new AuthorizedHarness();
     h.setupAuthorized();
     assert.ok(h.service.claim({ eventId: h.eid("claim"), transaction: "tx-1", claimant: "d1", nowMs: h.clock }).accepted);
-    const outcome = h.service.applyExecution({ eventId: h.eid("exec"), transaction: "tx-1", nowMs: h.clock });
+    const outcome = h.service.applyExecution({ eventId: h.eid("exec"), transaction: "tx-1", reconciliationEvidence: h.reconciliation("tx-1", "execution"), nowMs: h.clock });
     assert.ok(outcome.accepted, outcome.refusal ?? "");
     const state = foldLifecycleEvents(h.store.eventsTo());
     const lin = state.lineages.get("lineage-1")!;
@@ -470,7 +558,7 @@ describe("TestEntitlementConservation", () => {
     const h = new AuthorizedHarness();
     h.setupAuthorized();
     assert.ok(h.service.claim({ eventId: h.eid("claim"), transaction: "tx-1", claimant: "d1", nowMs: h.clock }).accepted);
-    const outcome = h.service.applyNonExecution({ eventId: h.eid("nonexec"), transaction: "tx-1", nowMs: h.clock });
+    const outcome = h.service.applyNonExecution({ eventId: h.eid("ne"), transaction: "tx-1", reconciliationEvidence: h.reconciliation("tx-1", "non-execution"), nowMs: h.clock });
     assert.ok(outcome.accepted, outcome.refusal ?? "");
     const state = foldLifecycleEvents(h.store.eventsTo());
     const lin = state.lineages.get("lineage-1")!;
@@ -501,7 +589,7 @@ describe("TestEntitlementConservation", () => {
   test("consequence before claim refuses", () => {
     const h = new AuthorizedHarness();
     h.setupAuthorized();
-    const outcome = h.service.applyExecution({ eventId: h.eid("exec"), transaction: "tx-1", nowMs: h.clock });
+    const outcome = h.service.applyExecution({ eventId: h.eid("exec"), transaction: "tx-1", reconciliationEvidence: h.reconciliation("tx-1", "execution"), nowMs: h.clock });
     assert.ok(!outcome.accepted);
   });
 
@@ -509,8 +597,8 @@ describe("TestEntitlementConservation", () => {
     const h = new AuthorizedHarness();
     h.setupAuthorized();
     assert.ok(h.service.claim({ eventId: h.eid("claim"), transaction: "tx-1", claimant: "d1", nowMs: h.clock }).accepted);
-    assert.ok(h.service.applyExecution({ eventId: h.eid("exec"), transaction: "tx-1", nowMs: h.clock }).accepted);
-    const outcome = h.service.applyReversal({ eventId: h.eid("rev"), transaction: "tx-1", nowMs: h.clock });
+    assert.ok(h.service.applyExecution({ eventId: h.eid("exec"), transaction: "tx-1", reconciliationEvidence: h.reconciliation("tx-1", "execution"), nowMs: h.clock }).accepted);
+    const outcome = h.service.applyReversal({ eventId: h.eid("rev"), transaction: "tx-1", reconciliationEvidence: h.reconciliation("tx-1", "reversal"), nowMs: h.clock });
     assert.ok(outcome.accepted, outcome.refusal ?? "");
     const state = foldLifecycleEvents(h.store.eventsTo());
     assert.equal(state.lineages.get("lineage-1")!.entitlement, "consumed");
@@ -832,6 +920,8 @@ describe("TestRecovery", () => {
     const recovered = new LifecycleService(h.store, h.custody, {
       trustDomain: DOMAIN,
       authorityVerifier: h.verifierRef(),
+      presentTense: h.presentTense,
+      reconciliationVerifier: h.reconciliationVerifier,
     });
     const state = recovered.lineageState("lineage-1");
     assert.equal(state!["entitlement"], "blocked");
@@ -844,7 +934,7 @@ describe("TestRecovery", () => {
     const h = new AuthorizedHarness();
     h.setupAuthorized();
     assert.ok(h.service.claim({ eventId: h.eid("claim"), transaction: "tx-1", claimant: "d1", nowMs: h.clock }).accepted);
-    assert.ok(h.service.applyExecution({ eventId: h.eid("exec"), transaction: "tx-1", nowMs: h.clock }).accepted);
+    assert.ok(h.service.applyExecution({ eventId: h.eid("exec"), transaction: "tx-1", reconciliationEvidence: h.reconciliation("tx-1", "execution"), nowMs: h.clock }).accepted);
     const recovered = new LifecycleService(h.store, h.custody, { trustDomain: DOMAIN });
     const folded = foldLifecycleEvents(h.store.eventsTo());
     const outcome = recovered.authorize({
@@ -914,62 +1004,38 @@ describe("TestRacingShapes", () => {
   });
 });
 
+function setupRecurring(): AuthorizedHarness {
+  const h = new AuthorizedHarness();
+  assert.ok(h.register({ recurring: true }).accepted);
+  assert.ok(
+    h.service.registerLineage({
+      eventId: h.eid("lin"),
+      lineage: "lineage-1",
+      principalIdentity: "principal-1",
+      originationAuthority: "authority-1",
+      instructionIdentifier: "instruction-1",
+      recurring: true,
+      proofs: null,
+      nowMs: h.clock,
+    }).accepted,
+  );
+  assert.ok(h.correct("lineage-1", "v1").accepted);
+  return h;
+}
+
 describe("TestRecurrence", () => {
-  function setupRecurring(): AuthorizedHarness {
-    const h = new AuthorizedHarness();
-    assert.ok(h.register({ recurring: true }).accepted);
-    assert.ok(
-      h.service.registerLineage({
-        eventId: h.eid("lin"),
-        lineage: "lineage-1",
-        principalIdentity: "principal-1",
-        originationAuthority: "authority-1",
-        instructionIdentifier: "instruction-1",
-        recurring: true,
-        proofs: null,
-        nowMs: h.clock,
-      }).accepted,
-    );
-    assert.ok(h.correct("lineage-1", "v1").accepted);
-    return h;
-  }
 
   test("recurring conserves per occurrence", () => {
     const h = setupRecurring();
     const state = foldLifecycleEvents(h.store.eventsTo());
     const version = state.lineages.get("lineage-1")!.headVersion!;
-    const first = h.service.authorize({
-      eventId: h.eid("authz"),
-      transaction: "tx-jan",
-      lineage: "lineage-1",
-      version,
-      approvalIdentity: null,
-      authorizationIdentity: "authz-jan",
-      nowMs: h.clock,
-      occurrenceIdentity: "2027-01",
-    });
+    const first = h.authorizeRecurring({ tx: "tx-jan", occurrence: "2027-01", version });
     assert.ok(first.accepted, first.refusal ?? "");
-    const second = h.service.authorize({
-      eventId: h.eid("authz"),
-      transaction: "tx-feb",
-      lineage: "lineage-1",
-      version,
-      approvalIdentity: null,
-      authorizationIdentity: "authz-feb",
-      nowMs: h.clock,
-      occurrenceIdentity: "2027-02",
-    });
+    const second = h.authorizeRecurring({ tx: "tx-feb", occurrence: "2027-02", version });
     assert.ok(second.accepted, second.refusal ?? "");
-    const duplicate = h.service.authorize({
-      eventId: h.eid("authz"),
-      transaction: "tx-jan2",
-      lineage: "lineage-1",
-      version,
-      approvalIdentity: null,
-      authorizationIdentity: "authz-jan2",
-      nowMs: h.clock,
-      occurrenceIdentity: "2027-01",
-    });
+    // the SAME occurrence cannot be spent twice, even presenting a fresh
+    // valid approval binding it: conservation holds per occurrence
+    const duplicate = h.authorizeRecurring({ tx: "tx-jan2", occurrence: "2027-01", version });
     assert.ok(!duplicate.accepted);
     assert.ok(duplicate.refusal!.includes("occurrence"));
   });
@@ -979,34 +1045,14 @@ describe("TestRecurrence", () => {
     const h = setupRecurring();
     const state = foldLifecycleEvents(h.store.eventsTo());
     const version = state.lineages.get("lineage-1")!.headVersion!;
-    assert.ok(
-      h.service.authorize({
-        eventId: h.eid("authz"),
-        transaction: "tx-jan",
-        lineage: "lineage-1",
-        version,
-        approvalIdentity: null,
-        authorizationIdentity: "authz-jan",
-        nowMs: h.clock,
-        occurrenceIdentity: "2027-01",
-      }).accepted,
-    );
+    assert.ok(h.authorizeRecurring({ tx: "tx-jan", occurrence: "2027-01", version }).accepted);
     assert.ok(h.service.claim({ eventId: h.eid("claim"), transaction: "tx-jan", claimant: "d1", nowMs: h.clock }).accepted);
-    assert.ok(h.service.applyExecution({ eventId: h.eid("exec"), transaction: "tx-jan", nowMs: h.clock }).accepted);
+    assert.ok(h.service.applyExecution({ eventId: h.eid("exec"), transaction: "tx-jan", reconciliationEvidence: h.reconciliation("tx-jan", "execution"), nowMs: h.clock }).accepted);
     const after = foldLifecycleEvents(h.store.eventsTo());
     const lin = after.lineages.get("lineage-1")!;
     assert.equal(lin.state, "active");
     assert.equal(occurrenceState(lin, "2027-01")[0], "consumed");
-    const fresh = h.service.authorize({
-      eventId: h.eid("authz"),
-      transaction: "tx-feb",
-      lineage: "lineage-1",
-      version: lin.headVersion!,
-      approvalIdentity: null,
-      authorizationIdentity: "authz-feb",
-      nowMs: h.clock,
-      occurrenceIdentity: "2027-02",
-    });
+    const fresh = h.authorizeRecurring({ tx: "tx-feb", occurrence: "2027-02", version: lin.headVersion! });
     assert.ok(fresh.accepted, fresh.refusal ?? "");
   });
 
@@ -1038,32 +1084,12 @@ describe("TestRecurrence", () => {
     const h = setupRecurring();
     const state = foldLifecycleEvents(h.store.eventsTo());
     const version = state.lineages.get("lineage-1")!.headVersion!;
-    assert.ok(
-      h.service.authorize({
-        eventId: h.eid("authz"),
-        transaction: "tx-jan",
-        lineage: "lineage-1",
-        version,
-        approvalIdentity: null,
-        authorizationIdentity: "authz-jan",
-        nowMs: h.clock,
-        occurrenceIdentity: "2027-01",
-      }).accepted,
-    );
+    assert.ok(h.authorizeRecurring({ tx: "tx-jan", occurrence: "2027-01", version }).accepted);
     const outcome = h.service.void({ eventId: h.eid("void"), transaction: "tx-jan", cause: "policy", nowMs: h.clock });
     assert.ok(outcome.accepted, outcome.refusal ?? "");
     const after = foldLifecycleEvents(h.store.eventsTo());
     assert.equal(occurrenceState(after.lineages.get("lineage-1")!, "2027-01")[0], "free");
-    const fresh = h.service.authorize({
-      eventId: h.eid("authz"),
-      transaction: "tx-jan-b",
-      lineage: "lineage-1",
-      version,
-      approvalIdentity: null,
-      authorizationIdentity: "authz-jan-b",
-      nowMs: h.clock,
-      occurrenceIdentity: "2027-01",
-    });
+    const fresh = h.authorizeRecurring({ tx: "tx-jan-b", occurrence: "2027-01", version });
     assert.ok(fresh.accepted, fresh.refusal ?? "");
   });
 
@@ -1081,5 +1107,616 @@ describe("TestRecurrence", () => {
     });
     assert.ok(!outcome.accepted);
     assert.ok(outcome.refusal!.includes("occurrence"));
+  });
+});
+
+class DictPersistence implements CustodyPersistence {
+  /** In-memory persistence backend with fault injection, for ordering
+   * and recovery-consistency tests. */
+  readonly rows = new Map<string, Parameters<CustodyPersistence["persist"]>[1]>();
+  failWrites = false;
+
+  persist(commitment: Buffer, opening: Parameters<CustodyPersistence["persist"]>[1]): void {
+    if (this.failWrites) {
+      throw new Error("injected confidential-store write failure");
+    }
+    this.rows.set(commitment.toString("hex"), opening);
+  }
+
+  loadAll(): readonly [Buffer, Parameters<CustodyPersistence["persist"]>[1]][] {
+    return [...this.rows.entries()].map(([hex, opening]) => [Buffer.from(hex, "hex"), opening]);
+  }
+}
+
+describe("TestPresentTenseComposition", () => {
+  // Section 4.7 conformance: the boundary consumes mandate validity,
+  // revocation effectiveness and anchoring assurance actively, inside the
+  // serialization, failing closed. Each input is exercised failing closed
+  // independently.
+
+  test("authorization consumes all three inputs at the boundary", () => {
+    const h = new AuthorizedHarness();
+    h.setupAuthorized();
+    const kinds = new Set(h.presentTense.calls.map((c) => c[0]));
+    assert.deepEqual(kinds, new Set(["mandateValidity", "revocationEffectiveness", "anchoringAssurance"]));
+  });
+
+  test("authorization refuses without composition configured", () => {
+    const h = new AuthorizedHarness();
+    assert.ok(h.register({}).accepted);
+    assert.ok(h.lineage("lineage-1").accepted);
+    assert.ok(h.correct("lineage-1", "v1").accepted);
+    (h.service as unknown as { presentTense: unknown }).presentTense = null;
+    const state = foldLifecycleEvents(h.store.eventsTo());
+    const outcome = h.service.authorize({
+      eventId: h.eid("authz"),
+      transaction: "tx-1",
+      lineage: "lineage-1",
+      version: state.lineages.get("lineage-1")!.headVersion!,
+      approvalIdentity: null,
+      authorizationIdentity: "authz-1",
+      nowMs: h.clock,
+    });
+    assert.ok(!outcome.accepted);
+    assert.ok(outcome.refusal!.includes("present-tense"));
+  });
+
+  test("each input fails closed independently at authorization", () => {
+    for (const inputName of ["mandateValidity", "revocationEffectiveness", "anchoringAssurance"] as const) {
+      const h = new AuthorizedHarness();
+      assert.ok(h.register({}).accepted);
+      assert.ok(h.lineage("lineage-1").accepted);
+      assert.ok(h.correct("lineage-1", "v1").accepted);
+      const state = foldLifecycleEvents(h.store.eventsTo());
+      const version = state.lineages.get("lineage-1")!.headVersion!;
+      (h.presentTense as unknown as Record<string, unknown>)[inputName] = () => "the owning layer's determination is negative";
+      const outcome = h.service.authorize({
+        eventId: h.eid("authz"),
+        transaction: "tx-1",
+        lineage: "lineage-1",
+        version,
+        approvalIdentity: null,
+        authorizationIdentity: "authz-1",
+        nowMs: h.clock,
+      });
+      assert.ok(!outcome.accepted, `${inputName} failure must refuse authorization`);
+      assert.ok(outcome.refusal!.includes(inputName));
+    }
+  });
+
+  test("erroring input fails closed rather than passing", () => {
+    const h = new AuthorizedHarness();
+    assert.ok(h.register({}).accepted);
+    assert.ok(h.lineage("lineage-1").accepted);
+    assert.ok(h.correct("lineage-1", "v1").accepted);
+    const state = foldLifecycleEvents(h.store.eventsTo());
+    const version = state.lineages.get("lineage-1")!.headVersion!;
+    (h.presentTense as unknown as Record<string, unknown>)["revocationEffectiveness"] = () => {
+      throw new Error("revocation infrastructure unavailable");
+    };
+    const outcome = h.service.authorize({
+      eventId: h.eid("authz"),
+      transaction: "tx-1",
+      lineage: "lineage-1",
+      version,
+      approvalIdentity: null,
+      authorizationIdentity: "authz-1",
+      nowMs: h.clock,
+    });
+    assert.ok(!outcome.accepted);
+    assert.ok(outcome.refusal!.includes("revocationEffectiveness"));
+  });
+
+  test("claim reconsumes inputs independently of authorization", () => {
+    // Authorization passing says nothing about claim-time validity: the
+    // present-tense inputs are consumed again at claim.
+    const h = new AuthorizedHarness();
+    h.setupAuthorized();
+    (h.presentTense as unknown as Record<string, unknown>)["revocationEffectiveness"] = () =>
+      "revoked between authorization and claim";
+    const outcome = h.service.claim({ eventId: h.eid("claim"), transaction: "tx-1", claimant: "d1", nowMs: h.clock });
+    assert.ok(!outcome.accepted);
+    assert.ok(outcome.refusal!.includes("revocationEffectiveness"));
+  });
+});
+
+describe("TestReconciliationAuthentication", () => {
+  // Settlement consequence authentication conformance: verified,
+  // transaction-bound reconciliation is the mandatory prerequisite, and
+  // uncertainty, missing evidence and conflicting observations preserve
+  // execution blocking.
+
+  function setupBlocked(): AuthorizedHarness {
+    const h = new AuthorizedHarness();
+    h.setupAuthorized();
+    assert.ok(h.service.claim({ eventId: h.eid("claim"), transaction: "tx-1", claimant: "d1", nowMs: h.clock }).accepted);
+    return h;
+  }
+
+  test("missing or garbage evidence preserves blocking", () => {
+    const h = setupBlocked();
+    const outcome = h.service.applyExecution({
+      eventId: h.eid("exec"),
+      transaction: "tx-1",
+      reconciliationEvidence: Buffer.from("not-a-signed-anything"),
+      nowMs: h.clock,
+    });
+    assert.ok(!outcome.accepted);
+    const state = foldLifecycleEvents(h.store.eventsTo());
+    assert.equal(state.lineages.get("lineage-1")!.entitlement, "blocked");
+  });
+
+  test("empty evidence is rejected before evaluation", () => {
+    const h = setupBlocked();
+    assert.throws(() =>
+      h.service.applyExecution({
+        eventId: h.eid("exec"),
+        transaction: "tx-1",
+        reconciliationEvidence: Buffer.alloc(0),
+        nowMs: h.clock,
+      }),
+    );
+  });
+
+  test("evidence for the wrong transaction refuses", () => {
+    // Transaction binding is the conservation-critical property: valid
+    // evidence establishing execution of tx-OTHER must never consume
+    // tx-1's entitlement.
+    const h = setupBlocked();
+    const foreign = h.reconciliation("tx-OTHER", "execution");
+    const outcome = h.service.applyExecution({
+      eventId: h.eid("exec"),
+      transaction: "tx-1",
+      reconciliationEvidence: foreign,
+      nowMs: h.clock,
+    });
+    assert.ok(!outcome.accepted);
+    const state = foldLifecycleEvents(h.store.eventsTo());
+    assert.equal(state.lineages.get("lineage-1")!.entitlement, "blocked");
+  });
+
+  test("evidence for the wrong outcome refuses", () => {
+    const h = setupBlocked();
+    const wrong = h.reconciliation("tx-1", "non-execution");
+    const outcome = h.service.applyExecution({
+      eventId: h.eid("exec"),
+      transaction: "tx-1",
+      reconciliationEvidence: wrong,
+      nowMs: h.clock,
+    });
+    assert.ok(!outcome.accepted);
+    const state = foldLifecycleEvents(h.store.eventsTo());
+    assert.equal(state.lineages.get("lineage-1")!.entitlement, "blocked");
+  });
+
+  test("unconfigured verifier fails closed", () => {
+    const h = setupBlocked();
+    (h.service as unknown as { reconciliationVerifier: unknown }).reconciliationVerifier = null;
+    const outcome = h.service.applyExecution({
+      eventId: h.eid("exec"),
+      transaction: "tx-1",
+      reconciliationEvidence: h.reconciliation("tx-1", "execution"),
+      nowMs: h.clock,
+    });
+    assert.ok(!outcome.accepted);
+    assert.ok(outcome.refusal!.includes("reconciliation"));
+    const state = foldLifecycleEvents(h.store.eventsTo());
+    assert.equal(state.lineages.get("lineage-1")!.entitlement, "blocked");
+  });
+
+  test("conflicting observations preserve blocking in composition", () => {
+    // The composition shape the contract requires: reconciliation owning
+    // conflict detection, the machine consuming its verdict. The verifier
+    // composition here inspects the recorded observations and cannot
+    // establish an outcome while they conflict.
+    const h = setupBlocked();
+    assert.ok(
+      h.service.recordObservation({
+        eventId: h.eid("obs"),
+        transaction: "tx-1",
+        outcome: "execution",
+        evidenceCommitment: null,
+        nowMs: h.clock,
+      }).accepted,
+    );
+    assert.ok(
+      h.service.recordObservation({
+        eventId: h.eid("obs"),
+        transaction: "tx-1",
+        outcome: "non-execution",
+        evidenceCommitment: null,
+        nowMs: h.clock,
+      }).accepted,
+    );
+    const realVerifier = h.reconciliationVerifier;
+    const conflictAware = (input: { transaction: string; outcome: string; evidence: Buffer; state: unknown }): true | string => {
+      const state = input.state as ReturnType<typeof foldLifecycleEvents>;
+      const observed = new Set(
+        state.observations.filter((obs) => obs.transaction === input.transaction).map((obs) => obs.outcome),
+      );
+      if (observed.has("execution") && observed.has("non-execution")) {
+        return "observations conflict: reconciliation cannot establish an outcome";
+      }
+      return realVerifier(input);
+    };
+    (h.service as unknown as { reconciliationVerifier: unknown }).reconciliationVerifier = conflictAware;
+    const outcome = h.service.applyExecution({
+      eventId: h.eid("exec"),
+      transaction: "tx-1",
+      reconciliationEvidence: h.reconciliation("tx-1", "execution"),
+      nowMs: h.clock,
+    });
+    assert.ok(!outcome.accepted);
+    const state = foldLifecycleEvents(h.store.eventsTo());
+    assert.equal(state.lineages.get("lineage-1")!.entitlement, "blocked");
+  });
+
+  test("non execution release is equally gated", () => {
+    // The laundering direction: an unverified release restores entitlement,
+    // which is exactly the fabrication channel.
+    const h = setupBlocked();
+    const outcome = h.service.applyNonExecution({
+      eventId: h.eid("ne"),
+      transaction: "tx-1",
+      reconciliationEvidence: Buffer.from("fabricated"),
+      nowMs: h.clock,
+    });
+    assert.ok(!outcome.accepted);
+    const state = foldLifecycleEvents(h.store.eventsTo());
+    assert.equal(state.lineages.get("lineage-1")!.entitlement, "blocked");
+  });
+});
+
+describe("TestTerminationReconciliationAccounting", () => {
+  // The four independently representable facts: permanently cancelled,
+  // ineligible for further execution, awaiting reconciliation of an
+  // earlier attempt, subsequently associated with authenticated evidence.
+
+  function setupCancelledWithClaim(cause: "cancel" | "expire" = "cancel"): AuthorizedHarness {
+    const h = new AuthorizedHarness();
+    h.setupAuthorized();
+    assert.ok(h.service.claim({ eventId: h.eid("claim"), transaction: "tx-1", claimant: "d1", nowMs: h.clock }).accepted);
+    if (cause === "cancel") {
+      const outcome = h.service.cancel({
+        eventId: h.eid("cancel"),
+        lineage: "lineage-1",
+        proofs: null,
+        nowMs: h.clock,
+        sign: h.signAsCustomer,
+      });
+      assert.ok(outcome.accepted, outcome.refusal ?? "");
+    } else {
+      assert.ok(
+        h.service.halt({ eventId: h.eid("halt"), lineage: "lineage-1", detail: "clarification required", nowMs: h.clock })
+          .accepted,
+      );
+      h.clock += 3_600_000 + 1;
+      const outcome = h.service.expire({ eventId: h.eid("exp"), lineage: "lineage-1", nowMs: h.clock });
+      assert.ok(outcome.accepted, outcome.refusal ?? "");
+    }
+    return h;
+  }
+
+  test("cancellation preserves awaiting reconciliation", () => {
+    const h = setupCancelledWithClaim();
+    const facts = h.service.lineageState("lineage-1")!;
+    assert.equal(facts["state"], "cancelled");
+    assert.equal(facts["entitlement"], "terminated");
+    assert.ok((facts["awaitingReconciliation"] as readonly string[]).includes("tx-1"));
+  });
+
+  test("verified resolution after cancellation completes without revival", () => {
+    // The exact scenario the review requires: cancelled, ineligible,
+    // awaiting reconciliation, then authenticated evidence arrives.
+    const h = setupCancelledWithClaim();
+    const outcome = h.service.applyExecution({
+      eventId: h.eid("exec"),
+      transaction: "tx-1",
+      reconciliationEvidence: h.reconciliation("tx-1", "execution"),
+      nowMs: h.clock,
+    });
+    assert.ok(outcome.accepted, outcome.refusal ?? "");
+    const facts = h.service.lineageState("lineage-1")!;
+    assert.equal(facts["state"], "cancelled");
+    assert.equal(facts["entitlement"], "terminated");
+    assert.deepEqual(facts["awaitingReconciliation"], []);
+    const state = foldLifecycleEvents(h.store.eventsTo());
+    assert.equal(state.attempts.get("tx-1")!.state, "resolved");
+    const refusal = h.service.authorize({
+      eventId: h.eid("authz"),
+      transaction: "tx-2",
+      lineage: "lineage-1",
+      version: state.lineages.get("lineage-1")!.headVersion!,
+      approvalIdentity: null,
+      authorizationIdentity: "authz-2",
+      nowMs: h.clock,
+    });
+    assert.ok(!refusal.accepted);
+  });
+
+  test("unverified resolution after cancellation refuses", () => {
+    const h = setupCancelledWithClaim();
+    const outcome = h.service.applyExecution({
+      eventId: h.eid("exec"),
+      transaction: "tx-1",
+      reconciliationEvidence: Buffer.from("fabricated"),
+      nowMs: h.clock,
+    });
+    assert.ok(!outcome.accepted);
+    const facts = h.service.lineageState("lineage-1")!;
+    assert.ok((facts["awaitingReconciliation"] as readonly string[]).includes("tx-1"));
+  });
+
+  test("expiry preserves the same accounting", () => {
+    const h = setupCancelledWithClaim("expire");
+    const facts = h.service.lineageState("lineage-1")!;
+    assert.equal(facts["state"], "expired");
+    assert.ok((facts["awaitingReconciliation"] as readonly string[]).includes("tx-1"));
+    const outcome = h.service.applyNonExecution({
+      eventId: h.eid("ne"),
+      transaction: "tx-1",
+      reconciliationEvidence: h.reconciliation("tx-1", "non-execution"),
+      nowMs: h.clock,
+    });
+    assert.ok(outcome.accepted, outcome.refusal ?? "");
+    const after = h.service.lineageState("lineage-1")!;
+    assert.equal(after["state"], "expired");
+    assert.equal(after["entitlement"], "terminated");
+    assert.deepEqual(after["awaitingReconciliation"], []);
+  });
+
+  test("reconciliation completion survives restart", () => {
+    const h = setupCancelledWithClaim();
+    const replayed = foldLifecycleEvents(h.store.eventsTo());
+    const lin = replayed.lineages.get("lineage-1")!;
+    assert.equal(lin.state, "cancelled");
+    assert.ok(lin.awaitingReconciliation.includes("tx-1"));
+    h.service.applyExecution({
+      eventId: h.eid("exec"),
+      transaction: "tx-1",
+      reconciliationEvidence: h.reconciliation("tx-1", "execution"),
+      nowMs: h.clock,
+    });
+    const after = foldLifecycleEvents(h.store.eventsTo());
+    const linAfter = after.lineages.get("lineage-1")!;
+    assert.equal(linAfter.state, "cancelled");
+    assert.equal(linAfter.entitlement, "terminated");
+    assert.deepEqual([...linAfter.awaitingReconciliation], []);
+    assert.equal(after.attempts.get("tx-1")!.state, "resolved");
+  });
+});
+
+describe("TestCustodyDurability", () => {
+  // The custody ordering contract: confidential material persists before
+  // the authority transition that depends on it, never after; a failed
+  // confidential-store write refuses the transition with nothing committed;
+  // recovery consistency is demonstrable across restart.
+
+  test("persistence failure refuses correction with nothing committed", () => {
+    const persistence = new DictPersistence();
+    const h = new AuthorizedHarness();
+    const custody = new FactorCustody(persistence);
+    (h as { custody: FactorCustody }).custody = custody;
+    (h.service as unknown as { custody: FactorCustody }).custody = custody;
+    assert.ok(h.register({}).accepted);
+    assert.ok(h.lineage("lineage-1").accepted);
+    persistence.failWrites = true;
+    assert.throws(() => h.correct("lineage-1", "v1"));
+    const state = foldLifecycleEvents(h.store.eventsTo());
+    assert.equal(state.versions.size, 0);
+  });
+
+  test("restart recovers verification capability from persistence", () => {
+    const { mkdtempSync, rmSync } = require("node:fs") as typeof import("node:fs");
+    const { join } = require("node:path") as typeof import("node:path");
+    const { tmpdir } = require("node:os") as typeof import("node:os");
+    const dir = mkdtempSync(join(tmpdir(), "custody-test-"));
+    try {
+      const db = join(dir, "custody.sqlite");
+      const persistence = new SqliteFactorPersistence(db);
+      const custody = new FactorCustody(persistence);
+      const h = new AuthorizedHarness();
+      (h as { custody: FactorCustody }).custody = custody;
+      (h.service as unknown as { custody: FactorCustody }).custody = custody;
+      h.setupAuthorized();
+      const state = foldLifecycleEvents(h.store.eventsTo());
+      const version = state.lineages.get("lineage-1")!.headVersion!;
+      assert.ok(h.service.verifyVersionContent(version, content("v1")));
+      persistence.close();
+
+      // Simulated restart: a fresh custody boundary over the same durable
+      // backend recovers the material, and verification capability with it.
+      const reloaded = new FactorCustody(new SqliteFactorPersistence(db));
+      assert.ok(reloaded.verifyContent(version, content("v1")));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("consistency report detects missing custody", () => {
+    const h = new AuthorizedHarness();
+    h.setupAuthorized();
+    const report = h.service.custodyConsistencyReport();
+    assert.ok(report.consistent);
+    assert.ok(report.committedVersions >= 1);
+    // Wipe the custody boundary: the committed versions remain, the
+    // material does not, and the inconsistency is detected.
+    (h.custody as unknown as { factors: Map<string, unknown> }).factors.clear();
+    const degraded = h.service.custodyConsistencyReport();
+    assert.ok(!degraded.consistent);
+    assert.ok(degraded.missingCustody.length >= 1);
+  });
+
+  test("ordering persists before commit", () => {
+    // The ordering is observable: at the moment the transition commits, the
+    // material must already be durable. The version event is NOT yet
+    // committed when the write happens.
+    const persistence = new DictPersistence();
+    const h = new AuthorizedHarness();
+    const custody = new FactorCustody(persistence);
+    (h as { custody: FactorCustody }).custody = custody;
+    (h.service as unknown as { custody: FactorCustody }).custody = custody;
+    assert.ok(h.register({}).accepted);
+    assert.ok(h.lineage("lineage-1").accepted);
+    let versionsAtWrite = -1;
+    const realPersist = persistence.persist.bind(persistence);
+    persistence.persist = (commitment, opening) => {
+      versionsAtWrite = foldLifecycleEvents(h.store.eventsTo()).versions.size;
+      return realPersist(commitment, opening);
+    };
+    assert.ok(h.correct("lineage-1", "v1").accepted);
+    assert.equal(versionsAtWrite, 0);
+  });
+});
+
+describe("TestTemporalAndRecurrenceConformance", () => {
+  // Validity-boundary and authenticated-recurrence conformance: approval
+  // validity is evaluated at authorization exactly as at intake and claim,
+  // and recurrence consumes independently established occurrence identities
+  // through occurrence-bound approvals.
+
+  test("approval lapsing between intake and authorization refuses", () => {
+    const h = new AuthorizedHarness();
+    assert.ok(h.register({}).accepted);
+    assert.ok(h.lineage("lineage-1").accepted);
+    assert.ok(h.correct("lineage-1", "v1").accepted);
+    const state = foldLifecycleEvents(h.store.eventsTo());
+    const version = state.lineages.get("lineage-1")!.headVersion!;
+    const artifact = h.approval(version, "approval-1", h.clock + 1000);
+    assert.ok(
+      h.service.intakeApproval({
+        eventId: h.eid("appr"),
+        approvalBytes: artifact,
+        proofs: null,
+        nowMs: h.clock,
+        sign: h.signAsCustomer,
+      }).accepted,
+    );
+    h.clock += 2000;
+    const outcome = h.service.authorize({
+      eventId: h.eid("authz"),
+      transaction: "tx-1",
+      lineage: "lineage-1",
+      version,
+      approvalIdentity: "approval-1",
+      authorizationIdentity: "authz-1",
+      nowMs: h.clock,
+    });
+    assert.ok(!outcome.accepted);
+    assert.ok(outcome.refusal!.includes("validity"));
+  });
+
+  test("approval free recurring authorization refuses", () => {
+    const h = setupRecurring();
+    const state = foldLifecycleEvents(h.store.eventsTo());
+    const outcome = h.service.authorize({
+      eventId: h.eid("authz"),
+      transaction: "tx-x",
+      lineage: "lineage-1",
+      version: state.lineages.get("lineage-1")!.headVersion!,
+      approvalIdentity: null,
+      authorizationIdentity: "authz-x",
+      nowMs: h.clock,
+      occurrenceIdentity: "2027-01",
+    });
+    assert.ok(!outcome.accepted);
+    assert.ok(outcome.refusal!.includes("approval"));
+  });
+
+  test("cross occurrence approval misuse refuses", () => {
+    // One occurrence's approval cannot be spent on another: the binding is
+    // the independent establishment of the occurrence.
+    const h = setupRecurring();
+    const state = foldLifecycleEvents(h.store.eventsTo());
+    const version = state.lineages.get("lineage-1")!.headVersion!;
+    const artifact = h.approval(version, "appr-jan", undefined, "2027-01");
+    assert.ok(
+      h.service.intakeApproval({
+        eventId: h.eid("appr"),
+        approvalBytes: artifact,
+        proofs: null,
+        nowMs: h.clock,
+        sign: h.signAsCustomer,
+      }).accepted,
+    );
+    const outcome = h.service.authorize({
+      eventId: h.eid("authz"),
+      transaction: "tx-x",
+      lineage: "lineage-1",
+      version,
+      approvalIdentity: "appr-jan",
+      authorizationIdentity: "authz-x",
+      nowMs: h.clock,
+      occurrenceIdentity: "2027-02",
+    });
+    assert.ok(!outcome.accepted);
+    assert.ok(outcome.refusal!.includes("occurrence"));
+  });
+
+  test("unbound approval for recurring refused at intake", () => {
+    const h = setupRecurring();
+    const state = foldLifecycleEvents(h.store.eventsTo());
+    const artifact = h.approval(state.lineages.get("lineage-1")!.headVersion!, "appr-unbound");
+    const outcome = h.service.intakeApproval({
+      eventId: h.eid("appr"),
+      approvalBytes: artifact,
+      proofs: null,
+      nowMs: h.clock,
+      sign: h.signAsCustomer,
+    });
+    assert.ok(!outcome.accepted);
+    assert.ok(outcome.refusal!.includes("occurrence"));
+  });
+
+  test("occurrence bound approval for one shot refused at intake", () => {
+    const h = new AuthorizedHarness();
+    assert.ok(h.register({}).accepted);
+    assert.ok(h.lineage("lineage-1").accepted);
+    assert.ok(h.correct("lineage-1", "v1").accepted);
+    const state = foldLifecycleEvents(h.store.eventsTo());
+    const artifact = h.approval(state.lineages.get("lineage-1")!.headVersion!, "appr-spurious", undefined, "spurious");
+    const outcome = h.service.intakeApproval({
+      eventId: h.eid("appr"),
+      approvalBytes: artifact,
+      proofs: null,
+      nowMs: h.clock,
+      sign: h.signAsCustomer,
+    });
+    assert.ok(!outcome.accepted);
+    assert.ok(outcome.refusal!.includes("one-shot"));
+  });
+
+  test("claim still verifies approval lapse present tense", () => {
+    const h = new AuthorizedHarness();
+    assert.ok(h.register({}).accepted);
+    assert.ok(h.lineage("lineage-1").accepted);
+    assert.ok(h.correct("lineage-1", "v1").accepted);
+    const state = foldLifecycleEvents(h.store.eventsTo());
+    const version = state.lineages.get("lineage-1")!.headVersion!;
+    const artifact = h.approval(version, "approval-1", h.clock + 3000);
+    assert.ok(
+      h.service.intakeApproval({
+        eventId: h.eid("appr"),
+        approvalBytes: artifact,
+        proofs: null,
+        nowMs: h.clock,
+        sign: h.signAsCustomer,
+      }).accepted,
+    );
+    assert.ok(
+      h.service.authorize({
+        eventId: h.eid("authz"),
+        transaction: "tx-1",
+        lineage: "lineage-1",
+        version,
+        approvalIdentity: "approval-1",
+        authorizationIdentity: "authz-1",
+        nowMs: h.clock,
+      }).accepted,
+    );
+    h.clock += 4000;
+    const outcome = h.service.claim({ eventId: h.eid("claim"), transaction: "tx-1", claimant: "d1", nowMs: h.clock });
+    assert.ok(!outcome.accepted);
+    assert.ok(outcome.refusal!.includes("validity"));
   });
 });

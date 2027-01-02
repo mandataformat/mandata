@@ -15,6 +15,7 @@ from nacl.signing import SigningKey
 from mandata.experimental.artifacts import encode_artifact
 from mandata.experimental.lifecycle import (
     FactorCustody,
+    LifecycleError,
     LifecycleService,
 )
 from mandata.experimental.lifecyclefold import fold_lifecycle_events
@@ -32,6 +33,29 @@ def content(seed: str) -> bytes:
     return f"canonical-instruction:{seed}".encode()
 
 
+class PassingPresentTense:
+    """The harness composition of the section 4.7 inputs: mandate validity,
+    revocation effectiveness and anchoring assurance. Each records its
+    invocations so tests can prove the determinations are actively consumed
+    at the serialized boundary rather than assumed. Individual inputs are
+    replaceable for the fail-closed negative campaigns."""
+
+    def __init__(self):
+        self.calls = []
+
+    def mandate_validity(self, *, state, lineage, version, transaction, now_ms):
+        self.calls.append(("mandate_validity", lineage, transaction))
+        return True
+
+    def revocation_effectiveness(self, *, state, lineage, version, transaction, now_ms):
+        self.calls.append(("revocation_effectiveness", lineage, transaction))
+        return True
+
+    def anchoring_assurance(self, *, state, lineage, version, transaction, now_ms):
+        self.calls.append(("anchoring_assurance", lineage, transaction))
+        return True
+
+
 class Harness:
     """A deterministic lifecycle environment: one store, one custody
     boundary, test authority keys, and a verifier composition implementing
@@ -44,8 +68,10 @@ class Harness:
         self.custody = FactorCustody()
         self.customer_sk = SigningKey.generate()
         self.agent_sk = SigningKey.generate()
+        self.recon_sk = SigningKey.generate()
         self.clock = NOW
         self.counter = 0
+        self.present_tense = PassingPresentTense()
 
         customer_vk = self.customer_sk.verify_key
 
@@ -63,12 +89,36 @@ class Harness:
             )
             return True if decision.valid else f"signature invalid: {decision.reason}"
 
+        recon_vk = self.recon_sk.verify_key
+
+        def reconciliation_verifier(*, transaction, outcome, evidence, state):
+            # The harness composition of the attestation layer's
+            # determination: the evidence must be the reconciliation
+            # authority's valid signature over the transaction-bound outcome
+            # payload. Wrong transaction, wrong outcome or wrong signer all
+            # fail verification, and the machine consumes only the verdict.
+            payload = f"{transaction}:{outcome}".encode()
+            decision = verify_payload(
+                recon_vk, evidence, PROFILE_ED25519, "reconciliation-outcome", payload,
+                expected_signer="reconciliation-authority",
+            )
+            return True if decision.valid else f"evidence invalid: {decision.reason}"
+
+        self.reconciliation_verifier = reconciliation_verifier
         self.service = LifecycleService(
             self.store,
             self.custody,
             trust_domain=DOMAIN,
             authority_verifier=verifier,
+            present_tense=self.present_tense,
+            reconciliation_verifier=reconciliation_verifier,
         )
+
+    def reconciliation(self, transaction: str, outcome: str) -> bytes:
+        """Authenticated reconciliation evidence for one outcome on one
+        transaction, signed by the harness reconciliation authority."""
+        payload = f"{transaction}:{outcome}".encode()
+        return sign_payload(self.recon_sk, PROFILE_ED25519, "reconciliation-outcome", "reconciliation-authority", 1, payload)
 
     def tick(self, ms: int = 1000) -> int:
         self.clock += ms
@@ -129,7 +179,32 @@ class Harness:
             sign=self.sign_as_customer,
         )
 
-    def approval(self, *, version: bytes, approval_id: str = "approval-1", valid_until: int | None = None) -> bytes:
+    def authorize_recurring(self, *, tx: str, occurrence: str, version: bytes, lineage: str = "lineage-1"):
+        """One recurring authorization under the corrected authority shape:
+        a fresh occurrence-bound approval intaken and consumed per execution,
+        because the occurrence identifier alone carries no authority."""
+        approval_id = f"appr-{tx}"
+        artifact = self.approval(version=version, approval_id=approval_id, occurrence=occurrence)
+        intake = self.service.intake_approval(
+            event_id=self.eid("appr"),
+            approval_bytes=artifact,
+            proofs=None,
+            now_ms=self.clock,
+            sign=self.sign_as_customer,
+        )
+        assert intake.accepted, intake.refusal
+        return self.service.authorize(
+            event_id=self.eid("authz"),
+            transaction=tx,
+            lineage=lineage,
+            version=version,
+            approval_identity=approval_id,
+            authorization_identity=f"authz-{tx}",
+            now_ms=self.clock,
+            occurrence_identity=occurrence,
+        )
+
+    def approval(self, *, version: bytes, approval_id: str = "approval-1", valid_until: int | None = None, occurrence: str | None = None) -> bytes:
         return encode_artifact(
             APPROVAL_ARTIFACT_SCHEMA,
             {
@@ -138,6 +213,7 @@ class Harness:
                 "version_binding": version,
                 "approving_authority": "customer-authority",
                 "valid_until_ms": valid_until if valid_until is not None else NOW + 10**9,
+                "occurrence_binding": occurrence,
             },
         )
 
@@ -395,7 +471,7 @@ class TestEntitlementConservation:
         h = AuthorizedHarness()
         h.setup_authorized()
         assert h.service.claim(event_id=h.eid("claim"), transaction="tx-1", claimant="d1", now_ms=h.clock).accepted
-        outcome = h.service.apply_execution(event_id=h.eid("exec"), transaction="tx-1", now_ms=h.clock)
+        outcome = h.service.apply_execution(event_id=h.eid("exec"), transaction="tx-1", reconciliation_evidence=h.reconciliation("tx-1", "execution"), now_ms=h.clock)
         assert outcome.accepted, outcome.refusal
         state = fold_lifecycle_events(h.store.events_to())
         lin = state.lineages["lineage-1"]
@@ -413,7 +489,7 @@ class TestEntitlementConservation:
         h = AuthorizedHarness()
         h.setup_authorized()
         assert h.service.claim(event_id=h.eid("claim"), transaction="tx-1", claimant="d1", now_ms=h.clock).accepted
-        outcome = h.service.apply_non_execution(event_id=h.eid("nonexec"), transaction="tx-1", now_ms=h.clock)
+        outcome = h.service.apply_non_execution(event_id=h.eid("exec"), transaction="tx-1", reconciliation_evidence=h.reconciliation("tx-1", "non-execution"), now_ms=h.clock)
         assert outcome.accepted, outcome.refusal
         state = fold_lifecycle_events(h.store.events_to())
         lin = state.lineages["lineage-1"]
@@ -436,15 +512,15 @@ class TestEntitlementConservation:
     def test_consequence_before_claim_refuses(self):
         h = AuthorizedHarness()
         h.setup_authorized()
-        outcome = h.service.apply_execution(event_id=h.eid("exec"), transaction="tx-1", now_ms=h.clock)
+        outcome = h.service.apply_execution(event_id=h.eid("exec"), transaction="tx-1", reconciliation_evidence=h.reconciliation("tx-1", "execution"), now_ms=h.clock)
         assert not outcome.accepted
 
     def test_reversal_preserves_consumption(self):
         h = AuthorizedHarness()
         h.setup_authorized()
         assert h.service.claim(event_id=h.eid("claim"), transaction="tx-1", claimant="d1", now_ms=h.clock).accepted
-        assert h.service.apply_execution(event_id=h.eid("exec"), transaction="tx-1", now_ms=h.clock).accepted
-        outcome = h.service.apply_reversal(event_id=h.eid("rev"), transaction="tx-1", now_ms=h.clock)
+        assert h.service.apply_execution(event_id=h.eid("exec"), transaction="tx-1", reconciliation_evidence=h.reconciliation("tx-1", "execution"), now_ms=h.clock).accepted
+        outcome = h.service.apply_reversal(event_id=h.eid("exec"), transaction="tx-1", reconciliation_evidence=h.reconciliation("tx-1", "reversal"), now_ms=h.clock)
         assert outcome.accepted, outcome.refusal
         state = fold_lifecycle_events(h.store.events_to())
         # historical consumption is preserved absolutely
@@ -730,7 +806,7 @@ class TestRecovery:
         h = AuthorizedHarness()
         h.setup_authorized()
         assert h.service.claim(event_id=h.eid("claim"), transaction="tx-1", claimant="d1", now_ms=h.clock).accepted
-        assert h.service.apply_execution(event_id=h.eid("exec"), transaction="tx-1", now_ms=h.clock).accepted
+        assert h.service.apply_execution(event_id=h.eid("exec"), transaction="tx-1", reconciliation_evidence=h.reconciliation("tx-1", "execution"), now_ms=h.clock).accepted
         # simulate restart: brand new service object, same store
         recovered = LifecycleService(h.store, h.custody, trust_domain=DOMAIN)
         folded = fold_lifecycle_events(h.store.events_to())
@@ -852,28 +928,14 @@ class TestRecurrence:
         h = self.setup_recurring()
         state = fold_lifecycle_events(h.store.events_to())
         version = state.lineages["lineage-1"].head_version
-        first = h.service.authorize(
-            event_id=h.eid("authz"), transaction="tx-jan", lineage="lineage-1",
-            version=version, approval_identity=None,
-            authorization_identity="authz-jan", now_ms=h.clock,
-            occurrence_identity="2027-01",
-        )
+        first = h.authorize_recurring(tx="tx-jan", occurrence="2027-01", version=version)
         assert first.accepted, first.refusal
         # a second authorization for a DIFFERENT occurrence is legitimate
-        second = h.service.authorize(
-            event_id=h.eid("authz"), transaction="tx-feb", lineage="lineage-1",
-            version=version, approval_identity=None,
-            authorization_identity="authz-feb", now_ms=h.clock,
-            occurrence_identity="2027-02",
-        )
+        second = h.authorize_recurring(tx="tx-feb", occurrence="2027-02", version=version)
         assert second.accepted, second.refusal
-        # but the SAME occurrence cannot be spent twice
-        duplicate = h.service.authorize(
-            event_id=h.eid("authz"), transaction="tx-jan2", lineage="lineage-1",
-            version=version, approval_identity=None,
-            authorization_identity="authz-jan2", now_ms=h.clock,
-            occurrence_identity="2027-01",
-        )
+        # but the SAME occurrence cannot be spent twice, even presenting a
+        # fresh valid approval binding it: conservation holds per occurrence
+        duplicate = h.authorize_recurring(tx="tx-jan2", occurrence="2027-01", version=version)
         assert not duplicate.accepted
         assert "occurrence" in duplicate.refusal
 
@@ -881,14 +943,9 @@ class TestRecurrence:
         h = self.setup_recurring()
         state = fold_lifecycle_events(h.store.events_to())
         version = state.lineages["lineage-1"].head_version
-        assert h.service.authorize(
-            event_id=h.eid("authz"), transaction="tx-jan", lineage="lineage-1",
-            version=version, approval_identity=None,
-            authorization_identity="authz-jan", now_ms=h.clock,
-            occurrence_identity="2027-01",
-        ).accepted
+        assert h.authorize_recurring(tx="tx-jan", occurrence="2027-01", version=version).accepted
         assert h.service.claim(event_id=h.eid("claim"), transaction="tx-jan", claimant="d1", now_ms=h.clock).accepted
-        assert h.service.apply_execution(event_id=h.eid("exec"), transaction="tx-jan", now_ms=h.clock).accepted
+        assert h.service.apply_execution(event_id=h.eid("exec"), transaction="tx-jan", reconciliation_evidence=h.reconciliation("tx-jan", "execution"), now_ms=h.clock).accepted
         state = fold_lifecycle_events(h.store.events_to())
         lin = state.lineages["lineage-1"]
         # the lineage remains active: recurrence means exactly this
@@ -896,12 +953,7 @@ class TestRecurrence:
         from mandata.experimental.lifecyclefold import occurrence_state
         assert occurrence_state(lin, "2027-01")[0] == "consumed"
         # a fresh occurrence remains available
-        fresh = h.service.authorize(
-            event_id=h.eid("authz"), transaction="tx-feb", lineage="lineage-1",
-            version=lin.head_version, approval_identity=None,
-            authorization_identity="authz-feb", now_ms=h.clock,
-            occurrence_identity="2027-02",
-        )
+        fresh = h.authorize_recurring(tx="tx-feb", occurrence="2027-02", version=lin.head_version)
         assert fresh.accepted, fresh.refusal
 
     def test_one_shot_rejects_occurrence_identity(self):
@@ -926,12 +978,7 @@ class TestRecurrence:
         h = self.setup_recurring()
         state = fold_lifecycle_events(h.store.events_to())
         version = state.lineages["lineage-1"].head_version
-        assert h.service.authorize(
-            event_id=h.eid("authz"), transaction="tx-jan", lineage="lineage-1",
-            version=version, approval_identity=None,
-            authorization_identity="authz-jan", now_ms=h.clock,
-            occurrence_identity="2027-01",
-        ).accepted
+        assert h.authorize_recurring(tx="tx-jan", occurrence="2027-01", version=version).accepted
         outcome = h.service.void(
             event_id=h.eid("void"), transaction="tx-jan", cause="policy", now_ms=h.clock,
         )
@@ -940,12 +987,7 @@ class TestRecurrence:
         from mandata.experimental.lifecyclefold import occurrence_state
         assert occurrence_state(state.lineages["lineage-1"], "2027-01")[0] == "free"
         # and the same occurrence evaluates fresh under current authority
-        fresh = h.service.authorize(
-            event_id=h.eid("authz"), transaction="tx-jan-b", lineage="lineage-1",
-            version=version, approval_identity=None,
-            authorization_identity="authz-jan-b", now_ms=h.clock,
-            occurrence_identity="2027-01",
-        )
+        fresh = h.authorize_recurring(tx="tx-jan-b", occurrence="2027-01", version=version)
         assert fresh.accepted, fresh.refusal
 
     def test_recurring_requires_occurrence_identity(self):
@@ -958,3 +1000,541 @@ class TestRecurrence:
         )
         assert not outcome.accepted
         assert "occurrence" in outcome.refusal
+
+
+class DictPersistence:
+    """In-memory persistence backend with fault injection, for ordering
+    and recovery-consistency tests: the durable write can be made to fail
+    on demand, and the contents inspectable for cross-restart reload."""
+
+    def __init__(self):
+        self.rows = {}
+        self.fail_writes = False
+
+    def persist(self, commitment, opening):
+        if self.fail_writes:
+            raise OSError("injected confidential-store write failure")
+        self.rows[commitment] = opening
+
+    def load_all(self):
+        return list(self.rows.items())
+
+
+def make_present_tense(**overrides):
+    """A present-tense composition with individual inputs replaced, for
+    the fail-closed campaigns: each input must refuse independently."""
+    base = PassingPresentTense()
+    for name, fn in overrides.items():
+        setattr(base, name, fn)
+    return base
+
+
+class TestPresentTenseComposition:
+    """Section 4.7 conformance: the boundary consumes mandate validity,
+    revocation effectiveness and anchoring assurance actively, inside the
+    serialization, failing closed. Delegation is correct; assumption is
+    not. Each input is exercised failing closed independently."""
+
+    def test_authorization_consumes_all_three_inputs_at_the_boundary(self):
+        h = AuthorizedHarness()
+        h.setup_authorized()
+        kinds = {call[0] for call in h.present_tense.calls}
+        assert kinds == {"mandate_validity", "revocation_effectiveness", "anchoring_assurance"}
+
+    def test_authorization_refuses_without_composition_configured(self):
+        h = AuthorizedHarness()
+        # Constructing a service without the composition is legitimate for
+        # non-authority transitions; the authority-granting boundary is
+        # what fails closed.
+        h.register()
+        h.lineage()
+        h.correct()
+        h.service._present_tense = None
+        state = fold_lifecycle_events(h.store.events_to())
+        outcome = h.service.authorize(
+            event_id=h.eid("authz"), transaction="tx-1", lineage="lineage-1",
+            version=state.lineages["lineage-1"].head_version, approval_identity=None,
+            authorization_identity="authz-1", now_ms=h.clock,
+        )
+        assert not outcome.accepted
+        assert "present-tense" in outcome.refusal
+
+    def test_each_input_fails_closed_independently_at_authorization(self):
+        for input_name in ("mandate_validity", "revocation_effectiveness", "anchoring_assurance"):
+            h = AuthorizedHarness()
+            h.register()
+            h.lineage()
+            h.correct()
+            state = fold_lifecycle_events(h.store.events_to())
+            version = state.lineages["lineage-1"].head_version
+
+            def refusing(**kwargs):
+                return "the owning layer's determination is negative"
+
+            h.present_tense = make_present_tense(**{input_name: refusing})
+            h.service._present_tense = h.present_tense
+            outcome = h.service.authorize(
+                event_id=h.eid("authz"), transaction="tx-1", lineage="lineage-1",
+                version=version, approval_identity=None,
+                authorization_identity="authz-1", now_ms=h.clock,
+            )
+            assert not outcome.accepted, f"{input_name} failure must refuse authorization"
+            assert input_name in outcome.refusal
+
+    def test_erroring_input_fails_closed_rather_than_passing(self):
+        h = AuthorizedHarness()
+        h.register()
+        h.lineage()
+        h.correct()
+        state = fold_lifecycle_events(h.store.events_to())
+        version = state.lineages["lineage-1"].head_version
+
+        def exploding(**kwargs):
+            raise RuntimeError("revocation infrastructure unavailable")
+
+        h.present_tense = make_present_tense(revocation_effectiveness=exploding)
+        h.service._present_tense = h.present_tense
+        outcome = h.service.authorize(
+            event_id=h.eid("authz"), transaction="tx-1", lineage="lineage-1",
+            version=version, approval_identity=None,
+            authorization_identity="authz-1", now_ms=h.clock,
+        )
+        assert not outcome.accepted
+        assert "revocation_effectiveness" in outcome.refusal
+
+    def test_claim_reconsumes_inputs_independently_of_authorization(self):
+        # Authorization passing says nothing about claim-time validity:
+        # the present-tense inputs are consumed again at claim, per the
+        # contract's claim precondition including section 4.7 in full.
+        h = AuthorizedHarness()
+        h.setup_authorized()
+        h.present_tense.calls.clear()
+
+        def refusing(**kwargs):
+            return "revoked between authorization and claim"
+
+        h.present_tense.revocation_effectiveness = refusing
+        outcome = h.service.claim(event_id=h.eid("claim"), transaction="tx-1", claimant="d1", now_ms=h.clock)
+        assert not outcome.accepted
+        assert "revocation_effectiveness" in outcome.refusal
+
+
+class TestReconciliationAuthentication:
+    """Settlement consequence authentication conformance: verified,
+    transaction-bound reconciliation is the mandatory prerequisite, and
+    uncertainty, missing evidence and conflicting observations preserve
+    execution blocking."""
+
+    def setup_blocked(self):
+        h = AuthorizedHarness()
+        h.setup_authorized()
+        assert h.service.claim(event_id=h.eid("claim"), transaction="tx-1", claimant="d1", now_ms=h.clock).accepted
+        return h
+
+    def test_missing_or_garbage_evidence_preserves_blocking(self):
+        h = self.setup_blocked()
+        outcome = h.service.apply_execution(
+            event_id=h.eid("exec"), transaction="tx-1",
+            reconciliation_evidence=b"not-a-signed-anything", now_ms=h.clock,
+        )
+        assert not outcome.accepted
+        state = fold_lifecycle_events(h.store.events_to())
+        assert state.lineages["lineage-1"].entitlement == "blocked"
+
+    def test_empty_evidence_is_rejected_before_evaluation(self):
+        import pytest
+        h = self.setup_blocked()
+        with pytest.raises(LifecycleError):
+            h.service.apply_execution(
+                event_id=h.eid("exec"), transaction="tx-1",
+                reconciliation_evidence=b"", now_ms=h.clock,
+            )
+
+    def test_evidence_for_the_wrong_transaction_refuses(self):
+        # Transaction binding is the conservation-critical property: valid
+        # evidence establishing execution of tx-OTHER must never consume
+        # tx-1's entitlement, however well-formed its signature.
+        h = self.setup_blocked()
+        foreign = h.reconciliation("tx-OTHER", "execution")
+        outcome = h.service.apply_execution(
+            event_id=h.eid("exec"), transaction="tx-1",
+            reconciliation_evidence=foreign, now_ms=h.clock,
+        )
+        assert not outcome.accepted
+        state = fold_lifecycle_events(h.store.events_to())
+        assert state.lineages["lineage-1"].entitlement == "blocked"
+
+    def test_evidence_for_the_wrong_outcome_refuses(self):
+        h = self.setup_blocked()
+        wrong = h.reconciliation("tx-1", "non-execution")
+        outcome = h.service.apply_execution(
+            event_id=h.eid("exec"), transaction="tx-1",
+            reconciliation_evidence=wrong, now_ms=h.clock,
+        )
+        assert not outcome.accepted
+        state = fold_lifecycle_events(h.store.events_to())
+        assert state.lineages["lineage-1"].entitlement == "blocked"
+
+    def test_unconfigured_verifier_fails_closed(self):
+        h = self.setup_blocked()
+        h.service._reconciliation_verifier = None
+        outcome = h.service.apply_execution(
+            event_id=h.eid("exec"), transaction="tx-1",
+            reconciliation_evidence=h.reconciliation("tx-1", "execution"), now_ms=h.clock,
+        )
+        assert not outcome.accepted
+        assert "reconciliation" in outcome.refusal
+        state = fold_lifecycle_events(h.store.events_to())
+        assert state.lineages["lineage-1"].entitlement == "blocked"
+
+    def test_conflicting_observations_preserve_blocking_in_composition(self):
+        # The composition shape the contract requires: reconciliation
+        # owning conflict detection, the machine consuming its verdict.
+        # Here the verifier composition inspects the recorded observations
+        # and cannot establish an outcome while they conflict; the machine
+        # preserves blocking exactly because verification never completes.
+        h = self.setup_blocked()
+        assert h.service.record_observation(
+            event_id=h.eid("obs"), transaction="tx-1", outcome="execution",
+            evidence_commitment=None, now_ms=h.clock,
+        ).accepted
+        assert h.service.record_observation(
+            event_id=h.eid("obs"), transaction="tx-1", outcome="non-execution",
+            evidence_commitment=None, now_ms=h.clock,
+        ).accepted
+
+        real_verifier = h.reconciliation_verifier
+
+        def conflict_aware(*, transaction, outcome, evidence, state):
+            observed = {
+                obs.outcome for obs in state.observations if obs.transaction == transaction
+            }
+            if "execution" in observed and "non-execution" in observed:
+                return "observations conflict: reconciliation cannot establish an outcome"
+            return real_verifier(transaction=transaction, outcome=outcome, evidence=evidence, state=state)
+
+        h.service._reconciliation_verifier = conflict_aware
+        outcome = h.service.apply_execution(
+            event_id=h.eid("exec"), transaction="tx-1",
+            reconciliation_evidence=h.reconciliation("tx-1", "execution"), now_ms=h.clock,
+        )
+        assert not outcome.accepted
+        state = fold_lifecycle_events(h.store.events_to())
+        assert state.lineages["lineage-1"].entitlement == "blocked"
+
+    def test_non_execution_release_is_equally_gated(self):
+        # The laundering direction: an unverified release restores
+        # entitlement, which is exactly the fabrication channel. The
+        # release is as verification-gated as the consumption.
+        h = self.setup_blocked()
+        outcome = h.service.apply_non_execution(
+            event_id=h.eid("ne"), transaction="tx-1",
+            reconciliation_evidence=b"fabricated", now_ms=h.clock,
+        )
+        assert not outcome.accepted
+        state = fold_lifecycle_events(h.store.events_to())
+        assert state.lineages["lineage-1"].entitlement == "blocked"
+
+
+class TestTerminationReconciliationAccounting:
+    """The four independently representable facts: permanently cancelled,
+    ineligible for further execution, awaiting reconciliation of an
+    earlier attempt, subsequently associated with authenticated evidence."""
+
+    def setup_cancelled_with_claim(self, cause="cancel"):
+        h = AuthorizedHarness()
+        h.setup_authorized()
+        assert h.service.claim(event_id=h.eid("claim"), transaction="tx-1", claimant="d1", now_ms=h.clock).accepted
+        if cause == "cancel":
+            outcome = h.service.cancel(
+                event_id=h.eid("cancel"), lineage="lineage-1", proofs=None, now_ms=h.clock,
+                sign=h.sign_as_customer,
+            )
+        else:
+            # Expiry is a time fact: the lineage halts, trusted time advances
+            # past the clarification window, and the expire event records the
+            # determination. Recording earlier would be fabrication.
+            assert h.service.halt(
+                event_id=h.eid("halt"), lineage="lineage-1", detail="clarification required", now_ms=h.clock,
+            ).accepted
+            h.clock += 3_600_000 + 1
+            outcome = h.service.expire(event_id=h.eid("exp"), lineage="lineage-1", now_ms=h.clock)
+        assert outcome.accepted, outcome.refusal
+        return h
+
+    def test_cancellation_preserves_awaiting_reconciliation(self):
+        h = self.setup_cancelled_with_claim()
+        facts = h.service.lineage_state("lineage-1")
+        assert facts["state"] == "cancelled"
+        assert facts["entitlement"] == "terminated"
+        assert "tx-1" in facts["awaiting_reconciliation"]
+
+    def test_verified_resolution_after_cancellation_completes_without_revival(self):
+        # The exact scenario the review requires: cancelled, ineligible,
+        # awaiting reconciliation, then authenticated evidence arrives.
+        # Resolution completes the dispatch and financial record; the
+        # terminal lifecycle state is never overwritten and execution
+        # eligibility never revives.
+        h = self.setup_cancelled_with_claim()
+        outcome = h.service.apply_execution(
+            event_id=h.eid("exec"), transaction="tx-1",
+            reconciliation_evidence=h.reconciliation("tx-1", "execution"), now_ms=h.clock,
+        )
+        assert outcome.accepted, outcome.refusal
+        facts = h.service.lineage_state("lineage-1")
+        assert facts["state"] == "cancelled"
+        assert facts["entitlement"] == "terminated"
+        assert facts["awaiting_reconciliation"] == ()
+        state = fold_lifecycle_events(h.store.events_to())
+        assert state.attempts["tx-1"].state == "resolved"
+        # and execution eligibility is still dead: no authorization, no
+        # correction, nothing
+        refusal = h.service.authorize(
+            event_id=h.eid("authz"), transaction="tx-2", lineage="lineage-1",
+            version=state.lineages["lineage-1"].head_version, approval_identity=None,
+            authorization_identity="authz-2", now_ms=h.clock,
+        )
+        assert not refusal.accepted
+
+    def test_unverified_resolution_after_cancellation_refuses(self):
+        h = self.setup_cancelled_with_claim()
+        outcome = h.service.apply_execution(
+            event_id=h.eid("exec"), transaction="tx-1",
+            reconciliation_evidence=b"fabricated", now_ms=h.clock,
+        )
+        assert not outcome.accepted
+        facts = h.service.lineage_state("lineage-1")
+        assert "tx-1" in facts["awaiting_reconciliation"]
+
+    def test_expiry_preserves_the_same_accounting(self):
+        h = self.setup_cancelled_with_claim(cause="expire")
+        facts = h.service.lineage_state("lineage-1")
+        assert facts["state"] == "expired"
+        assert "tx-1" in facts["awaiting_reconciliation"]
+        outcome = h.service.apply_non_execution(
+            event_id=h.eid("ne"), transaction="tx-1",
+            reconciliation_evidence=h.reconciliation("tx-1", "non-execution"), now_ms=h.clock,
+        )
+        assert outcome.accepted, outcome.refusal
+        facts = h.service.lineage_state("lineage-1")
+        assert facts["state"] == "expired"
+        assert facts["entitlement"] == "terminated"
+        assert facts["awaiting_reconciliation"] == ()
+
+    def test_reconciliation_completion_survives_restart(self):
+        # Recovery consistency: the awaiting accounting is reconstruction
+        # from durable state, not process memory. Re-folding the committed
+        # history after the terminal event reproduces it exactly.
+        h = self.setup_cancelled_with_claim()
+        replayed = fold_lifecycle_events(h.store.events_to())
+        lin = replayed.lineages["lineage-1"]
+        assert lin.state == "cancelled"
+        assert "tx-1" in lin.awaiting_reconciliation
+        h.service.apply_execution(
+            event_id=h.eid("exec"), transaction="tx-1",
+            reconciliation_evidence=h.reconciliation("tx-1", "execution"), now_ms=h.clock,
+        )
+        replayed = fold_lifecycle_events(h.store.events_to())
+        lin = replayed.lineages["lineage-1"]
+        assert lin.state == "cancelled"
+        assert lin.entitlement == "terminated"
+        assert lin.awaiting_reconciliation == ()
+        assert replayed.attempts["tx-1"].state == "resolved"
+
+
+class TestCustodyDurability:
+    """The custody ordering contract: confidential material persists before
+    the authority transition that depends on it, never after; a failed
+    confidential-store write refuses the transition with nothing committed;
+    recovery consistency is demonstrable across restart."""
+
+    def test_persistence_failure_refuses_correction_with_nothing_committed(self):
+        persistence = DictPersistence()
+        h = AuthorizedHarness()
+        h.custody = FactorCustody(persistence=persistence)
+        h.service._custody = h.custody
+        h.setup_authorized_lineage_only = True
+        assert h.register().accepted
+        assert h.lineage().accepted
+        persistence.fail_writes = True
+        import pytest
+        with pytest.raises(IOError):
+            h.correct()
+        # no authority-bearing state advanced: no version recorded at all
+        state = fold_lifecycle_events(h.store.events_to())
+        assert len(state.versions) == 0
+
+    def test_restart_recovers_verification_capability_from_persistence(self):
+        import os
+        import tempfile
+
+        from mandata.experimental.lifecycle import SqliteFactorPersistence
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "custody.sqlite")
+            persistence = SqliteFactorPersistence(db)
+            custody = FactorCustody(persistence=persistence)
+            h = AuthorizedHarness()
+            h.custody = custody
+            h.service._custody = custody
+            h.setup_authorized()
+            state = fold_lifecycle_events(h.store.events_to())
+            version = state.lineages["lineage-1"].head_version
+            assert h.service.verify_version_content(version, content("v1"))
+            persistence.close()
+
+            # Simulated restart: a fresh custody boundary over the same
+            # durable backend recovers the material, and verification
+            # capability with it, without any re-disclosure of content.
+            reloaded = FactorCustody(persistence=SqliteFactorPersistence(db))
+            assert reloaded.verify_content(version, content("v1"))
+
+    def test_consistency_report_detects_missing_custody(self):
+        h = AuthorizedHarness()
+        h.setup_authorized()
+        report = h.service.custody_consistency_report()
+        assert report["consistent"]
+        assert report["committed_versions"] >= 1
+        # Wipe the custody boundary: the committed versions remain, the
+        # material does not, and the inconsistency is detected rather
+        # than silently degrading verification capability.
+        h.custody._factors.clear()
+        report = h.service.custody_consistency_report()
+        assert not report["consistent"]
+        assert len(report["missing_custody"]) >= 1
+
+    def test_ordering_persists_before_commit(self):
+        # The ordering is observable: at the moment the transition commits,
+        # the material must already be durable. A persistence backend that
+        # inspects the store state at write time proves the direction:
+        # the version event is NOT yet committed when the write happens.
+        persistence = DictPersistence()
+        h = AuthorizedHarness()
+        h.custody = FactorCustody(persistence=persistence)
+        h.service._custody = h.custody
+        assert h.register().accepted
+        assert h.lineage().accepted
+
+        observed = {}
+        real_persist = persistence.persist
+
+        def observing_persist(commitment, opening):
+            observed["versions_at_write"] = len(fold_lifecycle_events(h.store.events_to()).versions)
+            return real_persist(commitment, opening)
+
+        persistence.persist = observing_persist
+        assert h.correct().accepted
+        assert observed["versions_at_write"] == 0
+
+
+class TestTemporalAndRecurrenceConformance:
+    """Validity-boundary and authenticated-recurrence conformance: approval
+    validity is evaluated at authorization exactly as at intake and claim,
+    and recurrence consumes independently established occurrence identities
+    through occurrence-bound approvals."""
+
+    def test_approval_lapsing_between_intake_and_authorization_refuses(self):
+        h = AuthorizedHarness()
+        assert h.register().accepted
+        assert h.lineage().accepted
+        assert h.correct().accepted
+        state = fold_lifecycle_events(h.store.events_to())
+        version = state.lineages["lineage-1"].head_version
+        artifact = h.approval(version=version, valid_until=h.clock + 1000)
+        assert h.service.intake_approval(
+            event_id=h.eid("appr"), approval_bytes=artifact, proofs=None,
+            now_ms=h.clock, sign=h.sign_as_customer,
+        ).accepted
+        # trusted time advances past the approval's validity before the
+        # authorization boundary evaluates it
+        h.clock += 2000
+        outcome = h.service.authorize(
+            event_id=h.eid("authz"), transaction="tx-1", lineage="lineage-1",
+            version=version, approval_identity="approval-1",
+            authorization_identity="authz-1", now_ms=h.clock,
+        )
+        assert not outcome.accepted
+        assert "validity" in outcome.refusal
+
+    def test_approval_free_recurring_authorization_refuses(self):
+        h = TestRecurrence().setup_recurring()
+        state = fold_lifecycle_events(h.store.events_to())
+        outcome = h.service.authorize(
+            event_id=h.eid("authz"), transaction="tx-x", lineage="lineage-1",
+            version=state.lineages["lineage-1"].head_version, approval_identity=None,
+            authorization_identity="authz-x", now_ms=h.clock,
+            occurrence_identity="2027-01",
+        )
+        assert not outcome.accepted
+        assert "approval" in outcome.refusal
+
+    def test_cross_occurrence_approval_misuse_refuses(self):
+        # One occurrence's approval cannot be spent on another: the binding
+        # is the independent establishment of the occurrence, and a mismatch
+        # is exactly the skip-across-occurrences shape the contract forbids.
+        h = TestRecurrence().setup_recurring()
+        state = fold_lifecycle_events(h.store.events_to())
+        version = state.lineages["lineage-1"].head_version
+        artifact = h.approval(version=version, approval_id="appr-jan", occurrence="2027-01")
+        assert h.service.intake_approval(
+            event_id=h.eid("appr"), approval_bytes=artifact, proofs=None,
+            now_ms=h.clock, sign=h.sign_as_customer,
+        ).accepted
+        outcome = h.service.authorize(
+            event_id=h.eid("authz"), transaction="tx-x", lineage="lineage-1",
+            version=version, approval_identity="appr-jan",
+            authorization_identity="authz-x", now_ms=h.clock,
+            occurrence_identity="2027-02",
+        )
+        assert not outcome.accepted
+        assert "occurrence" in outcome.refusal
+
+    def test_unbound_approval_for_recurring_refused_at_intake(self):
+        h = TestRecurrence().setup_recurring()
+        state = fold_lifecycle_events(h.store.events_to())
+        artifact = h.approval(version=state.lineages["lineage-1"].head_version, approval_id="appr-unbound")
+        outcome = h.service.intake_approval(
+            event_id=h.eid("appr"), approval_bytes=artifact, proofs=None,
+            now_ms=h.clock, sign=h.sign_as_customer,
+        )
+        assert not outcome.accepted
+        assert "occurrence" in outcome.refusal
+
+    def test_occurrence_bound_approval_for_one_shot_refused_at_intake(self):
+        h = AuthorizedHarness()
+        assert h.register().accepted
+        assert h.lineage().accepted
+        assert h.correct().accepted
+        state = fold_lifecycle_events(h.store.events_to())
+        artifact = h.approval(
+            version=state.lineages["lineage-1"].head_version,
+            approval_id="appr-spurious", occurrence="spurious",
+        )
+        outcome = h.service.intake_approval(
+            event_id=h.eid("appr"), approval_bytes=artifact, proofs=None,
+            now_ms=h.clock, sign=h.sign_as_customer,
+        )
+        assert not outcome.accepted
+        assert "one-shot" in outcome.refusal
+
+    def test_claim_still_verifies_approval_lapse_present_tense(self):
+        h = AuthorizedHarness()
+        assert h.register().accepted
+        assert h.lineage().accepted
+        assert h.correct().accepted
+        state = fold_lifecycle_events(h.store.events_to())
+        version = state.lineages["lineage-1"].head_version
+        artifact = h.approval(version=version, valid_until=h.clock + 3000)
+        assert h.service.intake_approval(
+            event_id=h.eid("appr"), approval_bytes=artifact, proofs=None,
+            now_ms=h.clock, sign=h.sign_as_customer,
+        ).accepted
+        assert h.service.authorize(
+            event_id=h.eid("authz"), transaction="tx-1", lineage="lineage-1",
+            version=version, approval_identity="approval-1",
+            authorization_identity="authz-1", now_ms=h.clock,
+        ).accepted
+        h.clock += 4000
+        outcome = h.service.claim(event_id=h.eid("claim"), transaction="tx-1", claimant="d1", now_ms=h.clock)
+        assert not outcome.accepted
+        assert "validity" in outcome.refusal

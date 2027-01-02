@@ -25,8 +25,9 @@ def test_format_and_inputs_pinned():
     assert VECTORS["format"] == "experimental-lifecycle-vectors-v1"
     assert VECTORS["trust_domain"] == gen.DOMAIN
     assert VECTORS["customer_seed_hex"] == gen.CUSTOMER_SEED.hex()
+    assert VECTORS["recon_seed_hex"] == gen.RECON_SEED.hex()
     assert [bytes.fromhex(f) for f in VECTORS["factors_hex"]] == gen.FACTORS
-    assert len(VECTORS["steps"]) == len(VECTORS["records"]) == 26
+    assert len(VECTORS["steps"]) == len(VECTORS["records"]) == 29
 
 
 def test_every_event_and_digest_regenerates_byte_identically():
@@ -54,6 +55,7 @@ def test_vectors_regenerate_byte_identical_file():
         "format": "experimental-lifecycle-vectors-v1",
         "trust_domain": gen.DOMAIN,
         "customer_seed_hex": gen.CUSTOMER_SEED.hex(),
+        "recon_seed_hex": gen.RECON_SEED.hex(),
         "factors_hex": [f.hex() for f in gen.FACTORS],
         "steps": steps,
         "records": records,

@@ -72,20 +72,46 @@ class TransitionOutcome:
 
 
 class FactorCustody:
-    """The reference in-memory custody boundary for version-commitment
-    blinding factors. Custody is deployment infrastructure: the contract's
+    """The reference custody boundary for version-commitment blinding
+    factors. Custody is deployment infrastructure: the contract's
     confidentiality guarantee holds exactly as far as the custody boundary
     holds, and this reference implementation demonstrates the interface,
     not production-grade key management. Factors enter custody at version
     recording and never leave it except for in-boundary recomputation;
-    no event, log or public representation carries them."""
+    no event, log or public representation carries them.
 
-    def __init__(self) -> None:
+    The persistence integration enforces the custody architecture's
+    ordering contract: confidential material is persisted before or
+    atomically with the authority transition that depends on it, never
+    after, because the reverse order produces a committed version whose
+    opening material may not exist. When a persistence backend is bound,
+    retain() writes through it FIRST and only then into memory: a failed
+    persistence write raises before anything becomes authoritative, so no
+    version-recording transition depending on the material can advance.
+    On construction the persisted material loads back, which is what makes
+    restart recovery of verification capability demonstrable rather than
+    assumed."""
+
+    def __init__(self, persistence=None) -> None:
+        if persistence is not None:
+            for method in ("persist", "load_all"):
+                if not callable(getattr(persistence, method, None)):
+                    raise LifecycleError(f"custody persistence must provide {method}")
+        self._persistence = persistence
         self._factors: dict[bytes, object] = {}
+        if persistence is not None:
+            for commitment, opening in persistence.load_all():
+                self._factors[commitment] = opening
 
     def retain(self, commitment: bytes, opening) -> None:
         if not isinstance(commitment, bytes) or len(commitment) != 32:
             raise LifecycleError("custody keys are 32-byte commitment digests")
+        if self._persistence is not None:
+            # Durable write BEFORE the in-memory retention, and always
+            # before the dependent transition commits: the ordering is the
+            # contract, and a backend failure propagates before any
+            # authority-bearing state advances.
+            self._persistence.persist(commitment, opening)
         self._factors[commitment] = opening
 
     def opening_for(self, commitment: bytes):
@@ -111,6 +137,70 @@ class FactorCustody:
             expected_profile=opening.profile,
         )
         return hmac.compare_digest(recomputed, commitment)
+
+
+class SqliteFactorPersistence:
+    """Reference durable persistence backend for custody material, SQLite
+    backed under the same write-ahead discipline as the authoritative
+    store. This is deployment-secret infrastructure in composition: the
+    factors and preimages it holds are exactly the material the custody
+    architecture's store-key partitioning posture governs, and this
+    reference implementation demonstrates the persistence ordering, not
+    production key management. Every write is its own committed
+    transaction, so process death between the write and the dependent
+    lifecycle commit still leaves the material durable, which is the
+    ordering contract's point."""
+
+    def __init__(self, path: str) -> None:
+        import sqlite3
+
+        self._conn = sqlite3.connect(path)
+        self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA synchronous=FULL")
+        self._conn.execute(
+            "CREATE TABLE IF NOT EXISTS custody ("
+            "commitment BLOB PRIMARY KEY, purpose TEXT NOT NULL, slot TEXT NOT NULL, "
+            "profile TEXT NOT NULL, context BLOB NOT NULL, content BLOB NOT NULL, factor BLOB NOT NULL)"
+        )
+        self._conn.commit()
+
+    def persist(self, commitment: bytes, opening) -> None:
+        with self._conn:
+            self._conn.execute(
+                "INSERT OR REPLACE INTO custody VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (
+                    commitment,
+                    opening.purpose,
+                    opening.slot,
+                    opening.profile,
+                    opening.context,
+                    opening.content,
+                    opening.factor,
+                ),
+            )
+
+    def load_all(self):
+        from .commitments import CommitmentOpening
+
+        rows = self._conn.execute("SELECT commitment, purpose, slot, profile, context, content, factor FROM custody").fetchall()
+        return [
+            (
+                bytes(row[0]),
+                CommitmentOpening(
+                    commitment=bytes(row[0]),
+                    purpose=row[1],
+                    slot=row[2],
+                    profile=row[3],
+                    context=bytes(row[4]),
+                    content=bytes(row[5]),
+                    factor=bytes(row[6]),
+                ),
+            )
+            for row in rows
+        ]
+
+    def close(self) -> None:
+        self._conn.close()
 
 
 def version_commitment_context(domain: str, lineage: str, version_number: int) -> bytes:
@@ -145,6 +235,8 @@ class LifecycleService:
         authority_verifier=None,
         halt_ttl_ms: int = 3_600_000,
         authorization_ttl_ms: int = 600_000,
+        present_tense=None,
+        reconciliation_verifier=None,
     ) -> None:
         # The store contract, not the storage technology, is the security
         # boundary: any backing providing transact/events_to/head_position
@@ -164,6 +256,14 @@ class LifecycleService:
         for name, value in (("halt_ttl_ms", halt_ttl_ms), ("authorization_ttl_ms", authorization_ttl_ms)):
             if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
                 raise LifecycleError(f"{name} must be a positive integer millisecond value")
+        if present_tense is not None:
+            for method in ("mandate_validity", "revocation_effectiveness", "anchoring_assurance"):
+                if not callable(getattr(present_tense, method, None)):
+                    raise LifecycleError(f"the present-tense composition must provide {method}")
+        if reconciliation_verifier is not None and not callable(reconciliation_verifier):
+            raise LifecycleError("the reconciliation verifier must be callable when supplied")
+        self._present_tense = present_tense
+        self._reconciliation_verifier = reconciliation_verifier
         self._store = store
         self._custody = custody
         self._domain = trust_domain
@@ -278,6 +378,7 @@ class LifecycleService:
             "approval_identity": None,
             "approval_binding_version": None,
             "approval_valid_until_ms": None,
+            "approval_occurrence_binding": None,
             "authorization_identity": None,
             "claimant": None,
             "cause": None,
@@ -365,6 +466,42 @@ class LifecycleService:
 
         return self._commit(fields, proofs, now_ms, authorize)
 
+
+    def _consume_present_tense(self, state, lineage_id, version, transaction, now_ms) -> str | None:
+        """The section 4.7 composition, consumed inside the serialization at
+        every authority-granting boundary that requires it. P7 implements
+        none of the underlying verifications: mandate validity belongs to
+        the enforcement layer, revocation and suspension state to P5,
+        anchoring assurance to P6. What P7 owns is the coordination, and
+        the coordination is fail-closed in both directions the contract
+        names: the determinations are actively consumed at the decision
+        boundary rather than assumed to have happened elsewhere, and any
+        input that is absent, erroneous or negative refuses the boundary."""
+        pt = self._present_tense
+        if pt is None:
+            return (
+                "present-tense authority composition is not configured: mandate validity, "
+                "revocation effectiveness and anchoring assurance are consumed determinations, "
+                "never assumptions, and the boundary fails closed without them"
+            )
+        for name in ("mandate_validity", "revocation_effectiveness", "anchoring_assurance"):
+            fn = getattr(pt, name, None)
+            if not callable(fn):
+                return f"the present-tense input {name} is unavailable: the boundary fails closed"
+            try:
+                verdict = fn(
+                    state=state,
+                    lineage=lineage_id,
+                    version=version,
+                    transaction=transaction,
+                    now_ms=now_ms,
+                )
+            except Exception:  # noqa: BLE001 - provider failure is unavailability, and the boundary fails closed
+                return f"the present-tense input {name} errored during evaluation: the boundary fails closed"
+            if verdict is not True:
+                detail = verdict if isinstance(verdict, str) else "the determination is negative or unavailable"
+                return f"present-tense input {name}: {detail}"
+        return None
 
     def _present_tense_state(self, lin, now_ms: int) -> str:
         """Expiry is a time fact, not a storage fact. A halted lineage whose
@@ -536,14 +673,19 @@ class LifecycleService:
                 return "version number discontinuity"
             return None
 
-        outcome = self._commit(fields, proofs, now_ms, authorize)
-        if outcome.accepted:
-            # Custody retention follows commitment atomically from the
-            # caller's perspective: the factor binds a version that exists,
-            # and a factor retained for a version that never committed
-            # binds nothing because no artifact references it.
-            self._custody.retain(version_digest, opening)
-        return outcome
+        # The custody architecture's ordering contract, enforced: confidential
+        # material persists BEFORE the authority transition that depends on
+        # it, never after. retain() writes through the persistence backend
+        # first and raises on failure, so a failed confidential-store write
+        # refuses the correction here with nothing committed and no
+        # authority-bearing state advanced. The reverse order would produce
+        # a committed version whose opening material may not exist, which is
+        # exactly the arrangement the ordering contract forbids. A factor
+        # retained for a version whose commit then loses a race binds
+        # nothing, because no committed artifact references it: persistence
+        # first is mandatory precisely because that direction is benign.
+        self._custody.retain(version_digest, opening)
+        return self._commit(fields, proofs, now_ms, authorize)
 
     def halt(self, *, event_id: str, lineage: str, detail: str, now_ms: int) -> TransitionOutcome:
         """The halt transition is gate-internal operational machinery: the
@@ -652,11 +794,15 @@ class LifecycleService:
 
         approval_id = artifact["approval_identity"]
         version_binding = artifact["version_binding"]
+        occurrence_binding = artifact["occurrence_binding"]
+        if occurrence_binding is not None and not occurrence_binding:
+            raise LifecycleError("an occurrence binding, when present, must be a non-empty identity")
         fields = self._base_fields("approval-intake", event_id, now_ms)
         fields.update(
             approval_identity=approval_id,
             approval_binding_version=version_binding,
             approval_valid_until_ms=artifact["valid_until_ms"],
+            approval_occurrence_binding=occurrence_binding,
             detail=artifact["approving_authority"],
         )
 
@@ -682,6 +828,21 @@ class LifecycleService:
                 return "the approval binds a version that is not the current head of its lineage"
             if artifact["valid_until_ms"] <= now_ms:
                 return "the approval is already expired at intake"
+            # The occurrence-binding discipline of section 4.1, validated at
+            # intake so malformed artifacts never enter the evidence chain:
+            # recurring instructions require per-execution approvals binding
+            # the occurrence identity, because the binding is the independent
+            # establishment of the occurrence; one-shot lineages have no
+            # occurrences, and an occurrence-bound approval for one is
+            # malformed input, never a tolerated extra field.
+            if lin.recurring and occurrence_binding is None:
+                return (
+                    "approvals for recurring instructions must bind the occurrence identity: "
+                    "an occurrence identifier alone is never sufficient authority, and an "
+                    "unbound approval establishes nothing"
+                )
+            if not lin.recurring and occurrence_binding is not None:
+                return "occurrence bindings are meaningless for a one-shot lineage"
             return None
 
         return self._commit(fields, proofs, now_ms, authorize)
@@ -729,6 +890,7 @@ class LifecycleService:
             refusal = self._executability_refusal(state, lineage, version, now_ms)
             if refusal is not None:
                 return refusal
+            approval = None
             if approval_identity is not None:
                 approval = state.approvals.get(approval_identity)
                 if approval is None:
@@ -740,12 +902,33 @@ class LifecycleService:
                     )
                 if approval.version_binding != version:
                     return "the approval binds a different version: approval transplant across versions refuses"
+                if approval.valid_until_ms and now_ms > approval.valid_until_ms:
+                    # Validity is boundary-dependent, and this boundary is
+                    # authorization: the approval must be valid here exactly
+                    # as at intake and at claim, per section 4.7. An approval
+                    # valid at intake is not thereby valid forever.
+                    return "the approval's validity window has lapsed at the authorization boundary"
             lin = state.lineages[lineage]
             if lin.recurring:
                 if not occurrence_identity:
                     return (
                         "recurring instructions conserve per authenticated occurrence: "
                         "the occurrence identity is required and missing"
+                    )
+                # The occurrence identifier alone is never sufficient
+                # authority. The independently established occurrence is the
+                # one an occurrence-bound approval establishes: execution of
+                # a recurring instruction requires a valid, unconsumed
+                # approval binding exactly this occurrence.
+                if approval is None:
+                    return (
+                        "recurring execution requires an occurrence-bound approval: "
+                        "the occurrence identifier alone carries no authority"
+                    )
+                if approval.occurrence_binding != occurrence_identity:
+                    return (
+                        "the approval does not bind this occurrence: one occurrence's approval "
+                        "cannot be spent on another or skipped across occurrences"
                     )
                 from .lifecyclefold import occurrence_state
 
@@ -762,7 +945,12 @@ class LifecycleService:
                     f"the lineage entitlement is {lin.entitlement}: no simultaneous exercisable "
                     "entitlement can exist for a one-shot lineage"
                 )
-            return None
+            # Every local precondition passed. Now the section 4.7
+            # composition: mandate validity, revocation effectiveness and
+            # anchoring assurance, actively consumed at this serialized
+            # boundary, fail-closed, never assumed to have happened
+            # elsewhere.
+            return self._consume_present_tense(state, lineage, version, transaction, now_ms)
 
         return self._commit(fields, None, now_ms, authorize)
 
@@ -824,7 +1012,11 @@ class LifecycleService:
                     return "the occurrence entitlement is not reserved against this attempt"
             elif lin.entitlement != "reserved" or lin.entitlement_holder != transaction:
                 return "the entitlement is not reserved against this attempt"
-            return None
+            # The claim precondition of section 4.4 is explicit: the boundary
+            # re-verification passes in full INCLUDING the present-tense
+            # inputs of section 4.7. Consumption here is as fail-closed as
+            # at authorization.
+            return self._consume_present_tense(auth_state, attempt.lineage, attempt.version, transaction, now_ms)
 
         return self._commit(fields, None, now_ms, authorize)
 
@@ -910,30 +1102,43 @@ class LifecycleService:
 
         return self._commit(fields, None, now_ms, authorize)
 
-    def apply_execution(self, *, event_id: str, transaction: str, now_ms: int) -> TransitionOutcome:
+    def apply_execution(self, *, event_id: str, transaction: str, reconciliation_evidence: bytes, now_ms: int) -> TransitionOutcome:
         """Confirmed execution: the entitlement consumes permanently, for the
         lineage or the occurrence. Consumption survives every restart and
         no recovery path resurrects it. Partial execution conserves as
         execution per the contract's taxonomy: an incorrect payment is
         still potentially an executed payment, and the discrepancy is a
-        reconciliation matter, never a fresh-execution basis."""
-        return self._consequence("execution-consequence", event_id, transaction, now_ms)
+        reconciliation matter, never a fresh-execution basis. The act is a
+        reconciliation consequence per section 4.5: verified, transaction-bound
+        reconciliation evidence is a mandatory prerequisite, consumed inside
+        the serialization, and the transition fails closed without it."""
+        return self._consequence("execution-consequence", event_id, transaction, reconciliation_evidence, now_ms)
 
-    def apply_non_execution(self, *, event_id: str, transaction: str, now_ms: int) -> TransitionOutcome:
+    def apply_non_execution(self, *, event_id: str, transaction: str, reconciliation_evidence: bytes, now_ms: int) -> TransitionOutcome:
         """Confirmed non-execution: the entitlement releases for fresh
         evaluation under current authority and policy. The approval never
         restores: what the customer approved was consumed when it granted
         authority, and the release creates an evaluation opportunity, not
-        a reuse channel."""
-        return self._consequence("non-execution-consequence", event_id, transaction, now_ms)
+        a reuse channel. Verified reconciliation evidence is as mandatory
+        here as for execution: an unverified release is an entitlement-
+        restoration channel wearing reconciliation vocabulary."""
+        return self._consequence("non-execution-consequence", event_id, transaction, reconciliation_evidence, now_ms)
 
-    def apply_reversal(self, *, event_id: str, transaction: str, now_ms: int) -> TransitionOutcome:
+    def apply_reversal(self, *, event_id: str, transaction: str, reconciliation_evidence: bytes, now_ms: int) -> TransitionOutcome:
         """Reversal or refund evidence: a new append-only observation input
         to reconciliation, never an eraser and never entitlement
-        restoration. Historical consumption is preserved absolutely."""
-        return self._consequence("reversal-observation", event_id, transaction, now_ms)
+        restoration. Historical consumption is preserved absolutely.
+        Authentication is still mandatory: fabricated reversal evidence is
+        exactly the T12 attack surface."""
+        return self._consequence("reversal-observation", event_id, transaction, reconciliation_evidence, now_ms)
 
-    def _consequence(self, transition: str, event_id: str, transaction: str, now_ms: int) -> TransitionOutcome:
+    def _consequence(self, transition: str, event_id: str, transaction: str, reconciliation_evidence: bytes, now_ms: int) -> TransitionOutcome:
+        if not isinstance(reconciliation_evidence, bytes) or not reconciliation_evidence:
+            raise LifecycleError(
+                "verified reconciliation evidence is a mandatory prerequisite for settlement-driven "
+                "entitlement changes: the consequence path consumes the attestation layer's "
+                "authenticated determinations and implements none of their cryptography"
+            )
         validate_time_ms(now_ms)
         fields = self._base_fields(transition, event_id, now_ms)
         state = fold_lifecycle_events(self._store_events())
@@ -949,11 +1154,44 @@ class LifecycleService:
             fields.update(lineage=att.lineage, version=att.version, occurrence_identity=occurrence)
         fields.update(transaction=transaction)
 
+        outcome_kind = {
+            "execution-consequence": "execution",
+            "non-execution-consequence": "non-execution",
+            "reversal-observation": "reversal",
+        }[transition]
+
         def authorize(snapshot) -> str | None:
             auth_state = fold_lifecycle_events(snapshot)
             attempt = auth_state.attempts.get(transaction)
             if attempt is None:
                 return "unknown transaction"
+            # Verified, transaction-bound reconciliation is the mandatory
+            # prerequisite, consumed inside this serialization before any
+            # entitlement effect is even evaluated. The verifier is the
+            # attestation layer's composition: P7 performs none of its
+            # cryptography and fails closed when the determination is
+            # absent, erroneous or negative. Uncertainty, missing evidence
+            # and conflicting observations preserve execution blocking
+            # because no honest verifier can establish an outcome from them,
+            # and without verification nothing here moves.
+            verifier = self._reconciliation_verifier
+            if verifier is None:
+                return (
+                    "reconciliation verification is not configured: settlement-driven entitlement "
+                    "changes fail closed, and uncertainty never resolves toward execution authority"
+                )
+            try:
+                verdict = verifier(
+                    transaction=transaction,
+                    outcome=outcome_kind,
+                    evidence=reconciliation_evidence,
+                    state=auth_state,
+                )
+            except Exception:  # noqa: BLE001 - verifier failure is unavailability, and blocking is preserved
+                return "reconciliation verification errored: execution blocking is preserved"
+            if verdict is not True:
+                detail = verdict if isinstance(verdict, str) else "the reconciliation evidence does not verify"
+                return f"reconciliation not established: {detail}"
             if transition in ("execution-consequence", "non-execution-consequence"):
                 if attempt.state != "claimed":
                     return (
@@ -961,7 +1199,17 @@ class LifecycleService:
                         "claimed-unresolved attempts, and an unclaimed attempt has nothing to reconcile"
                     )
                 lin = auth_state.lineages[attempt.lineage]
-                if lin.recurring:
+                if lin.state in ("cancelled", "expired"):
+                    # Termination ends execution eligibility, never
+                    # reconciliation accounting. An attempt claimed before
+                    # termination remains awaiting reconciliation, and its
+                    # verified resolution is admissible here: it completes
+                    # the dispatch and financial record while the terminal
+                    # lifecycle state and terminated entitlement persist
+                    # untouched. Nothing about this revives eligibility.
+                    if transaction not in lin.awaiting_reconciliation:
+                        return "the attempt is not awaiting reconciliation on this terminated lineage"
+                elif lin.recurring:
                     held = any(entry[2] == transaction and entry[1] == "blocked" for entry in lin.occurrences)
                     if not held:
                         return "the occurrence entitlement is not blocked against this attempt"
@@ -991,6 +1239,7 @@ class LifecycleService:
             "entitlement": lin.entitlement,
             "entitlement_holder": lin.entitlement_holder,
             "head_version_number": lin.head_version_number,
+            "awaiting_reconciliation": lin.awaiting_reconciliation,
         }
 
     def evaluate_executability(self, transaction: str, now_ms: int) -> dict:
@@ -1008,6 +1257,23 @@ class LifecycleService:
         if refusal is None and now_ms > attempt.authorized_at_ms + self._authorization_ttl_ms:
             refusal = "the authorization's validity window has lapsed"
         return {"executable": refusal is None, "refusal": refusal}
+
+    def custody_consistency_report(self) -> dict:
+        """Recovery consistency between committed versions and mandatory
+        custody material, per the custody architecture: every committed
+        version-recording must have its opening material inside the custody
+        boundary, because a committed version without recoverable material
+        is exactly the arrangement the persistence ordering exists to
+        prevent. Returns the committed count and the missing digests; a
+        deployment verifying recovery treats any missing entry as a
+        custody-consistency failure, detected rather than assumed away."""
+        state = fold_lifecycle_events(self._store_events())
+        missing = [
+            version.hex()
+            for version in sorted(state.versions)
+            if self._custody.opening_for(version) is None
+        ]
+        return {"committed_versions": len(state.versions), "missing_custody": missing, "consistent": not missing}
 
     def verify_version_content(self, version: bytes, content_bytes: bytes) -> bool:
         """In-boundary verification of version content against its commitment.

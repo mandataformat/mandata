@@ -59,9 +59,9 @@ def drive_campaign(seed: int, steps: int = 120) -> AuthorizedHarness:
             elif choice == 2:
                 h.service.claim(event_id=h.eid("claim"), transaction=tx, claimant=f"d{rng.randint(1, 3)}", now_ms=h.clock)
             elif choice == 3:
-                h.service.apply_execution(event_id=h.eid("exec"), transaction=tx, now_ms=h.clock)
+                h.service.apply_execution(event_id=h.eid("exec"), transaction=tx, reconciliation_evidence=h.reconciliation(tx, "execution"), now_ms=h.clock)
             elif choice == 4:
-                h.service.apply_non_execution(event_id=h.eid("ne"), transaction=tx, now_ms=h.clock)
+                h.service.apply_non_execution(event_id=h.eid("ne"), transaction=tx, reconciliation_evidence=h.reconciliation(tx, "non-execution"), now_ms=h.clock)
             elif choice == 5:
                 h.service.record_observation(
                     event_id=h.eid("obs"), transaction=tx, outcome=rng.choice(["execution", "non-execution", "partial-execution", "discrepancy"]),
@@ -72,7 +72,7 @@ def drive_campaign(seed: int, steps: int = 120) -> AuthorizedHarness:
             elif choice == 7:
                 h.service.halt(event_id=h.eid("halt"), lineage="lineage-1", detail="random halt", now_ms=h.clock)
             elif choice == 8:
-                h.service.apply_reversal(event_id=h.eid("rev"), transaction=tx, now_ms=h.clock)
+                h.service.apply_reversal(event_id=h.eid("rev"), transaction=tx, reconciliation_evidence=h.reconciliation(tx, "reversal"), now_ms=h.clock)
             else:
                 h.service.expire(event_id=h.eid("exp"), lineage="lineage-1", now_ms=h.clock)
         except Exception:  # noqa: BLE001, S110 - the random driver deliberately commits

@@ -17,7 +17,7 @@
 import { timingSafeEqual } from "node:crypto";
 
 import { decodeArtifact, encodeArtifact } from "./artifacts";
-import { createCommitment, encodeContext, recomputeCommitment, VERSION_CONTEXT_SCHEMA } from "./commitments";
+import { CommitmentOpening, createCommitment, encodeContext, recomputeCommitment, VERSION_CONTEXT_SCHEMA } from "./commitments";
 import {
   foldLifecycleEvents,
   LifecycleState,
@@ -66,18 +66,48 @@ export interface CommitmentOpeningLike {
  * in-boundary recomputation; no event, log or representation carries them.
  * Deployment custody is infrastructure; this demonstrates the interface.
  */
+export interface CustodyPersistence {
+  persist(commitment: Buffer, opening: CommitmentOpeningLike): void;
+  loadAll(): readonly [Buffer, CommitmentOpeningLike][];
+}
+
 export class FactorCustody {
   private readonly factors = new Map<string, CommitmentOpeningLike>();
+  private readonly persistence: CustodyPersistence | null;
+
+  constructor(persistence?: CustodyPersistence | null) {
+    this.persistence = persistence ?? null;
+    if (this.persistence !== null) {
+      for (const [commitment, opening] of this.persistence.loadAll()) {
+        this.factors.set(commitment.toString("hex"), opening);
+      }
+    }
+  }
 
   retain(commitment: Buffer, opening: CommitmentOpeningLike): void {
     if (!Buffer.isBuffer(commitment) || commitment.length !== 32) {
       throw new LifecycleError("custody keys are 32-byte commitment digests");
+    }
+    if (this.persistence !== null) {
+      // Durable write BEFORE the in-memory retention, and always before the
+      // dependent transition commits: the ordering is the custody
+      // architecture's contract, and a backend failure propagates before
+      // any authority-bearing state advances.
+      this.persistence.persist(commitment, opening);
     }
     this.factors.set(commitment.toString("hex"), opening);
   }
 
   openingFor(commitment: Buffer): CommitmentOpeningLike | undefined {
     return this.factors.get(commitment.toString("hex"));
+  }
+
+  /**
+   * Test and recovery-conservation inspection surface: the count of
+   * committed versions whose material is present. Never exposes material.
+   */
+  hasOpening(commitment: Buffer): boolean {
+    return this.factors.has(commitment.toString("hex"));
   }
 
   verifyContent(commitment: Buffer, contentBytes: Buffer): boolean {
@@ -97,6 +127,69 @@ export class FactorCustody {
   }
 }
 
+/**
+ * Reference durable persistence backend for custody material, SQLite
+ * backed under the same write-ahead discipline as the authoritative
+ * store. Every write is its own committed transaction, so process death
+ * between the write and the dependent lifecycle commit still leaves the
+ * material durable, which is the ordering contract's point. This is
+ * deployment-secret infrastructure in composition: the reference
+ * demonstrates the persistence ordering, not production key management.
+ */
+export class SqliteFactorPersistence implements CustodyPersistence {
+  private readonly db: import("node:sqlite").DatabaseSync;
+
+  constructor(path: string) {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
+    this.db = new DatabaseSync(path);
+    this.db.exec("PRAGMA journal_mode=WAL");
+    this.db.exec("PRAGMA synchronous=FULL");
+    this.db.exec(
+      "CREATE TABLE IF NOT EXISTS custody (" +
+        "commitment BLOB PRIMARY KEY, purpose TEXT NOT NULL, slot TEXT NOT NULL, " +
+        "profile TEXT NOT NULL, context BLOB NOT NULL, content BLOB NOT NULL, factor BLOB NOT NULL)",
+    );
+  }
+
+  persist(commitment: Buffer, opening: CommitmentOpeningLike): void {
+    this.db
+      .prepare("INSERT OR REPLACE INTO custody VALUES (?, ?, ?, ?, ?, ?, ?)")
+      .run(commitment, opening.purpose, opening.slot, opening.profile, opening.context(), opening.content(), opening.factor());
+  }
+
+  loadAll(): readonly [Buffer, CommitmentOpeningLike][] {
+    const rows = this.db
+      .prepare("SELECT commitment, purpose, slot, profile, context, content, factor FROM custody")
+      .all() as unknown as Array<{
+      commitment: Uint8Array;
+      purpose: string;
+      slot: string;
+      profile: string;
+      context: Uint8Array;
+      content: Uint8Array;
+      factor: Uint8Array;
+    }>;
+    return rows.map((row) => {
+      const commitment = Buffer.from(row.commitment);
+      const opening = new CommitmentOpening({
+        commitment,
+        purpose: row.purpose,
+        slot: row.slot,
+        profile: row.profile,
+        context: Buffer.from(row.context),
+        content: Buffer.from(row.content),
+        factor: Buffer.from(row.factor),
+      });
+      return [commitment, opening as CommitmentOpeningLike];
+    });
+  }
+
+  close(): void {
+    this.db.close();
+  }
+}
+
 export function versionCommitmentContext(domain: string, lineage: string, versionNumber: number): Buffer {
   if (!domain || !lineage || versionNumber < 1) {
     throw new LifecycleError("version commitment context requires domain, lineage and positive position");
@@ -111,11 +204,34 @@ export function versionCommitmentContext(domain: string, lineage: string, versio
 export type AuthorityVerifier = (actBytes: Buffer, proofs: Record<string, Buffer | null>) => true | string;
 export type SigningChannel = (actBytes: Buffer) => Record<string, Buffer | null> | null;
 
+export interface PresentTenseInputs {
+  mandateValidity(input: PresentTenseCall): true | string;
+  revocationEffectiveness(input: PresentTenseCall): true | string;
+  anchoringAssurance(input: PresentTenseCall): true | string;
+}
+
+export interface PresentTenseCall {
+  readonly state: unknown;
+  readonly lineage: string;
+  readonly version: Buffer;
+  readonly transaction: string;
+  readonly nowMs: number;
+}
+
+export type ReconciliationVerifier = (input: {
+  transaction: string;
+  outcome: string;
+  evidence: Buffer;
+  state: unknown;
+}) => true | string;
+
 export interface LifecycleConfig {
   readonly trustDomain: string;
   readonly authorityVerifier?: AuthorityVerifier | null;
   readonly haltTtlMs?: number;
   readonly authorizationTtlMs?: number;
+  readonly presentTense?: PresentTenseInputs | null;
+  readonly reconciliationVerifier?: ReconciliationVerifier | null;
 }
 
 interface StoreLike {
@@ -139,6 +255,8 @@ export class LifecycleService {
   private readonly verifier: AuthorityVerifier | null;
   private readonly haltTtlMs: number;
   private readonly authorizationTtlMs: number;
+  private readonly presentTense: PresentTenseInputs | null;
+  private readonly reconciliationVerifier: ReconciliationVerifier | null;
 
   constructor(store: StoreLike, custody: FactorCustody, config: LifecycleConfig) {
     for (const method of ["transact", "eventsTo", "headPosition"] as const) {
@@ -152,6 +270,18 @@ export class LifecycleService {
     if (!config.trustDomain || typeof config.trustDomain !== "string") {
       throw new LifecycleError("the trust domain is required");
     }
+    if (config.presentTense != null) {
+      for (const method of ["mandateValidity", "revocationEffectiveness", "anchoringAssurance"] as const) {
+        if (typeof config.presentTense[method] !== "function") {
+          throw new LifecycleError(`the present-tense composition must provide ${method}`);
+        }
+      }
+    }
+    if (config.reconciliationVerifier != null && typeof config.reconciliationVerifier !== "function") {
+      throw new LifecycleError("the reconciliation verifier must be callable when supplied");
+    }
+    this.presentTense = config.presentTense ?? null;
+    this.reconciliationVerifier = config.reconciliationVerifier ?? null;
     this.store = store;
     this.custody = custody;
     this.domain = config.trustDomain;
@@ -268,6 +398,7 @@ export class LifecycleService {
       approval_identity: null,
       approval_binding_version: null,
       approval_valid_until_ms: null,
+      approval_occurrence_binding: null,
       authorization_identity: null,
       claimant: null,
       cause: null,
@@ -279,6 +410,50 @@ export class LifecycleService {
       expected_position: this.store.headPosition(),
       boundary_time_ms: nowMs,
     };
+  }
+
+  /**
+   * The section 4.7 composition, consumed inside the serialization at every
+   * authority-granting boundary that requires it. P7 implements none of the
+   * underlying verifications: mandate validity belongs to the enforcement
+   * layer, revocation and suspension state to P5, anchoring assurance to
+   * P6. What P7 owns is the coordination, and the coordination is
+   * fail-closed: the determinations are actively consumed at the decision
+   * boundary rather than assumed, and any input absent, erroneous or
+   * negative refuses the boundary.
+   */
+  private consumePresentTense(
+    state: unknown,
+    lineage: string,
+    version: Buffer,
+    transaction: string,
+    nowMs: number,
+  ): string | null {
+    const pt = this.presentTense;
+    if (pt === null) {
+      return (
+        "present-tense authority composition is not configured: mandate validity, " +
+        "revocation effectiveness and anchoring assurance are consumed determinations, " +
+        "never assumptions, and the boundary fails closed without them"
+      );
+    }
+    for (const method of ["mandateValidity", "revocationEffectiveness", "anchoringAssurance"] as const) {
+      const fn = pt[method];
+      if (typeof fn !== "function") {
+        return `the present-tense input ${method} is unavailable: the boundary fails closed`;
+      }
+      let verdict: true | string;
+      try {
+        verdict = fn.call(pt, { state, lineage, version, transaction, nowMs });
+      } catch {
+        return `the present-tense input ${method} errored during evaluation: the boundary fails closed`;
+      }
+      if (verdict !== true) {
+        const detail = typeof verdict === "string" ? verdict : "the determination is negative or unavailable";
+        return `present-tense input ${method}: ${detail}`;
+      }
+    }
+    return null;
   }
 
   private presentTenseState(lin: { state: string; stateEnteredAtMs: number }, nowMs: number): string {
@@ -482,7 +657,7 @@ export class LifecycleService {
     const proofs = this.resolveProofs(fields, args.proofs ?? null, args.sign ?? null);
     const eventBytes = encodeArtifact(LIFECYCLE_EVENT_SCHEMA, fields as never);
 
-    const outcome = this.commit(fields, proofs, args.nowMs, (authState) => {
+    const correctionAuthorize = (authState: import("./lifecyclefold").LifecycleState): string | null => {
       const authRefusal = this.verifyAuthority(eventBytes, proofs);
       if (authRefusal !== null) {
         return authRefusal;
@@ -506,11 +681,17 @@ export class LifecycleService {
         return "version number discontinuity";
       }
       return null;
-    });
-    if (outcome.accepted) {
-      this.custody.retain(versionDigest, opening);
-    }
-    return outcome;
+    };
+    // The custody architecture's ordering contract, enforced: confidential
+    // material persists BEFORE the authority transition that depends on it,
+    // never after. retain() writes through the persistence backend first
+    // and throws on failure, so a failed confidential-store write refuses
+    // the correction here with nothing committed. A factor retained for a
+    // version whose commit then loses a race binds nothing, because no
+    // committed artifact references it: persistence first is mandatory
+    // precisely because that direction is benign.
+    this.custody.retain(versionDigest, opening);
+    return this.commit(fields, proofs, args.nowMs, correctionAuthorize as never);
   }
 
   halt(args: { eventId: string; lineage: string; detail: string; nowMs: number }): TransitionOutcome {
@@ -613,11 +794,16 @@ export class LifecycleService {
     if (args.sign) {
       proofs = args.sign(args.approvalBytes);
     }
+    const occurrenceBinding = (artifact["occurrence_binding"] as string | null) ?? null;
+    if (occurrenceBinding !== null && occurrenceBinding === "") {
+      throw new LifecycleError("an occurrence binding, when present, must be a non-empty identity");
+    }
     const fields = this.baseFields("approval-intake", args.eventId, args.nowMs);
     Object.assign(fields, {
       approval_identity: approvalId,
       approval_binding_version: versionBinding,
       approval_valid_until_ms: artifact["valid_until_ms"],
+      approval_occurrence_binding: occurrenceBinding,
       detail: artifact["approving_authority"],
     });
     return this.commit(fields, proofs, args.nowMs, (state) => {
@@ -641,6 +827,20 @@ export class LifecycleService {
       }
       if ((artifact["valid_until_ms"] as number) <= args.nowMs) {
         return "the approval is already expired at intake";
+      }
+      // The occurrence-binding discipline of section 4.1, validated at
+      // intake so malformed artifacts never enter the evidence chain:
+      // recurring instructions require per-execution approvals binding the
+      // occurrence identity; one-shot lineages have no occurrences.
+      if (lin.recurring && occurrenceBinding === null) {
+        return (
+          "approvals for recurring instructions must bind the occurrence identity: " +
+          "an occurrence identifier alone is never sufficient authority, and an " +
+          "unbound approval establishes nothing"
+        );
+      }
+      if (!lin.recurring && occurrenceBinding !== null) {
+        return "occurrence bindings are meaningless for a one-shot lineage";
       }
       return null;
     });
@@ -688,9 +888,10 @@ export class LifecycleService {
       if (refusal !== null) {
         return refusal;
       }
+      let approval = null;
       if (args.approvalIdentity !== null) {
-        const approval = state.approvals.get(args.approvalIdentity);
-        if (approval === undefined) {
+        approval = state.approvals.get(args.approvalIdentity) ?? null;
+        if (approval === null) {
           return "the approval does not exist";
         }
         if (approval.consumed) {
@@ -702,6 +903,12 @@ export class LifecycleService {
         if (!approval.versionBinding.equals(args.version)) {
           return "the approval binds a different version: approval transplant across versions refuses";
         }
+        if (approval.validUntilMs && args.nowMs > approval.validUntilMs) {
+          // Validity is boundary-dependent, and this boundary is
+          // authorization: the approval must be valid here exactly as at
+          // intake and at claim, per section 4.7.
+          return "the approval's validity window has lapsed at the authorization boundary";
+        }
       }
       const lin = state.lineages.get(args.lineage);
       if (lin === undefined) {
@@ -712,6 +919,21 @@ export class LifecycleService {
           return (
             "recurring instructions conserve per authenticated occurrence: " +
             "the occurrence identity is required and missing"
+          );
+        }
+        // The occurrence identifier alone is never sufficient authority.
+        // The independently established occurrence is the one an
+        // occurrence-bound approval establishes.
+        if (approval === null) {
+          return (
+            "recurring execution requires an occurrence-bound approval: " +
+            "the occurrence identifier alone carries no authority"
+          );
+        }
+        if (approval.occurrenceBinding !== occurrence) {
+          return (
+            "the approval does not bind this occurrence: one occurrence's approval " +
+            "cannot be spent on another or skipped across occurrences"
           );
         }
         const [occState] = occurrenceState(lin, occurrence);
@@ -729,7 +951,9 @@ export class LifecycleService {
           "entitlement can exist for a one-shot lineage"
         );
       }
-      return null;
+      // Every local precondition passed. Now the section 4.7 composition,
+      // actively consumed at this serialized boundary, fail-closed.
+      return this.consumePresentTense(state, args.lineage, args.version, args.transaction, args.nowMs);
     });
   }
 
@@ -791,7 +1015,11 @@ export class LifecycleService {
       } else if (lin.entitlement !== "reserved" || lin.entitlementHolder !== args.transaction) {
         return "the entitlement is not reserved against this attempt";
       }
-      return null;
+      // The claim precondition of section 4.4 is explicit: the boundary
+      // re-verification passes in full INCLUDING the present-tense inputs
+      // of section 4.7. Consumption here is as fail-closed as at
+      // authorization.
+      return this.consumePresentTense(state, attempt.lineage, attempt.version, args.transaction, args.nowMs);
     });
   }
 
@@ -871,24 +1099,32 @@ export class LifecycleService {
     });
   }
 
-  applyExecution(args: { eventId: string; transaction: string; nowMs: number }): TransitionOutcome {
-    return this.consequence("execution-consequence", args.eventId, args.transaction, args.nowMs);
+  applyExecution(args: { eventId: string; transaction: string; reconciliationEvidence: Buffer; nowMs: number }): TransitionOutcome {
+    return this.consequence("execution-consequence", args.eventId, args.transaction, args.reconciliationEvidence, args.nowMs);
   }
 
-  applyNonExecution(args: { eventId: string; transaction: string; nowMs: number }): TransitionOutcome {
-    return this.consequence("non-execution-consequence", args.eventId, args.transaction, args.nowMs);
+  applyNonExecution(args: { eventId: string; transaction: string; reconciliationEvidence: Buffer; nowMs: number }): TransitionOutcome {
+    return this.consequence("non-execution-consequence", args.eventId, args.transaction, args.reconciliationEvidence, args.nowMs);
   }
 
-  applyReversal(args: { eventId: string; transaction: string; nowMs: number }): TransitionOutcome {
-    return this.consequence("reversal-observation", args.eventId, args.transaction, args.nowMs);
+  applyReversal(args: { eventId: string; transaction: string; reconciliationEvidence: Buffer; nowMs: number }): TransitionOutcome {
+    return this.consequence("reversal-observation", args.eventId, args.transaction, args.reconciliationEvidence, args.nowMs);
   }
 
   private consequence(
     transition: string,
     eventId: string,
     transaction: string,
+    reconciliationEvidence: Buffer,
     nowMs: number,
   ): TransitionOutcome {
+    if (!Buffer.isBuffer(reconciliationEvidence) || reconciliationEvidence.length === 0) {
+      throw new LifecycleError(
+        "verified reconciliation evidence is a mandatory prerequisite for settlement-driven " +
+          "entitlement changes: the consequence path consumes the attestation layer's " +
+          "authenticated determinations and implements none of their cryptography",
+      );
+    }
     validateTimeMs(nowMs);
     const fields = this.baseFields(transition, eventId, nowMs);
     const optimistic = foldLifecycleEvents(this.storeEvents());
@@ -907,10 +1143,41 @@ export class LifecycleService {
       Object.assign(fields, { lineage: att.lineage, version: att.version, occurrence_identity: occurrence });
     }
     Object.assign(fields, { transaction });
+    const outcomeKind =
+      transition === "execution-consequence"
+        ? "execution"
+        : transition === "non-execution-consequence"
+          ? "non-execution"
+          : "reversal";
     return this.commit(fields, null, nowMs, (state) => {
       const attempt = state.attempts.get(transaction);
       if (attempt === undefined) {
         return "unknown transaction";
+      }
+      // Verified, transaction-bound reconciliation is the mandatory
+      // prerequisite, consumed inside this serialization before any
+      // entitlement effect is even evaluated. The verifier is the
+      // attestation layer's composition: P7 performs none of its
+      // cryptography and fails closed when the determination is absent,
+      // erroneous or negative. Uncertainty, missing evidence and
+      // conflicting observations preserve execution blocking because no
+      // honest verifier can establish an outcome from them.
+      const verifier = this.reconciliationVerifier;
+      if (verifier === null) {
+        return (
+          "reconciliation verification is not configured: settlement-driven entitlement " +
+          "changes fail closed, and uncertainty never resolves toward execution authority"
+        );
+      }
+      let verdict: true | string;
+      try {
+        verdict = verifier({ transaction, outcome: outcomeKind, evidence: reconciliationEvidence, state });
+      } catch {
+        return "reconciliation verification errored: execution blocking is preserved";
+      }
+      if (verdict !== true) {
+        const detail = typeof verdict === "string" ? verdict : "the reconciliation evidence does not verify";
+        return `reconciliation not established: ${detail}`;
       }
       if (transition === "execution-consequence" || transition === "non-execution-consequence") {
         if (attempt.state !== "claimed") {
@@ -923,7 +1190,16 @@ export class LifecycleService {
         if (lin === undefined) {
           return "unknown lineage";
         }
-        if (lin.recurring) {
+        if (lin.state === "cancelled" || lin.state === "expired") {
+          // Termination ends execution eligibility, never reconciliation
+          // accounting. An attempt claimed before termination remains
+          // awaiting reconciliation, and its verified resolution is
+          // admissible: it completes the dispatch and financial record
+          // while the terminal lifecycle state persists untouched.
+          if (!lin.awaitingReconciliation.includes(transaction)) {
+            return "the attempt is not awaiting reconciliation on this terminated lineage";
+          }
+        } else if (lin.recurring) {
           const held = lin.occurrences.some((entry) => entry[2] === transaction && entry[1] === "blocked");
           if (!held) {
             return "the occurrence entitlement is not blocked against this attempt";
@@ -953,7 +1229,26 @@ export class LifecycleService {
       entitlement: lin.entitlement,
       entitlementHolder: lin.entitlementHolder,
       headVersionNumber: lin.headVersionNumber,
+      awaitingReconciliation: lin.awaitingReconciliation,
     };
+  }
+
+  /**
+   * Recovery consistency between committed versions and mandatory custody
+   * material: every committed version-recording must have its opening
+   * material inside the custody boundary. A deployment verifying recovery
+   * treats any missing entry as a custody-consistency failure, detected
+   * rather than assumed away.
+   */
+  custodyConsistencyReport(): { committedVersions: number; missingCustody: string[]; consistent: boolean } {
+    const state = foldLifecycleEvents(this.storeEvents());
+    const missing: string[] = [];
+    for (const key of [...state.versions.keys()].sort()) {
+      if (!this.custody.hasOpening(Buffer.from(key, "hex"))) {
+        missing.push(key);
+      }
+    }
+    return { committedVersions: state.versions.size, missingCustody: missing, consistent: missing.length === 0 };
   }
 
   evaluateExecutability(

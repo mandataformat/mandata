@@ -81,6 +81,7 @@ class ApprovalFacts:
     version_binding: bytes
     approving_authority: str
     valid_until_ms: int
+    occurrence_binding: str | None
     consumed: bool
     consuming_authorization: str | None
     position: int
@@ -138,6 +139,14 @@ class LineageFacts:
     halt_reason: str | None
     state_entered_at_ms: int
     position: int
+    # Transaction identities claimed and never resolved, preserved through
+    # cancellation and expiry exactly as the contract requires: termination
+    # ends execution eligibility, never reconciliation accounting. A
+    # lineage can be permanently cancelled, ineligible for further
+    # execution, awaiting reconciliation of an earlier attempt and
+    # subsequently associated with authenticated settlement evidence, all
+    # at once, and the four facts never collapse into one another.
+    awaiting_reconciliation: tuple = ()
     # Recurring lineages conserve entitlement per authenticated occurrence,
     # never per lineage: one recurring authorization cannot be spent twice
     # on the same occurrence or skipped across occurrences. The mapping is
@@ -366,6 +375,7 @@ def fold_lifecycle_events(events) -> LifecycleState:
                 version_binding=fields["approval_binding_version"],
                 approving_authority=fields["detail"] or "",
                 valid_until_ms=fields["approval_valid_until_ms"] or 0,
+                occurrence_binding=fields["approval_occurrence_binding"],
                 consumed=False,
                 consuming_authorization=None,
                 position=applied.position,
@@ -413,6 +423,9 @@ def fold_lifecycle_events(events) -> LifecycleState:
             # preserved in full until a reconciliation consequence resolves
             # it. Uncertainty never becomes a dispatch basis.
             lin = lineages[lineage_id]
+            if tx not in lin.awaiting_reconciliation:
+                lin = dataclasses.replace(lin, awaiting_reconciliation=lin.awaiting_reconciliation + (tx,))
+                lineages[lineage_id] = lin
             if lin.entitlement_holder == tx and lin.entitlement == "reserved":
                 lineages[lineage_id] = dataclasses.replace(lin, entitlement="blocked")
             else:
@@ -462,9 +475,30 @@ def fold_lifecycle_events(events) -> LifecycleState:
             _require(tx in attempts, "consequence for unknown transaction")
             att = attempts[tx]
             lin = lineages[lineage_id]
+            # Resolution always completes the dispatch dimension and clears
+            # the awaiting-reconciliation accounting, whatever the lineage's
+            # lifecycle state. Termination never erases financial history.
+            attempts[tx] = dataclasses.replace(att, state="resolved")
+            awaiting = tuple(t for t in lin.awaiting_reconciliation if t != tx)
+            lin = dataclasses.replace(lin, awaiting_reconciliation=awaiting)
+            terminal = lin.state in ("cancelled", "expired")
+            if transition == "reversal-observation":
+                # Reversal: historical consumption is preserved absolutely.
+                # The observation is append-only; no entitlement state moves.
+                lineages[lineage_id] = lin
+                continue
+            if terminal:
+                # A consequence applying to an attempt claimed before
+                # termination resolves dispatch and records the financial
+                # outcome only. Execution eligibility is never revived and
+                # terminal history is never overwritten: a cancelled lineage
+                # whose attempt later proves executed remains cancelled AND
+                # carries the authenticated execution, which is exactly the
+                # discrepancy reconciliation exists to surface.
+                lineages[lineage_id] = lin
+                continue
+            occurrence = fields["occurrence_identity"]
             if transition == "execution-consequence":
-                attempts[tx] = dataclasses.replace(att, state="resolved")
-                occurrence = fields["occurrence_identity"]
                 if lin.recurring and occurrence is not None:
                     # Per-occurrence consumption: the occurrence closes
                     # permanently, the lineage stays active, and every other
@@ -477,19 +511,13 @@ def fold_lifecycle_events(events) -> LifecycleState:
                     lineages[lineage_id] = dataclasses.replace(
                         lin, state=new_state, entitlement="consumed", entitlement_holder=None
                     )
-            elif transition == "non-execution-consequence":
-                attempts[tx] = dataclasses.replace(att, state="resolved")
-                occurrence = fields["occurrence_identity"]
+            else:
                 if lin.recurring and occurrence is not None:
                     lineages[lineage_id] = dataclasses.replace(
                         lin, occurrences=with_occurrence(lin, occurrence, "free", None)
                     )
                 else:
                     lineages[lineage_id] = dataclasses.replace(lin, entitlement="free", entitlement_holder=None)
-            else:
-                # Reversal: historical consumption is preserved absolutely.
-                # The observation is append-only; no entitlement state moves.
-                pass
             continue
 
         raise LifecycleFoldError(f"unknown lifecycle transition {transition!r} in committed history")

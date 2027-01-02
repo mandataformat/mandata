@@ -55,8 +55,28 @@ def sign_as_customer(act_bytes: bytes) -> dict:
     return {"authority": sign_payload(SigningKey(CUSTOMER_SEED), PROFILE_ED25519, "lifecycle-act", "customer-authority", 1, act_bytes)}
 
 
+class _PassingPresentTense:
+    """The campaign's present-tense composition: each worker process wires
+    its own, because the composition is consumed inside the serialized
+    boundary and multi-process conservation is exactly what it must not
+    weaken. The determinations themselves are harness stand-ins; what the
+    campaign proves is that their consumption does not open a race."""
+
+    def mandate_validity(self, *, state, lineage, version, transaction, now_ms):
+        return True
+
+    def revocation_effectiveness(self, *, state, lineage, version, transaction, now_ms):
+        return True
+
+    def anchoring_assurance(self, *, state, lineage, version, transaction, now_ms):
+        return True
+
+
 def make_service(store):
-    return LifecycleService(store, FactorCustody(), trust_domain=DOMAIN, authority_verifier=make_verifier())
+    return LifecycleService(
+        store, FactorCustody(), trust_domain=DOMAIN, authority_verifier=make_verifier(),
+        present_tense=_PassingPresentTense(),
+    )
 
 
 def _content(seed: str) -> bytes:

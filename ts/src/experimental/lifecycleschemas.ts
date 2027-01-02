@@ -52,6 +52,7 @@ export const LIFECYCLE_EVENT_SCHEMA = makeSchema("lifecycle-event", 1, [
   ["approval_identity", "string?"],
   ["approval_binding_version", "bytes?"],
   ["approval_valid_until_ms", "int?"],
+  ["approval_occurrence_binding", "string?"],
   ["authorization_identity", "string?"],
   ["claimant", "string?"],
   ["cause", "string?"],
@@ -70,6 +71,11 @@ export const APPROVAL_ARTIFACT_SCHEMA = makeSchema("approval-artifact", 1, [
   ["version_binding", "bytes"],
   ["approving_authority", "string"],
   ["valid_until_ms", "int"],
+  // The occurrence binding recurring instructions require: per section
+  // 4.1, per-execution approvals bind the occurrence identity, and an
+  // occurrence identifier presented alone is never sufficient authority.
+  // Null for one-shot lineages; required for recurring versions.
+  ["occurrence_binding", "string?"],
 ]);
 
 export const ORIGINATION_MODES = ["authenticated", "legacy"] as const;

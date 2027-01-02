@@ -63,6 +63,15 @@ function makeService(store: SqliteAuthoritativeStore): LifecycleService {
   return new LifecycleService(store, new FactorCustody(), {
     trustDomain: DOMAIN,
     authorityVerifier: verifier,
+    // Each worker process wires its own present-tense composition, exactly
+    // as the Python mirror does: the consumption happens inside the
+    // serialized boundary, and multi-process conservation is precisely
+    // what it must not weaken. The determinations are harness stand-ins.
+    presentTense: {
+      mandateValidity: () => true,
+      revocationEffectiveness: () => true,
+      anchoringAssurance: () => true,
+    },
   });
 }
 

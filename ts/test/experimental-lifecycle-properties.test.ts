@@ -63,6 +63,8 @@ class Harness {
   readonly custody = new FactorCustody();
   readonly customerKey: KeyObject;
   readonly customerVkHex: string;
+  reconKey!: KeyObject;
+  reconciliationVerifier!: (input: { transaction: string; outcome: string; evidence: Buffer; state: unknown }) => true | string;
   clock = NOW;
   counter = 0;
   readonly service: LifecycleService;
@@ -85,9 +87,38 @@ class Harness {
       });
       return decision.valid ? true : `signature invalid: ${decision.reason}`;
     };
+    const reconPair = generateKeyPairSync("ed25519");
+    this.reconKey = reconPair.privateKey;
+    const reconVk = publicKeyHex(reconPair.privateKey);
+    this.reconciliationVerifier = ({ transaction, outcome, evidence }) => {
+      const payload = Buffer.from(`${transaction}:${outcome}`);
+      const decision = verifyPayload(reconVk, evidence, {
+        expectedProfile: PROFILE_ED25519,
+        purpose: "reconciliation-outcome",
+        payloadBytes: payload,
+        expectedSigner: "reconciliation-authority",
+      });
+      return decision.valid ? true : `evidence invalid: ${decision.reason}`;
+    };
     this.service = new LifecycleService(this.store, this.custody, {
       trustDomain: DOMAIN,
       authorityVerifier: verifier,
+      presentTense: {
+        mandateValidity: () => true,
+        revocationEffectiveness: () => true,
+        anchoringAssurance: () => true,
+      },
+      reconciliationVerifier: this.reconciliationVerifier,
+    });
+  }
+
+  reconciliation(transaction: string, outcome: string): Buffer {
+    return signPayload(this.reconKey, {
+      profile: PROFILE_ED25519,
+      purpose: "reconciliation-outcome",
+      signer: "reconciliation-authority",
+      keyVersion: 1,
+      payloadBytes: Buffer.from(`${transaction}:${outcome}`),
     });
   }
 
@@ -124,6 +155,7 @@ class Harness {
       version_binding: version,
       approving_authority: "customer-authority",
       valid_until_ms: NOW + 10 ** 9,
+      occurrence_binding: null,
     } as never);
   }
 }
@@ -205,9 +237,9 @@ function driveCampaign(seed: number, steps = 120): Harness {
       } else if (choice === 2) {
         h.service.claim({ eventId: h.eid("claim"), transaction: tx, claimant: `d${rng.randint(1, 3)}`, nowMs: h.clock });
       } else if (choice === 3) {
-        h.service.applyExecution({ eventId: h.eid("exec"), transaction: tx, nowMs: h.clock });
+        h.service.applyExecution({ eventId: h.eid("exec"), transaction: tx, reconciliationEvidence: h.reconciliation(tx, "execution"), nowMs: h.clock });
       } else if (choice === 4) {
-        h.service.applyNonExecution({ eventId: h.eid("ne"), transaction: tx, nowMs: h.clock });
+        h.service.applyNonExecution({ eventId: h.eid("ne"), transaction: tx, reconciliationEvidence: h.reconciliation(tx, "non-execution"), nowMs: h.clock });
       } else if (choice === 5) {
         h.service.recordObservation({
           eventId: h.eid("obs"),
@@ -226,7 +258,7 @@ function driveCampaign(seed: number, steps = 120): Harness {
       } else if (choice === 7) {
         h.service.halt({ eventId: h.eid("halt"), lineage: "lineage-1", detail: "random halt", nowMs: h.clock });
       } else if (choice === 8) {
-        h.service.applyReversal({ eventId: h.eid("rev"), transaction: tx, nowMs: h.clock });
+        h.service.applyReversal({ eventId: h.eid("rev"), transaction: tx, reconciliationEvidence: h.reconciliation(tx, "reversal"), nowMs: h.clock });
       } else {
         h.service.expire({ eventId: h.eid("exp"), lineage: "lineage-1", nowMs: h.clock });
       }

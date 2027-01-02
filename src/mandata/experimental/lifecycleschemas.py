@@ -92,6 +92,7 @@ LIFECYCLE_EVENT_SCHEMA = ArtifactSchema(
         ("approval_identity", "string?"),
         ("approval_binding_version", "bytes?"),
         ("approval_valid_until_ms", "int?"),
+        ("approval_occurrence_binding", "string?"),
         ("authorization_identity", "string?"),
         ("claimant", "string?"),
         # Transition detail: void causes, halt reasons, settlement
@@ -127,6 +128,13 @@ APPROVAL_ARTIFACT_SCHEMA = ArtifactSchema(
         ("version_binding", "bytes"),
         ("approving_authority", "string"),
         ("valid_until_ms", "int"),
+        # The occurrence binding recurring instructions require: per
+        # section 4.1, per-execution approvals bind the occurrence identity,
+        # and an occurrence identifier presented alone is never sufficient
+        # authority. Null for one-shot lineages, where occurrence identity
+        # is meaningless; required for recurring versions, where the binding
+        # is the independent establishment of the occurrence.
+        ("occurrence_binding", "string?"),
     ),
 )
 
