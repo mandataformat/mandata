@@ -33,6 +33,12 @@ EVENTS = [Ev(d) for d in VECTORS["events"]]
 DOMAIN = VECTORS["trust_domain"]
 
 
+def test_genesis_predecessor_pinned_exactly():
+    """Acceptance clarification: the exact 32-byte zero representation is
+    pinned in the shared vectors, so neither language may drift."""
+    assert VECTORS["genesis_predecessor_hex"] == "00" * 32
+
+
 def test_format_and_identity():
     assert VECTORS["format"] == "experimental-trustchain-vectors-v1"
     assert sequence_identity_for(DOMAIN, EVENTS[0].event_bytes).hex() == VECTORS["sequence_identity_hex"]

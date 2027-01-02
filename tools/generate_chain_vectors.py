@@ -68,6 +68,7 @@ def main():
 
     doc = {
         "format": "experimental-trustchain-vectors-v1",
+        "genesis_predecessor_hex": bytes(32).hex(),
         "trust_domain": DOMAIN,
         "sequence_identity_hex": seq_id.hex(),
         "events": [

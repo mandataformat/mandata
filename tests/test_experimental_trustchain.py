@@ -148,6 +148,17 @@ class TestSequenceIdentity:
         id2 = sequence_identity_for(DOMAIN, first)
         assert id1 == id2 and len(id1) == 32
 
+    def test_identical_genesis_replay_derives_the_same_identity(self):
+        """Acceptance clarification: an identical genesis replay must NOT
+        establish a new sequence identity. Deterministic derivation makes
+        replay produce the SAME identity, so the replayed sequence remains
+        bound to the original's checkpoint continuity requirements and
+        cannot masquerade as a fresh instantiation. Legitimate re-bootstrap
+        requires a distinct, independently authorized genesis."""
+        first = make_store_with_events(1).events_to()[0].event_bytes
+        replayed = bytes(first)  # byte-identical replay
+        assert sequence_identity_for(DOMAIN, first) == sequence_identity_for(DOMAIN, replayed)
+
     def test_rebootstrap_produces_different_identity(self):
         first = make_store_with_events(1).events_to()[0].event_bytes
         other = first + b"-different-genesis"

@@ -39,6 +39,7 @@
     }
   ],
   "format": "experimental-trustchain-vectors-v1",
+  "genesis_predecessor_hex": "0000000000000000000000000000000000000000000000000000000000000000",
   "links": [
     {
       "link_hash_hex": "bfa3666cc4f476d380a5d9f11893317ff590a6737338145b3fe1dfae7ef3243b",

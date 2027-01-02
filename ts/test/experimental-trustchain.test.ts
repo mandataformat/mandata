@@ -138,6 +138,15 @@ describe("sequence identity", () => {
     assert.equal(id1.length, 32);
   });
 
+  test("identical genesis replay derives the same identity", () => {
+    // Acceptance clarification: identical replay produces the SAME
+    // identity, never a new one, so replay cannot escape the original
+    // sequence's checkpoint continuity requirements.
+    const first = makeStoreWithEvents(1).eventsTo()[0].eventBytes;
+    const replayed = Buffer.from(first);
+    assert.ok(sequenceIdentityFor(DOMAIN, first).equals(sequenceIdentityFor(DOMAIN, replayed)));
+  });
+
   test("rebootstrap produces different identity", () => {
     const first = makeStoreWithEvents(1).eventsTo()[0].eventBytes;
     const other = Buffer.concat([first, Buffer.from("-different-genesis")]);

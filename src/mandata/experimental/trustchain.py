@@ -165,7 +165,15 @@ def sequence_identity_for(trust_domain: str, genesis_event_bytes: bytes) -> byte
     legitimate recovery or adversarial reset) produces a different identity
     and no commitment can migrate across instantiations. Derivation is
     deterministic and content-bound: deployments do not choose identities,
-    because a chosen identity could be chosen to collide."""
+    because a chosen identity could be chosen to collide.
+
+    The replay property is deliberate and load-bearing: an identical genesis
+    replayed in the same domain derives the SAME identity, never a new one,
+    so a replay cannot masquerade as a fresh sequence escaping the original's
+    checkpoint continuity requirements. Legitimate re-bootstrap therefore
+    REQUIRES a distinct, independently authorized genesis: distinct content
+    is what makes the new sequence distinguishable, and independent
+    authorization is what makes it legitimate."""
     if not isinstance(trust_domain, str) or not trust_domain:
         raise ChainError("trust domain must be a non-empty string")
     if not isinstance(genesis_event_bytes, bytes) or not genesis_event_bytes:

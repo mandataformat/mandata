@@ -39,6 +39,10 @@ const EVENTS: VectorEvent[] = VECTORS.events.map(
   }),
 );
 
+test("genesis predecessor pinned exactly in the shared vectors", () => {
+  assert.equal(VECTORS.genesis_predecessor_hex, "00".repeat(32));
+});
+
 test("format and sequence identity regenerate byte-identically", () => {
   assert.equal(VECTORS.format, "experimental-trustchain-vectors-v1");
   assert.equal(sequenceIdentityFor(DOMAIN, EVENTS[0].eventBytes).toString("hex"), VECTORS.sequence_identity_hex);
