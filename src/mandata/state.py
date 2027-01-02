@@ -350,6 +350,8 @@ class SQLiteStore:
             self._conn.execute("ALTER TABLE evidence ADD COLUMN artifact_digest TEXT")
         if "destination_commitment" not in ecols:  # migrate a store predating destination binding
             self._conn.execute("ALTER TABLE evidence ADD COLUMN destination_commitment TEXT")
+        if "anchor_digest" not in ecols:  # migrate a store predating P6 trust anchoring
+            self._conn.execute("ALTER TABLE evidence ADD COLUMN anchor_digest TEXT")
         self._lock = threading.RLock()
         self._depth = 0
 
@@ -497,8 +499,8 @@ class SQLiteStore:
                 "INSERT INTO evidence (event, tx_id, mandate_id, agent, payee, "
                 "amount, currency, allowed, check_id, status, ts, prev_hash, "
                 "hash, detail, reference, signature, clamped, requested_amount, "
-                "effective_cap, artifact_digest, destination_commitment) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "effective_cap, artifact_digest, destination_commitment, anchor_digest) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     record.event,
                     record.tx_id,
@@ -521,6 +523,7 @@ class SQLiteStore:
                     record.effective_cap,
                     record.artifact_digest or "",
                     record.destination_commitment or "",
+                    record.anchor_digest or "",
                 ),
             )
 
@@ -533,7 +536,7 @@ class SQLiteStore:
                 "SELECT event, tx_id, mandate_id, agent, payee, amount, currency, "
                 "allowed, check_id, status, ts, prev_hash, detail, reference, signature, "
                 "clamped, requested_amount, effective_cap, artifact_digest, "
-                "destination_commitment FROM evidence ORDER BY seq"
+                "destination_commitment, anchor_digest FROM evidence ORDER BY seq"
             ).fetchall()
         return [
             EvidenceRecord(
@@ -557,6 +560,7 @@ class SQLiteStore:
                 effective_cap=r[17],
                 artifact_digest=r[18] or "",
                 destination_commitment=r[19] or "",
+                anchor_digest=r[20] or "",
             )
             for r in rows
         ]

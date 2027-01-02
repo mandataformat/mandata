@@ -49,6 +49,9 @@ export const EVENTS = [
   "REVALIDATED",
   "REFUND",
   "DISPUTE",
+  // P6 draft: trust-sequence anchor records. Additive: never appears in
+  // disabled-experimental operation; no v0.6.0 semantics change.
+  "TRUST-ANCHOR",
 ] as const;
 
 export function isFiniteNumber(x: unknown): x is number {
@@ -394,6 +397,7 @@ export interface EvidenceRecordInit {
   effectiveCap?: number | null;
   artifactDigest?: string;
   destinationCommitment?: string;
+  anchorDigest?: string;
 }
 
 /**
@@ -430,6 +434,7 @@ export class EvidenceRecord {
   artifactDigest: string;
   /** Keyed commitment to the destination identity; never raw values ("" absent). */
   destinationCommitment: string;
+  anchorDigest: string;
 
   constructor(init: EvidenceRecordInit) {
     this.mandateId = init.mandateId;
@@ -452,9 +457,11 @@ export class EvidenceRecord {
     this.effectiveCap = init.effectiveCap ?? null;
     this.artifactDigest = init.artifactDigest ?? "";
     this.destinationCommitment = init.destinationCommitment ?? "";
+    this.anchorDigest = init.anchorDigest ?? "";
     for (const [name, value] of [
       ["artifact_digest", this.artifactDigest],
       ["destination_commitment", this.destinationCommitment],
+      ["anchor_digest", this.anchorDigest],
     ] as const) {
       if (value && (value.length !== 64 || !/^[0-9a-f]+$/.test(value))) {
         throw new ValueError(`${name} must be a lowercase hex SHA-256 digest`);
@@ -474,6 +481,16 @@ export class EvidenceRecord {
     }
     if (this.artifactDigest && this.destinationCommitment) {
       throw new ValueError("a record cannot carry both artifact and destination digests");
+    }
+    // P6: the anchor reference is the whole content of its record type.
+    if (this.anchorDigest && this.event !== "TRUST-ANCHOR") {
+      throw new ValueError("anchor_digest is only valid on TRUST-ANCHOR records");
+    }
+    if (this.event === "TRUST-ANCHOR" && !this.anchorDigest) {
+      throw new ValueError("a TRUST-ANCHOR record without its anchor reference is meaningless");
+    }
+    if (this.anchorDigest && (this.artifactDigest || this.destinationCommitment)) {
+      throw new ValueError("a record cannot carry both anchor and other digests");
     }
   }
 
@@ -528,6 +545,9 @@ export class EvidenceRecord {
     }
     if (this.destinationCommitment) {
       fields.push("MMF-DEST-COMMIT-v1", this.destinationCommitment);
+    }
+    if (this.anchorDigest) {
+      fields.push("MMF-TRUST-ANCHOR-v1", this.anchorDigest);
     }
     fields.push(this.prevHash);
     return lpFields(...fields);

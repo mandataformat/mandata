@@ -184,6 +184,7 @@ const EVIDENCE_REGISTRY: Record<string, string> = {
   effectiveCap: "signed",
   artifactDigest: "signed",
   destinationCommitment: "signed",
+    anchorDigest: "signed", // P6: hashed into the record like the other digests
   detail: "advisory",
   signature: "self",
 };

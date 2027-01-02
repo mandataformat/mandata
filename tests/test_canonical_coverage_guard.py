@@ -197,6 +197,7 @@ class TestEvidenceCoverage:
         "effective_cap": "signed",
         "artifact_digest": "signed",
         "destination_commitment": "signed",
+        "anchor_digest": "signed",  # P6: hashed into the record like the other digests
         "detail": "advisory",   # implementation-specific prose, deliberately unsigned
         "signature": "self",    # a signature cannot cover itself
     }
