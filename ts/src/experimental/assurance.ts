@@ -139,17 +139,27 @@ export function evaluateWitnesses(
   const valid: string[] = [];
   const invalid: string[] = [];
   const unknown: string[] = [];
+  // Quorum counts distinct cryptographic authorities, not distinct
+  // identifiers: construction enforces key uniqueness, and this is defence
+  // in depth for policy objects assembled outside this implementation.
+  const countedKeys = new Set<string>();
   for (const [identity, signature] of Object.entries(cosignatures)) {
     const key = policy.verifyKey(identity);
     if (key === null) {
       unknown.push(identity);
       continue;
     }
-    if (verifyHex(key.toString("hex"), witnessPreimage(identity, commitment), signature.toString("hex"))) {
-      valid.push(identity);
-    } else {
+    if (!verifyHex(key.toString("hex"), witnessPreimage(identity, commitment), signature.toString("hex"))) {
       invalid.push(identity);
+      continue;
     }
+    const keyHex = key.toString("hex");
+    if (countedKeys.has(keyHex)) {
+      invalid.push(identity);
+      continue;
+    }
+    countedKeys.add(keyHex);
+    valid.push(identity);
   }
   valid.sort();
   invalid.sort();

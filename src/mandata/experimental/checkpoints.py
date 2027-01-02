@@ -4,7 +4,8 @@ Regression protection may never depend exclusively on records inside the
 backing store under evaluation, because under the threat model that store
 is adversary-controlled. This module is the verifier-side independent
 retention: validated commitments accumulate here, advancement is
-monotonic and extension-verified, acceptance is never destructive, and the
+monotonic and extension-verified, acceptance is never destructive, only accepted
+checkpoints ever establish the authoritative comparison point, and the
 absence of reference material is reported as absence, never as consistency.
 
 Trusted configuration identifies the expected sequence identity for each
@@ -83,7 +84,11 @@ class CheckpointStore:
             copied[domain] = bytes(identity)
         self._expected = copied
         self._lock = threading.Lock()
-        # sequence identity hex -> {"max_position": int, "retained": [RetainedCheckpoint]}
+        # sequence identity hex -> {"max_position": int, "accepted": [...], "discrepancies": [...]}
+        # The separation is load-bearing: only ACCEPTED checkpoints may
+        # establish the authoritative comparison point. Discrepancy evidence
+        # is preserved forever but never verifies anything, because evidence
+        # of inconsistency must not itself become a reference for consistency.
         self._by_sequence: dict[str, dict] = {}
         # domains of explicitly authorized sequences beyond the initial configuration
         self._authorized: dict[str, bytes] = {}
@@ -129,25 +134,30 @@ class CheckpointStore:
                     "deployment authorization decision, never silent continuity",
                     False,
                 )
-            state = self._by_sequence.setdefault(key, {"max_position": 0, "retained": []})
-            retained = state["retained"]
+            state = self._by_sequence.setdefault(key, {"max_position": 0, "accepted": [], "discrepancies": []})
+            accepted = state["accepted"]
             entry = RetainedCheckpoint(commitment=commitment, provenance=provenance, recorded_at_ms=recorded_at_ms)
             if state["max_position"] == 0:
-                retained.append(entry)
+                accepted.append(entry)
                 state["max_position"] = commitment.position
                 return RecordOutcome(CONSISTENT, "first checkpoint for the sequence", True)
-            # Compare against the maximum-position retained commitment.
-            current = max(retained, key=lambda r: r.commitment.position)
+            # Compare against the maximum-position ACCEPTED commitment. Only
+            # accepted checkpoints may establish the comparison point: a
+            # divergent or regressive presentation is evidence of inconsistency,
+            # and treating it as a reference would let unverified material
+            # define what consistency means for everything after it.
+            current = max(accepted, key=lambda r: r.commitment.position)
             comparison = compare_commitments(current.commitment, commitment, events)
             if comparison.outcome == CONSISTENT:
-                retained.append(entry)
+                accepted.append(entry)
                 state["max_position"] = max(state["max_position"], commitment.position)
                 return RecordOutcome(CONSISTENT, comparison.detail, True)
-            # Divergent and regressive evidence is preserved, never advancing:
-            # the evidence value of anchoring lies in accumulation, and a
-            # store that forgets old inconsistencies forgives them.
+            # Divergent and regressive evidence is preserved separately, never
+            # advancing and never entering the comparison path: the evidence
+            # value of anchoring lies in accumulation, and a store that forgets
+            # old inconsistencies forgives them.
             if comparison.outcome in (DIVERGENT, REGRESSIVE):
-                retained.append(entry)
+                state["discrepancies"].append(entry)
                 return RecordOutcome(comparison.outcome, comparison.detail, False)
             return RecordOutcome(comparison.outcome, comparison.detail, False)
 
@@ -161,10 +171,24 @@ class CheckpointStore:
             return 0 if state is None else state["max_position"]
 
     def retained(self, sequence_identity: bytes) -> tuple:
-        """All retained checkpoints for a sequence, in retention order.
-        Non-destructive acceptance means this accumulation IS the evidence."""
+        """All ACCEPTED checkpoints for a sequence, in retention order. These
+        are the only entries verification may consume: discrepancy evidence is
+        preserved but never establishes anything, and it is available through
+        discrepancies() for dispute evaluation rather than mixed into the
+        verification surface where it could be mistaken for a reference."""
         if not isinstance(sequence_identity, bytes) or len(sequence_identity) != 32:
             raise CheckpointError("sequence identities must be 32-byte digests")
         with self._lock:
             state = self._by_sequence.get(sequence_identity.hex())
-            return () if state is None else tuple(state["retained"])
+            return () if state is None else tuple(state["accepted"])
+
+    def discrepancies(self, sequence_identity: bytes) -> tuple:
+        """Retained divergent and regressive presentations, in retention
+        order. Dispute evidence, never verification input: the accumulation
+        proves inconsistency was observed and when, with provenance, without
+        any of it becoming a consistency reference."""
+        if not isinstance(sequence_identity, bytes) or len(sequence_identity) != 32:
+            raise CheckpointError("sequence identities must be 32-byte digests")
+        with self._lock:
+            state = self._by_sequence.get(sequence_identity.hex())
+            return () if state is None else tuple(state["discrepancies"])

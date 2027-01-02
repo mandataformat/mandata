@@ -35,6 +35,9 @@ export class TrustedCadencePolicy {
     }
     this.maxEvents = maxUnanchoredEvents;
     this.maxMs = maxUnanchoredMs;
+    // Mechanical immutability, not naming convention: the object itself
+    // refuses every subsequent write.
+    Object.freeze(this);
   }
 
   get maxUnanchoredEvents(): number {
@@ -53,6 +56,7 @@ export class TrustedWitnessPolicy {
 
   constructor(witnesses: Readonly<Record<string, Buffer>>, requiredCount: number, independenceAssumptions: readonly string[]) {
     const entries = Object.entries(witnesses ?? {});
+    const keyOwners = new Map<string, string>();
     for (const [identity, key] of entries) {
       if (typeof identity !== "string" || identity.length === 0) {
         throw new PolicyError("witness identities must be non-empty strings");
@@ -60,6 +64,18 @@ export class TrustedWitnessPolicy {
       if (!Buffer.isBuffer(key) || key.length !== 32) {
         throw new PolicyError("witness verify keys must be 32-byte ed25519 keys");
       }
+      const keyHex = key.toString("hex");
+      const existing = keyOwners.get(keyHex);
+      if (existing !== undefined) {
+        throw new PolicyError(
+          `witness identities '${existing}' and '${identity}' share one verify key: ` +
+            "distinct identifiers over one key are one cryptographic authority wearing two " +
+            "names, and counting them toward quorum separately would manufacture independence " +
+            "that does not exist. Organisational independence beyond key separation remains a " +
+            "documented deployment assumption; key separation is enforced here, mechanically",
+        );
+      }
+      keyOwners.set(keyHex, identity);
       // Copies at construction: caller buffers are shared storage, and
       // trusted configuration never shares storage with callers.
       this.witnesses.set(identity, Buffer.from(key));
@@ -91,6 +107,8 @@ export class TrustedWitnessPolicy {
     }
     this.quorum = requiredCount;
     this.assumptions = assumptions;
+    Object.freeze(this);
+    Object.freeze(this.assumptions);
   }
 
   verifyKey(witnessIdentity: string): Buffer | null {

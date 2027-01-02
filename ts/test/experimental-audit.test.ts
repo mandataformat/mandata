@@ -23,7 +23,8 @@ import {
   makeGenesisConfiguration,
 } from "../src/experimental/registry";
 import { applyAct, encodeAct } from "../src/experimental/revocation";
-import { PROFILE_ED25519, signPayload } from "../src/experimental/signatures";
+import { TrustedRoleProfilePolicy } from "../src/experimental/rolepolicy";
+import { PROFILE_ED25519, PROFILE_HYBRID, signPayload } from "../src/experimental/signatures";
 import { privateKeyFromSeedHex, publicKeyHex } from "../src/ed25519";
 import { AuthoritativeStore } from "../src/experimental/store";
 import { chainHead, sequenceIdentityFor } from "../src/experimental/trustchain";
@@ -293,5 +294,56 @@ describe("sequence integrity", () => {
     const report = auditEvents(truncated, world, checkpoints);
     assert.equal(report.sequenceIntegrity.outcome, INCOMPLETE);
     assert.ok(report.sequenceIntegrity.detail.includes("beyond the presented sequence"));
+  });
+});
+
+describe("historical policy time binding", () => {
+  test("no retroactive tightening", () => {
+    // a classically-signed registration valid under the lenient policy in
+    // force reconstructs as verified; the identical evidence refutes under
+    // a strict hybrid-required policy. The verdict tracks the policy in
+    // force at the position, never the evidence alone.
+    const world = new World();
+    world.buildFull();
+    const events = eventsOf(world);
+    const accurate = auditEvents(events, world, freshCheckpoints(world));
+    assert.equal(accurate.overall, VERIFIED, accurate.detail);
+    const strict = new TrustedRoleProfilePolicy({ registrar: PROFILE_HYBRID });
+    const counterfactual = auditSequence(
+      events,
+      DOMAIN,
+      () => strict,
+      () => world.genesisConfig(),
+      freshCheckpoints(world),
+    );
+    assert.equal(counterfactual.overall, REFUTED);
+    const details = counterfactual.events.flatMap((ea) => ea.determinations.map((d) => d.detail));
+    assert.ok(
+      details.some((d) => d.includes("registrar_profile_policy_violation")),
+      counterfactual.detail,
+    );
+  });
+
+  test("no retroactive loosening", () => {
+    // an event violating the strict policy in force at its position is
+    // never laundered by a lenient policy arriving later: direction two of
+    // the same invariant.
+    const world = new World();
+    world.buildFull();
+    const events = eventsOf(world);
+    const strict = new TrustedRoleProfilePolicy({ registrar: PROFILE_HYBRID });
+    const strictThroughout = auditSequence(
+        events,
+        DOMAIN,
+        () => strict,
+        () => world.genesisConfig(),
+        freshCheckpoints(world),
+      );
+      assert.equal(strictThroughout.overall, REFUTED);
+      // lenient throughout: the identical classical signatures verify, so
+      // the refutation above is attributable to the policy in force, not to
+      // any defect in the evidence itself
+    const lenient = auditEvents(events, world, freshCheckpoints(world));
+    assert.equal(lenient.overall, VERIFIED, lenient.detail);
   });
 });

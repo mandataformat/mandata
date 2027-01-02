@@ -152,7 +152,9 @@ describe("checkpoint store", () => {
     assert.equal(outcome.outcome, REGRESSIVE);
     assert.equal(outcome.accepted, false);
     assert.equal(store.maxPosition(seq), 4);
-    assert.equal(store.retained(seq).length, 2);
+    // discrepancy evidence is preserved separately, never as accepted reference
+    assert.equal(store.retained(seq).length, 1);
+    assert.equal(store.discrepancies(seq).length, 1);
   });
 
   test("divergence preserved as evidence", () => {
@@ -161,7 +163,9 @@ describe("checkpoint store", () => {
     const forged = makeEvents(4, Buffer.from("forge-"));
     const outcome = store.record(commitmentFor(forged, 2, DOMAIN, seq), "suspicious", 1_700_000_000_002, forged);
     assert.equal(outcome.outcome, DIVERGENT);
-    assert.equal(store.retained(seq).length, 2);
+    assert.equal(store.retained(seq).length, 1);
+    assert.equal(store.discrepancies(seq).length, 1);
+    assert.equal(store.discrepancies(seq)[0].provenance, "suspicious");
   });
 
   test("unexpected sequence refuses silent continuity, authorization explicit", () => {
@@ -207,5 +211,39 @@ describe("checkpoint store", () => {
     const c = commitmentFor(events, 1);
     assert.throws(() => store.record(c, "", 1_700_000_000_001, events), CheckpointError);
     assert.throws(() => store.record(c, "p", -1, events), CheckpointError);
+  });
+});
+
+describe("accepted-only comparison point", () => {
+  test("divergent high position never becomes reference", () => {
+    const events = makeEvents(7);
+    const store = new CheckpointStore({});
+    const seq = sequenceIdentityFor(DOMAIN, events[0].eventBytes);
+    store.authorizeSequence(DOMAIN, seq);
+    store.record(commitmentFor(events, 3), "medium-a", 1700000000001, events);
+    const forged = events.map((e) =>
+      e.position === 2 ? { ...e, eventBytes: Buffer.concat([e.eventBytes, Buffer.from("x")]) } : e,
+    );
+    const outcome = store.record(commitmentFor(forged, 5), "medium-evil", 1700000000002, forged);
+    assert.equal(outcome.outcome, DIVERGENT);
+    const genuine = store.record(commitmentFor(events, 6), "medium-a", 1700000000003, events);
+    assert.equal(genuine.outcome, CONSISTENT);
+    assert.equal(genuine.accepted, true);
+    assert.equal(store.maxPosition(seq), 6);
+    assert.equal(store.retained(seq).filter((r) => r.commitment.position === 5).length, 0);
+    assert.equal(store.discrepancies(seq).length, 1);
+  });
+
+  test("discrepancy never shadows acceptance", () => {
+    const events = makeEvents(7);
+    const store = new CheckpointStore({});
+    const seq = sequenceIdentityFor(DOMAIN, events[0].eventBytes);
+    store.authorizeSequence(DOMAIN, seq);
+    store.record(commitmentFor(events, 4), "medium-a", 1700000000001, events);
+    const regressive = store.record(commitmentFor(events, 2), "medium-stale", 1700000000002, events);
+    assert.equal(regressive.outcome, REGRESSIVE);
+    assert.equal(store.maxPosition(seq), 4);
+    assert.ok(store.retained(seq).every((r) => r.commitment.position <= 4));
+    assert.equal(store.discrepancies(seq).length, 1);
   });
 });

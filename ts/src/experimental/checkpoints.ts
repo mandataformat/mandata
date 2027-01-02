@@ -43,7 +43,11 @@ export interface RetainedCheckpoint {
 
 interface SequenceState {
   maxPosition: number;
-  retained: RetainedCheckpoint[];
+  // The separation is load-bearing: only ACCEPTED checkpoints may establish
+  // the authoritative comparison point. Discrepancy evidence is preserved
+  // forever but never verifies anything.
+  accepted: RetainedCheckpoint[];
+  discrepancies: RetainedCheckpoint[];
 }
 
 function copyCommitment(c: Commitment): Commitment {
@@ -117,26 +121,30 @@ export class CheckpointStore {
     }
     let state = this.bySequence.get(key);
     if (state === undefined) {
-      state = { maxPosition: 0, retained: [] };
+      state = { maxPosition: 0, accepted: [], discrepancies: [] };
       this.bySequence.set(key, state);
     }
     const entry: RetainedCheckpoint = { commitment: copyCommitment(commitment), provenance, recordedAtMs };
     if (state.maxPosition === 0) {
-      state.retained.push(entry);
+      state.accepted.push(entry);
       state.maxPosition = commitment.position;
       return { outcome: CONSISTENT, detail: "first checkpoint for the sequence", accepted: true };
     }
-    const current = state.retained.reduce((a, b) => (a.commitment.position >= b.commitment.position ? a : b));
+    // Compare against the maximum-position ACCEPTED commitment only: a
+    // divergent or regressive presentation is evidence of inconsistency, and
+    // treating it as a reference would let unverified material define what
+    // consistency means for everything after it.
+    const current = state.accepted.reduce((a, b) => (a.commitment.position >= b.commitment.position ? a : b));
     const comparison = compareCommitments(current.commitment, commitment, events);
     if (comparison.outcome === CONSISTENT) {
-      state.retained.push(entry);
+      state.accepted.push(entry);
       if (commitment.position > state.maxPosition) {
         state.maxPosition = commitment.position;
       }
       return { outcome: CONSISTENT, detail: comparison.detail, accepted: true };
     }
     if (comparison.outcome === DIVERGENT || comparison.outcome === REGRESSIVE) {
-      state.retained.push(entry);
+      state.discrepancies.push(entry);
       return { outcome: comparison.outcome, detail: comparison.detail, accepted: false };
     }
     return { outcome: comparison.outcome, detail: comparison.detail, accepted: false };
@@ -155,8 +163,24 @@ export class CheckpointStore {
     }
     const state = this.bySequence.get(sequenceIdentity.toString("hex"));
     if (state === undefined) return [];
-    // Copies out as well as in: retention shares nothing mutable.
-    return state.retained.map((r) => ({
+    // Accepted checkpoints only: discrepancy evidence never enters the
+    // verification surface. Copies out as well as in.
+    return state.accepted.map((r) => ({
+      commitment: copyCommitment(r.commitment),
+      provenance: r.provenance,
+      recordedAtMs: r.recordedAtMs,
+    }));
+  }
+
+  /** Retained divergent and regressive presentations: dispute evidence,
+   * never verification input. */
+  discrepancies(sequenceIdentity: Buffer): readonly RetainedCheckpoint[] {
+    if (!Buffer.isBuffer(sequenceIdentity) || sequenceIdentity.length !== 32) {
+      throw new CheckpointError("sequence identities must be 32-byte digests");
+    }
+    const state = this.bySequence.get(sequenceIdentity.toString("hex"));
+    if (state === undefined) return [];
+    return state.discrepancies.map((r) => ({
       commitment: copyCommitment(r.commitment),
       provenance: r.provenance,
       recordedAtMs: r.recordedAtMs,

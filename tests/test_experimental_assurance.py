@@ -200,3 +200,40 @@ class TestAssuranceEvaluation:
         assert exact.sufficient
         behind = evaluate_assurance(4, 1700000000000, 5, 1700000000000, policy, True, True)
         assert not behind.freshness and not behind.sufficient
+
+
+class TestPolicyImmutabilityAndKeySeparation:
+    def test_cadence_policy_mechanically_immutable(self):
+        from mandata.experimental.anchorpolicy import PolicyError
+
+        policy = TrustedCadencePolicy(3, 60000)
+        with pytest.raises(PolicyError, match="immutable"):
+            policy._max_unanchored_events = 999
+        with pytest.raises(PolicyError, match="immutable"):
+            policy.new_field = "injected"
+        assert policy.max_unanchored_events == 3
+
+    def test_witness_policy_mechanically_immutable(self):
+        from mandata.experimental.anchorpolicy import PolicyError
+
+        key = bytes(SigningKey(bytes([91] * 32)).verify_key)
+        policy = TrustedWitnessPolicy({"w1": key}, 1, ["independent operators"])
+        with pytest.raises(PolicyError, match="immutable"):
+            policy._required_count = 0
+        assert policy.required_count == 1
+
+    def test_shared_verify_key_refused_at_construction(self):
+        """Two identities over one key are one authority wearing two names:
+        construction refuses mechanically rather than miscounting quorum."""
+        from mandata.experimental.anchorpolicy import PolicyError
+
+        key = bytes(SigningKey(bytes([92] * 32)).verify_key)
+        with pytest.raises(PolicyError, match="one cryptographic authority"):
+            TrustedWitnessPolicy({"w1": key, "w2": key}, 2, ["independent"])
+
+    def test_distinct_keys_same_quorum_valid(self):
+        key1 = bytes(SigningKey(bytes([93] * 32)).verify_key)
+        key2 = bytes(SigningKey(bytes([94] * 32)).verify_key)
+        policy = TrustedWitnessPolicy({"w1": key1, "w2": key2}, 2, ["independent operators"])
+        assert policy.witness_count == 2
+        assert policy.required_count == 2

@@ -69,7 +69,7 @@ class TestOutageComposition:
         bind_checkpoints(w.store, w.checkpoints)
         result = service.anchor_now(w.store.events_to(), 1, BASE + 5000)
         assert result.outcome == "anchored"
-        evaluation = service.evaluate_for_decision(1, BASE + 5000)
+        evaluation = service.evaluate_for_decision(w.store.events_to()[:1], BASE + 5000)
         assert evaluation.sufficient, evaluation.detail
 
     def test_mutation_never_depends_on_medium(self):
@@ -92,7 +92,7 @@ class TestOutageComposition:
         bind_checkpoints(w.store, w.checkpoints)
         service.anchor_now(w.store.events_to(), 1, BASE + 5000)
         w.medium.set_available(False)
-        evaluation = service.evaluate_for_decision(1, BASE + 10000)
+        evaluation = service.evaluate_for_decision(w.store.events_to()[:1], BASE + 10000)
         assert evaluation.sufficient
 
     def test_stale_assurance_refuses_authority(self):
@@ -107,7 +107,7 @@ class TestOutageComposition:
         # freshness expires: 60001ms past recording, and count exposure grows
         result = service.anchor_now(w.store.events_to(), 1, BASE + 70000)
         assert result.outcome == "medium_unavailable"
-        evaluation = service.evaluate_for_decision(1, BASE + 70000)
+        evaluation = service.evaluate_for_decision(w.store.events_to()[:1], BASE + 70000)
         assert not evaluation.sufficient
         assert not evaluation.freshness
         # mutation continues regardless
@@ -122,7 +122,7 @@ class TestOutageComposition:
         service.anchor_now(w.store.events_to(), 1, BASE + 5000)
         for pos in (2, 3, 4):  # 3 unanchored events against a limit of 2
             commit(w.store, pos)
-        evaluation = service.evaluate_for_decision(4, BASE + 6000)
+        evaluation = service.evaluate_for_decision(w.store.events_to()[:4], BASE + 6000)
         assert not evaluation.sufficient
         assert "count 3 against limit 2" in evaluation.detail
 
@@ -135,12 +135,12 @@ class TestOutageComposition:
         w.medium.set_available(False)
         for pos in (2, 3, 4):
             commit(w.store, pos)
-        assert not service.evaluate_for_decision(4, BASE + 70000).sufficient
+        assert not service.evaluate_for_decision(w.store.events_to()[:4], BASE + 70000).sufficient
         # w.medium returns: one recovery anchor at the head covers the backlog
         w.medium.set_available(True)
         result = service.anchor_now(w.store.events_to(), 4, BASE + 80000)
         assert result.outcome == "anchored"
-        evaluation = service.evaluate_for_decision(4, BASE + 80000)
+        evaluation = service.evaluate_for_decision(w.store.events_to()[:4], BASE + 80000)
         assert evaluation.sufficient
 
 
@@ -153,21 +153,33 @@ class TestFaultMatrix:
         w.persistence.fail_next_store = True
         result = service.anchor_now(w.store.events_to(), 1, BASE + 5000)
         assert result.outcome == "persistence_failed"
-        assert not service.evaluate_for_decision(1, BASE + 5000).availability
+        assert not service.evaluate_for_decision(w.store.events_to()[:1], BASE + 5000).availability
 
     def test_validation_failure_is_distinct(self):
+        """A proof that does not verify under the validating medium's key
+        produces validation_failed, never anchoring: no assurance advances,
+        nothing persists, no checkpoint records. Validation failure is a
+        distinct outcome class, neither a success variant nor a crash."""
         w = make_world()
         commit(w.store, 1)
-        wrong_medium = InMemoryMedium("medium-1", SigningKey(bytes([78] * 32)), lambda: BASE)
-        service = service_for(w.store, wrong_medium, w.persistence, w.checkpoints, w.policy)
+        signing_medium = InMemoryMedium("medium-1", SigningKey(bytes([77] * 32)), lambda: BASE)
+        validating_medium = InMemoryMedium("medium-1", SigningKey(bytes([78] * 32)), lambda: BASE)
+        from mandata.experimental.anchors import create_anchor, validate_anchor
+
+        artifact = create_anchor(w.store.events_to(), DOMAIN, 1, signing_medium)
+        # the artifact is genuine but its proof was made under a different key
+        validation = validate_anchor(artifact, validating_medium)
+        assert not validation.valid
+        # the restarted service validates against the medium it trusts, and
+        # the artifact's proof was made under a different key
+        service = service_for(w.store, validating_medium, w.persistence, w.checkpoints, w.policy)
         bind_checkpoints(w.store, w.checkpoints)
-        # submit through one key, validate against another: same identity
-        # string but a proof that does not verify under this service's key
-        artifact_position = 1
-        result = service.anchor_now(w.store.events_to(), artifact_position, BASE + 5000)
-        # the same w.medium object signs and validates, so this is anchored;
-        # validation failure is exercised by proof tampering below
-        assert result.outcome == "anchored"
+        w.persistence.entries.append((artifact, BASE + 5000))
+        outcomes = service.recover(w.store.events_to(), BASE + 6000)
+        assert list(outcomes) == [("rejected", validation.reason)]
+        state = service.assurance_state()
+        assert state.max_anchored_position is None
+        assert not state.validation_ok
 
     def test_crash_between_submission_and_persistence_recovery_benign(self):
         """The w.medium holds the commitment but the deployment has no
@@ -192,9 +204,9 @@ class TestFaultMatrix:
         # simulate restart: a NEW service over the SAME w.persistence
         restarted = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
         assert not restarted.assurance_state().validation_ok  # nothing yet
-        outcomes = restarted.recover(BASE + 6000)
+        outcomes = restarted.recover(w.store.events_to(), BASE + 6000)
         assert outcomes == (("restored", "position 1"),)
-        assert restarted.evaluate_for_decision(1, BASE + 6000).sufficient
+        assert restarted.evaluate_for_decision(w.store.events_to()[:1], BASE + 6000).sufficient
 
     def test_corrupted_artifacts_fail_at_load(self):
         w = make_world()
@@ -204,7 +216,7 @@ class TestFaultMatrix:
         service.anchor_now(w.store.events_to(), 1, BASE + 5000)
         w.persistence.corrupt_next_read = True
         restarted = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
-        outcomes = restarted.recover(BASE + 6000)
+        outcomes = restarted.recover(w.store.events_to(), BASE + 6000)
         assert outcomes[0] == ("restored", "position 1")
         assert outcomes[1][0] == "rejected"
 
@@ -228,3 +240,120 @@ class TestFaultMatrix:
         assert state_out.validation_ok
         # the regressive anchor did not advance assurance backwards
         assert state_out.max_anchored_position == 3
+
+
+class TestRecoveryCorrectedSemantics:
+    def test_recovery_preserves_original_recording_time(self):
+        """Restarting must not reset the age of retained assurance: an anchor
+        recorded long before the restart is exactly as stale after recovery
+        as it was before it."""
+        w = make_world()
+        commit(w.store, 1)
+        service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
+        bind_checkpoints(w.store, w.checkpoints)
+        service.anchor_now(w.store.events_to(), 1, BASE + 5000)
+        # restart happens far later; recovery must restore the ORIGINAL time
+        restarted = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
+        restarted.recover(w.store.events_to(), BASE + 70000)
+        state = restarted.assurance_state()
+        assert state.anchor_recorded_ms == BASE + 5000, state.anchor_recorded_ms
+        # and freshness evaluates against the true age: stale, not laundered fresh
+        evaluation = restarted.evaluate_for_decision(w.store.events_to(), BASE + 70000)
+        assert not evaluation.freshness
+        assert not evaluation.sufficient
+
+    def test_recovery_enforces_continuity_not_mere_proof_authentication(self):
+        """An artifact whose medium proof authenticates but whose commitment
+        does not extend the independently retained checkpoint history
+        restores NOTHING: recovery is not a weaker verification path."""
+        w = make_world()
+        for pos in (1, 2, 3):
+            commit(w.store, pos)
+        service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
+        bind_checkpoints(w.store, w.checkpoints)
+        service.anchor_now(w.store.events_to(), 3, BASE + 5000)
+        # manually inject a valid-but-regressive artifact for position 1, as
+        # if persisted before a crash in an odd ordering
+        from mandata.experimental.anchors import create_anchor
+
+        artifact = create_anchor(w.store.events_to(), DOMAIN, 1, w.medium)
+        w.persistence.entries.insert(0, (artifact, BASE + 4000))
+        w.persistence.entries.pop()  # remove the position-3 artifact so only the regressive one remains
+        restarted = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
+        # seed the restarted service's checkpoint view as though position 3 was already retained
+        outcomes = restarted.recover(w.store.events_to(), BASE + 6000)
+        # the regressive artifact is exactly not_restored: nothing in the
+        # persisted view is consistent with the retained checkpoint history
+        assert outcomes[0][0] == "not_restored"
+        state = restarted.assurance_state()
+        assert state.max_anchored_position is None
+        assert not state.consistency_ok
+        # crucially: assurance never exceeds what continuity verification allows
+
+    def test_recovery_with_sequence_identity_mismatch_restores_nothing(self):
+        """Re-bootstrapped sequence: recovered assurance established for the
+        predecessor incarnation must never be consumed by the successor."""
+        w = make_world()
+        commit(w.store, 1)
+        service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
+        bind_checkpoints(w.store, w.checkpoints)
+        service.anchor_now(w.store.events_to(), 1, BASE + 5000)
+        # adversary or disaster re-bootstraps: new genesis, new identity
+        import types
+
+        def make_fake_event():
+            return types.SimpleNamespace(
+                position=1,
+                event_bytes=b"different-genesis-content",
+                proofs={"control": b"x"},
+                applied_at_ms=BASE,
+                event_id="ev-1",
+                kind="registration-event",
+            )
+
+        restarted = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
+        restarted.recover(w.store.events_to(), BASE + 6000)
+        evaluation = restarted.evaluate_for_decision([make_fake_event()], BASE + 7000)
+        assert not evaluation.sufficient
+
+    def test_decision_binding_rejects_substituted_content(self):
+        """Assurance binds content, not position: a sequence whose bytes at
+        the anchored position differ from what was anchored fails closed
+        even with the position and identity intact."""
+        import dataclasses
+
+        w = make_world()
+        commit(w.store, 1)
+        service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
+        bind_checkpoints(w.store, w.checkpoints)
+        service.anchor_now(w.store.events_to(), 1, BASE + 5000)
+        genuine = w.store.events_to()
+        assert service.evaluate_for_decision(genuine, BASE + 6000).sufficient
+        # same length, same position count, tampered content at the anchor position
+        tampered = [dataclasses.replace(genuine[0], event_bytes=b"substituted")]
+        evaluation = service.evaluate_for_decision(tampered, BASE + 6000)
+        assert not evaluation.sufficient
+
+    def test_decision_binding_rejects_wrong_sequence_identity(self):
+        """Assurance established for one sequence identity is never consumed
+        by another, even one whose content is entirely well-formed."""
+        w = make_world()
+        commit(w.store, 1)
+        service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
+        bind_checkpoints(w.store, w.checkpoints)
+        service.anchor_now(w.store.events_to(), 1, BASE + 5000)
+
+        import types
+
+        def make_other_event():
+            return types.SimpleNamespace(
+                position=1,
+                event_bytes=b"other-sequence-genesis",
+                proofs={"control": b"x"},
+                applied_at_ms=BASE,
+                event_id="ev-1",
+                kind="registration-event",
+            )
+
+        evaluation = service.evaluate_for_decision([make_other_event()], BASE + 6000)
+        assert not evaluation.sufficient

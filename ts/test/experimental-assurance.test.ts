@@ -190,3 +190,40 @@ describe("assurance evaluation", () => {
     assert.equal(evaluateAssurance(4, 1_700_000_000_000, 5, 1_700_000_000_000, policy, true, true).freshness, false);
   });
 });
+
+describe("policy immutability and key separation", () => {
+  test("cadence policy mechanically immutable", () => {
+    const policy = new TrustedCadencePolicy(3, 60000);
+    assert.throws(() => {
+      (policy as never as Record<string, unknown>).maxEvents = 999;
+    }, TypeError);
+    assert.equal(policy.maxUnanchoredEvents, 3);
+  });
+
+  test("witness policy mechanically immutable", () => {
+    const key = Buffer.from(publicKeyHex(privateKeyFromSeedHex(W1)), "hex");
+    const policy = new TrustedWitnessPolicy({ w1: key }, 1, ["independent operators"]);
+    assert.throws(() => {
+      (policy as never as Record<string, unknown>).quorum = 0;
+    }, TypeError);
+    assert.equal(policy.requiredCount, 1);
+  });
+
+  test("shared verify key refused at construction", () => {
+    const key = Buffer.from(publicKeyHex(privateKeyFromSeedHex(W1)), "hex");
+    assert.throws(
+      () => new TrustedWitnessPolicy({ w1: key, w2: key }, 2, ["independent"]),
+      /one cryptographic authority/,
+    );
+  });
+
+  test("one authority cannot satisfy a two-of-two quorum", () => {
+    // the mechanical consequence of key separation: a quorum of two distinct
+    // cryptographic authorities is never satisfied by cosignatures from one
+    const policy = policyFor([W1, W2], 2);
+    const [id1, sig1] = cosign(W1);
+    const result = evaluateWitnesses(encodeWitnessMaterial({ [id1]: sig1 }), COMMITMENT, policy);
+    assert.equal(result.quorumSatisfied, false);
+    assert.equal(result.validTrusted.length, 1);
+  });
+});

@@ -1,5 +1,7 @@
 """P6 cross-check comparison and checkpoint tests (EXPERIMENTAL)."""
 
+import dataclasses
+
 import pytest
 
 from mandata.experimental.checkpoints import CheckpointError, CheckpointStore
@@ -169,8 +171,11 @@ class TestCheckpointStore:
         assert outcome.outcome == REGRESSIVE
         assert not outcome.accepted
         assert self.store.max_position(self.seq) == 4
-        # but the evidence is retained, non-destructively
-        assert len(self.store.retained(self.seq)) == 2
+        # the evidence is preserved as discrepancy evidence, never as an
+        # accepted checkpoint: separation is what prevents inconsistency
+        # from becoming a consistency reference
+        assert len(self.store.retained(self.seq)) == 1
+        assert len(self.store.discrepancies(self.seq)) == 1
 
     def test_divergence_preserved_as_evidence(self):
         self.record(2)
@@ -179,7 +184,9 @@ class TestCheckpointStore:
         outcome = self.store.record(c2f, "suspicious-source", 1700000000002, forged)
         assert outcome.outcome == DIVERGENT
         assert not outcome.accepted
-        assert len(self.store.retained(self.seq)) == 2
+        assert len(self.store.retained(self.seq)) == 1
+        assert len(self.store.discrepancies(self.seq)) == 1
+        assert self.store.discrepancies(self.seq)[0].provenance == "suspicious-source"
 
     def test_unexpected_sequence_refuses_silent_continuity(self):
         rebooted = make_events(seed=b"reboot-")
@@ -229,3 +236,42 @@ class TestCheckpointStore:
             self.store.record(c, "p", -1, self.events)
         with pytest.raises(CheckpointError):
             self.store.record("not-a-commitment", "p", 1700000000001, self.events)
+
+
+class TestAcceptedOnlyComparisonPoint:
+    """The P0 separation invariant: discrepancy evidence never establishes
+    the comparison point, so unverified material cannot redefine what
+    consistency means for subsequent presentations."""
+
+    def test_divergent_high_position_never_becomes_reference(self):
+        events = make_events(7)
+        store = CheckpointStore({})
+        seq = sequence_identity_for(DOMAIN, events[0].event_bytes)
+        store.authorize_sequence(DOMAIN, seq)
+        store.record(commitment_for(events, 3), "medium-a", 1700000000001, events)
+        # adversary presents a divergent history extending to a high position
+        forged = [dataclasses.replace(e, event_bytes=e.event_bytes + b"x") if e.position == 2 else e for e in events]
+        forged = tuple(forged)
+        outcome = store.record(commitment_for(forged, 5), "medium-evil", 1700000000002, forged)
+        assert outcome.outcome == DIVERGENT
+        # the genuine history extending the ACCEPTED position-3 checkpoint
+        # must still verify as consistent: the divergent position-5 entry is
+        # evidence, not the comparison point
+        genuine = store.record(commitment_for(events, 6), "medium-a", 1700000000003, events)
+        assert genuine.outcome == CONSISTENT
+        assert genuine.accepted
+        assert store.max_position(seq) == 6
+
+    def test_discrepancy_at_same_position_never_shadows_acceptance(self):
+        events = make_events()
+        store = CheckpointStore({})
+        seq = sequence_identity_for(DOMAIN, events[0].event_bytes)
+        store.authorize_sequence(DOMAIN, seq)
+        store.record(commitment_for(events, 4), "medium-a", 1700000000001, events)
+        regressive = store.record(commitment_for(events, 2), "medium-stale", 1700000000002, events)
+        assert regressive.outcome == REGRESSIVE
+        # max_position is the accepted maximum, and only accepted entries
+        # exist at it: audit and verification never see discrepancy material
+        # when they ask for the comparison reference
+        assert store.max_position(seq) == 4
+        assert all(r.commitment.position <= 4 for r in store.retained(seq))

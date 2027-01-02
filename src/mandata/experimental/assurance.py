@@ -150,6 +150,7 @@ def evaluate_witnesses(material: bytes | None, commitment: bytes, policy: Truste
     except AssuranceError as exc:
         return WitnessEvaluation(False, (), (), (), f"witness material malformed: {exc}")
     valid, invalid, unknown = [], [], []
+    counted_keys = set()
     for identity, signature in cosignatures.items():
         key = policy.verify_key(identity)
         if key is None:
@@ -157,9 +158,19 @@ def evaluate_witnesses(material: bytes | None, commitment: bytes, policy: Truste
             continue
         try:
             VerifyKey(key).verify(witness_preimage(identity, commitment), bytes(signature))
-            valid.append(identity)
         except (BadSignatureError, ValueError, TypeError):
             invalid.append(identity)
+            continue
+        # Quorum counts distinct cryptographic authorities, not distinct
+        # identifiers. Construction enforces key uniqueness mechanically, and
+        # this deduplication is defence in depth for policy objects assembled
+        # outside this implementation: one key never counts twice toward
+        # quorum however many identities are wrapped around it.
+        if bytes(key) in counted_keys:
+            invalid.append(identity)
+            continue
+        counted_keys.add(bytes(key))
+        valid.append(identity)
     satisfied = len(valid) >= policy.required_count
     detail = (
         f"{len(valid)} valid trusted cosignatures against a quorum of {policy.required_count}"

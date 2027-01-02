@@ -40,7 +40,24 @@ def _strict_non_negative(value, name: str) -> None:
         raise PolicyError(f"{name} must be non-negative")
 
 
-class TrustedCadencePolicy:
+class ImmutablePolicy:
+    """Mechanical immutability for trusted policy objects. Once construction
+    completes, every attribute write refuses: the freeze is enforced by the
+    object itself, never by the naming convention of private fields, because
+    a convention is a request and trusted configuration requires a mechanism.
+    Properties expose exactly what construction validated; nothing else can
+    be written, added or replaced afterward."""
+
+    def _freeze(self) -> None:
+        object.__setattr__(self, "_immutable", True)
+
+    def __setattr__(self, name, value):
+        if getattr(self, "_immutable", False):
+            raise PolicyError("trusted policy objects are immutable after construction")
+        object.__setattr__(self, name, value)
+
+
+class TrustedCadencePolicy(ImmutablePolicy):
     """Validated and frozen at construction; see the module docstring.
 
     Zero is a meaningful strictest posture for either dimension. Both zero
@@ -54,6 +71,7 @@ class TrustedCadencePolicy:
             raise PolicyError("a cadence policy with both limits zero forbids all operation: configuration error")
         self._max_unanchored_events = max_unanchored_events
         self._max_unanchored_ms = max_unanchored_ms
+        self._freeze()
 
     @property
     def max_unanchored_events(self) -> int:
@@ -74,7 +92,7 @@ class TrustedCadencePolicy:
         return hash((TrustedCadencePolicy, self._max_unanchored_events, self._max_unanchored_ms))
 
 
-class TrustedWitnessPolicy:
+class TrustedWitnessPolicy(ImmutablePolicy):
     """Validated and frozen at construction; see the module docstring.
 
     witnesses maps witness identity to ed25519 verify key bytes. The empty
@@ -88,12 +106,23 @@ class TrustedWitnessPolicy:
         if not hasattr(witnesses, "items"):
             raise PolicyError("witnesses must be a mapping of witness identity to verify key bytes")
         captured = {}
+        key_owners = {}
         for identity, key in witnesses.items():
             if not isinstance(identity, str) or not identity:
                 raise PolicyError("witness identities must be non-empty strings")
             if not isinstance(key, bytes) or len(key) != 32:
                 raise PolicyError("witness verify keys must be 32-byte ed25519 keys")
-            captured[identity] = bytes(key)
+            key_bytes = bytes(key)
+            if key_bytes in key_owners:
+                raise PolicyError(
+                    f"witness identities {key_owners[key_bytes]!r} and {identity!r} share one verify key: "
+                    "distinct identifiers over one key are one cryptographic authority wearing two "
+                    "names, and counting them toward quorum separately would manufacture independence "
+                    "that does not exist. Organisational independence beyond key separation remains a "
+                    "documented deployment assumption; key separation is enforced here, mechanically"
+                )
+            key_owners[key_bytes] = identity
+            captured[identity] = key_bytes
         if isinstance(required_count, bool) or not isinstance(required_count, int) or required_count < 0:
             raise PolicyError("required count must be a non-negative integer")
         if captured:
@@ -115,6 +144,7 @@ class TrustedWitnessPolicy:
         self._witnesses = MappingProxyType(captured)
         self._required_count = required_count
         self._independence_assumptions = assumptions
+        self._freeze()
 
     def verify_key(self, witness_identity: str):
         """The configured verify key for a witness, or None for identities

@@ -165,19 +165,17 @@ describe("four property independence", () => {
 });
 
 describe("extension performance", () => {
-  test("large backlog extension measurement", () => {
+  test("large backlog extension correctness", () => {
+    // cost measurement lives in bench/trustchain.ts as a benchmark, not a
+    // correctness gate: timing assertions under shared CI contention are
+    // noise, mirroring the Python suite exactly
     const count = 2000;
     const events = makeEvents(count);
-    let start = performance.now();
-    chainHead(events, DOMAIN);
-    const fullMs = performance.now() - start;
+    const head = chainHead(events, DOMAIN);
     const prefixHead = chainHead(events.slice(0, 1000), DOMAIN);
-    start = performance.now();
-    const ok = verifyExtension(events, DOMAIN, 1000, prefixHead);
-    const extMs = performance.now() - start;
-    assert.equal(ok, true);
-    console.log(`performance: ${count}-event chain computation ${fullMs.toFixed(1)}ms, 1000-event extension ${extMs.toFixed(1)}ms`);
-    assert.ok(extMs < fullMs * 2);
+    assert.equal(verifyExtension(events, DOMAIN, 1000, prefixHead), true);
+    assert.equal(verifyExtension(events, DOMAIN, count, head), true);
+    assert.equal(verifyExtension(events, DOMAIN, 999, prefixHead), false);
   });
 });
 

@@ -2,20 +2,30 @@
  * P6 anchoring operations: the state machine (EXPERIMENTAL).
  * Mirrors the Python module exactly; see it for the contract narrative.
  *
- * Four ordered acts (compute, submit, receive, validate-persist-checkpoint)
- * with recovery at every boundary. Medium unavailability, validation
- * failure and persistence failure are distinct operational classes.
- * Transactions consume only the validated retained state; they never
- * perform network interaction.
+ * Governing invariant: recovery restores established assurance; it never
+ * manufactures new assurance because the system restarted. Recovery runs
+ * every artifact through the same validation, continuity and extension
+ * verification path as normal anchoring; the original trusted recording
+ * time is persisted and restored verbatim; retained assurance binds the
+ * sequence identity and chain-head content commitment, never position
+ * alone.
+ *
+ * Availability isolation in this runtime is structural: the evaluation
+ * path contains no medium interaction at all, so there is nothing for a
+ * medium failure to block. JavaScript's single-threaded synchronous
+ * execution makes the Python lock separation unnecessary here, but the
+ * separation of paths is the same mechanical property: evaluateForDecision
+ * performs pure local computation over retained state and presented
+ * content, and no code path from evaluation reaches the medium.
  */
 
-import { AnchorError, createAnchor, validateAnchor } from "./anchors";
+import { AnchorError, createAnchor, validateAnchor, type AnchorContextValues } from "./anchors";
 import { TrustedCadencePolicy } from "./anchorpolicy";
 import { evaluateAssurance, type AssuranceEvaluation } from "./assurance";
 import { CheckpointStore } from "./checkpoints";
-import { CONSISTENT } from "./crosscheck";
+import { CONSISTENT, type Commitment } from "./crosscheck";
 import { MediumUnavailable, type AnchorMedium } from "./medium";
-import type { ChainEventLike } from "./trustchain";
+import { chainHead, sequenceIdentityFor, type ChainEventLike } from "./trustchain";
 
 export class OrchestratorError extends Error {
   constructor(message: string) {
@@ -29,26 +39,28 @@ export interface AssuranceState {
   anchorRecordedMs: number | null;
   validationOk: boolean;
   consistencyOk: boolean;
+  sequenceIdentity: Buffer | null;
+  chainHead: Buffer | null;
 }
 
 export class InMemoryAnchorPersistence {
-  private artifacts: Buffer[] = [];
+  private entries: Array<[Buffer, number]> = [];
   failNextStore = false;
   corruptNextRead = false;
 
-  storeArtifact(artifact: Buffer): void {
+  storeArtifact(artifact: Buffer, recordedAtMs: number): void {
     if (this.failNextStore) {
       this.failNextStore = false;
       throw new OrchestratorError("injected persistence failure");
     }
-    this.artifacts.push(Buffer.from(artifact));
+    this.entries.push([Buffer.from(artifact), recordedAtMs]);
   }
 
-  loadArtifacts(): Buffer[] {
-    const out = this.artifacts.map((a) => Buffer.from(a));
+  loadArtifacts(): Array<[Buffer, number]> {
+    const out = this.entries.map(([a, t]): [Buffer, number] => [Buffer.from(a), t]);
     if (this.corruptNextRead) {
       this.corruptNextRead = false;
-      out.push(Buffer.from("corrupted-partial-artifact"));
+      out.push([Buffer.from("corrupted-partial-artifact"), 0]);
     }
     return out;
   }
@@ -70,6 +82,9 @@ export class AnchoringService {
   private anchorRecorded: number | null = null;
   private validationOk = false;
   private consistencyOk = false;
+  private sequenceIdentity: Buffer | null = null;
+  private anchoredChainHead: Buffer | null = null;
+  private bindingVerified: { identity: Buffer; position: number } | null = null;
 
   constructor(
     trustDomain: string,
@@ -118,26 +133,44 @@ export class AnchoringService {
     if (!validation.valid) {
       return { outcome: "validation_failed", position, detail: validation.reason };
     }
-    try {
-      this.persistence.storeArtifact(artifact);
-    } catch (e) {
-      return { outcome: "persistence_failed", position, detail: (e as Error).message };
-    }
-    const anchor = validation.anchor!;
-    const commitment = {
-      trust_domain: anchor.context.trust_domain,
-      sequence_identity: anchor.context.sequence_identity,
-      chain_format_version: anchor.context.chain_format_version,
-      position: anchor.context.position,
-      chain_head: anchor.context.chain_head,
+    return this.acceptValidatedArtifact(artifact, validation.anchor!.context, events, nowMs, position, true);
+  }
+
+  private acceptValidatedArtifact(
+    artifact: Buffer,
+    context: AnchorContextValues,
+    events: readonly ChainEventLike[],
+    recordedMs: number,
+    position: number,
+    fresh: boolean,
+  ): AnchorCycleResult {
+    const commitment: Commitment = {
+      trust_domain: context.trust_domain,
+      sequence_identity: context.sequence_identity,
+      chain_format_version: context.chain_format_version,
+      position: context.position,
+      chain_head: context.chain_head,
     };
-    const record = this.checkpoints.record(commitment, this.medium.identity, nowMs, events);
+    if (fresh) {
+      try {
+        this.persistence.storeArtifact(artifact, recordedMs);
+      } catch (e) {
+        return { outcome: "persistence_failed", position, detail: (e as Error).message };
+      }
+    }
+    // The SAME checkpoint machinery in both paths: sequence continuity,
+    // unexpected-identity refusal and extension-verified advancement apply
+    // identically to fresh anchors and recovered ones.
+    const record = this.checkpoints.record(commitment, this.medium.identity, recordedMs, events);
     const consistent = record.outcome === CONSISTENT;
     if (consistent) {
       this.maxAnchored = commitment.position;
-      this.anchorRecorded = nowMs;
+      this.anchorRecorded = recordedMs;
       this.validationOk = true;
       this.consistencyOk = true;
+      this.sequenceIdentity = Buffer.from(commitment.sequence_identity);
+      this.anchoredChainHead = Buffer.from(commitment.chain_head);
+      this.bindingVerified = null;
     } else {
       this.validationOk = true;
       this.consistencyOk = false;
@@ -151,41 +184,76 @@ export class AnchoringService {
       anchorRecordedMs: this.anchorRecorded,
       validationOk: this.validationOk,
       consistencyOk: this.consistencyOk,
+      sequenceIdentity: this.sequenceIdentity === null ? null : Buffer.from(this.sequenceIdentity),
+      chainHead: this.anchoredChainHead === null ? null : Buffer.from(this.anchoredChainHead),
     };
   }
 
-  evaluateForDecision(currentHead: number, nowMs: number): AssuranceEvaluation {
-    const state = this.assuranceState();
+  evaluateForDecision(events: readonly ChainEventLike[], nowMs: number): AssuranceEvaluation {
+    if (!Number.isInteger(nowMs) || nowMs < 0) {
+      throw new OrchestratorError("evaluation time must be a non-negative integer millisecond value");
+    }
+    const state = {
+      maxAnchored: this.maxAnchored,
+      recorded: this.anchorRecorded,
+      validationOk: this.validationOk,
+      consistencyOk: this.consistencyOk,
+      identity: this.sequenceIdentity,
+      head: this.anchoredChainHead,
+    };
+    let consistent = state.consistencyOk;
+    if (state.maxAnchored !== null) {
+      if (events.length === 0) {
+        consistent = false;
+      } else {
+        const identity = sequenceIdentityFor(this.domain, events[0].eventBytes);
+        if (state.identity === null || !identity.equals(state.identity)) {
+          consistent = false;
+        } else if (events.length < state.maxAnchored) {
+          consistent = false;
+        } else {
+          const cached = this.bindingVerified;
+          const cacheValid = cached !== null && cached.position === state.maxAnchored && cached.identity.equals(identity);
+          if (!cacheValid) {
+            const recomputed = chainHead(events.slice(0, state.maxAnchored), this.domain);
+            if (state.head === null || !recomputed.equals(state.head)) {
+              consistent = false;
+            } else {
+              this.bindingVerified = { identity: Buffer.from(identity), position: state.maxAnchored };
+            }
+          }
+        }
+      }
+    }
     return evaluateAssurance(
-      state.maxAnchoredPosition,
-      state.anchorRecordedMs,
-      currentHead,
+      state.maxAnchored,
+      state.recorded,
+      events.length,
       nowMs,
       this.policy,
       state.validationOk,
-      state.consistencyOk,
+      consistent,
     );
   }
 
-  recover(nowMs: number): Array<[string, string]> {
+  recover(events: readonly ChainEventLike[], nowMs: number): Array<[string, string]> {
     if (!Number.isInteger(nowMs) || nowMs < 0) {
       throw new OrchestratorError("evaluation time must be a non-negative integer millisecond value");
     }
     const outcomes: Array<[string, string]> = [];
-    for (const artifact of this.persistence.loadArtifacts()) {
+    for (const [artifact, recordedMs] of this.persistence.loadArtifacts()) {
       const validation = validateAnchor(artifact, this.medium);
       if (!validation.valid) {
         outcomes.push(["rejected", validation.reason]);
         continue;
       }
-      const position = validation.anchor!.context.position;
-      if (this.maxAnchored === null || position > this.maxAnchored) {
-        this.maxAnchored = position;
-        this.anchorRecorded = nowMs;
-        this.validationOk = true;
-        this.consistencyOk = true;
+      const context = validation.anchor!.context;
+      const result = this.acceptValidatedArtifact(artifact, context, events, recordedMs, context.position, false);
+      if (result.detail === "anchored and checkpointed") {
+        outcomes.push(["restored", `position ${context.position}`]);
+      } else {
+        outcomes.push(["not_restored", result.detail]);
       }
-      outcomes.push(["restored", `position ${position}`]);
     }
     return outcomes;
   }
