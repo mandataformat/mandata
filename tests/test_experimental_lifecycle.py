@@ -206,6 +206,26 @@ class TestRegistration:
         assert state.registrations[key].origination_mode == "legacy"
 
 
+class TestProposal:
+    def test_proposal_commits_and_never_breaks_reconstruction(self):
+        # An operational proposal confers nothing, yet it is legitimate
+        # committed history: recovery is reconstruction, and reconstruction
+        # must survive every admitted transition, including stateless ones.
+        h = Harness()
+        import hashlib as hl
+        outcome = h.service.propose(
+            event_id=h.eid("prop"),
+            lineage=None,
+            content_commitment=hl.sha256(content("proposed")).digest(),
+            detail="the agent read this as a standing instruction",
+            now_ms=h.clock,
+        )
+        assert outcome.accepted, outcome.refusal
+        state = fold_lifecycle_events(h.store.events_to())
+        assert state.events_folded == 1
+        assert len(state.lineages) == 0  # confers nothing, allocates nothing
+
+
 class TestVersionedLineage:
     def test_correction_records_version_and_retires_predecessor(self):
         h = Harness()

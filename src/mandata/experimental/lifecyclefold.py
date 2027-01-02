@@ -223,6 +223,15 @@ def fold_lifecycle_events(events) -> LifecycleState:
         version = fields["version"]
         tx = fields["transaction"]
 
+        if transition == "proposal":
+            # An operational proposal confers nothing and allocates nothing:
+            # it is evidence of what the agent proposed, and the evidence is
+            # the immutable event itself. Reconstruction has no state to
+            # derive from it, but a committed proposal must never break the
+            # fold, because recovery is reconstruction and legitimate history
+            # contains proposals.
+            continue
+
         if transition == "origination-registration":
             key = (
                 fields["principal_identity"],

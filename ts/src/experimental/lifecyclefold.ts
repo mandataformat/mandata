@@ -183,6 +183,16 @@ export function foldLifecycleEvents(events: readonly AppliedEvent[]): LifecycleS
     const version = fields["version"] as Buffer | null;
     const tx = fields["transaction"] as string | null;
 
+    if (transition === "proposal") {
+      // An operational proposal confers nothing and allocates nothing: it
+      // is evidence of what the agent proposed, and the evidence is the
+      // immutable event itself. Reconstruction has no state to derive from
+      // it, but a committed proposal must never break the fold, because
+      // recovery is reconstruction and legitimate history contains
+      // proposals.
+      continue;
+    }
+
     if (transition === "origination-registration") {
       const key = registrationKey(
         fields["principal_identity"] as string,

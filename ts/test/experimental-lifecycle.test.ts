@@ -275,6 +275,26 @@ describe("TestRegistration", () => {
   });
 });
 
+describe("TestProposal", () => {
+  test("proposal commits and never breaks reconstruction", () => {
+    // An operational proposal confers nothing, yet it is legitimate
+    // committed history: recovery is reconstruction, and reconstruction
+    // must survive every admitted transition, including stateless ones.
+    const h = new Harness();
+    const outcome = h.service.propose({
+      eventId: h.eid("prop"),
+      lineage: null,
+      contentCommitment: sha256(content("proposed")),
+      detail: "the agent read this as a standing instruction",
+      nowMs: h.clock,
+    });
+    assert.ok(outcome.accepted, outcome.refusal ?? "");
+    const state = foldLifecycleEvents(h.store.eventsTo());
+    assert.equal(state.eventsFolded, 1);
+    assert.equal(state.lineages.size, 0);
+  });
+});
+
 describe("TestVersionedLineage", () => {
   test("correction records version and retires predecessor", () => {
     const h = new Harness();
