@@ -255,5 +255,117 @@ class SqliteAuthoritativeStore:
                     pass
                 raise
 
+    def transact_group(
+        self,
+        expected_position: int,
+        items: tuple,
+        time_source,
+        authorize,
+    ) -> TransactResult:
+        """The multi-event atomic mutation path, serialized across
+        processes by the database write lock. One SQL transaction commits
+        every item or none: the composition primitive owning layers use
+        when a transition and its freshness facts must conserve together.
+
+        Time is established INSIDE the serialization: the trusted clock
+        is sampled inside BEGIN IMMEDIATE, before evaluation, and the
+        single sample governs authorization, continuity and the recorded
+        application time of every item alike. authorize receives the
+        snapshot and the boundary time: authorize(snapshot, now_ms)."""
+        if isinstance(expected_position, bool) or not isinstance(expected_position, int) or expected_position < 0:
+            raise StoreError("expected position must be a non-negative integer")
+        if not isinstance(items, (tuple, list)) or not items:
+            raise StoreError("a transaction group requires at least one item")
+        if not callable(time_source):
+            raise StoreError("the trusted time source must be callable")
+        if not callable(authorize):
+            raise StoreError("the authorization evaluation must be callable")
+        prepared = []
+        seen_ids = set()
+        for item in items:
+            event_id = item["event_id"]
+            event_bytes = item["event_bytes"]
+            kind = item["kind"]
+            proofs = item.get("proofs")
+            if not isinstance(event_id, str) or not event_id:
+                raise StoreError("events require a non-empty unique event identity")
+            if event_id in seen_ids:
+                raise StoreError("duplicate event identity within a transaction group")
+            seen_ids.add(event_id)
+            if kind not in _ADMITTED_KINDS:
+                raise StoreError("unknown event kind: the store admits registry, effectiveness, lifecycle and freshness events only")
+            if not isinstance(event_bytes, bytes):
+                raise TypeError("event bytes must be bytes")
+            proof_copy = {}
+            for role, proof in (proofs or {}).items():
+                if not isinstance(role, str) or not role:
+                    raise StoreError("proof roles must be non-empty strings")
+                proof_copy[role] = bytes(proof) if proof is not None else None
+            prepared.append((event_id, bytes(event_bytes), kind, proof_copy))
+
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                sample = time_source()
+                validate_time_ms(sample)
+                now_ms = sample
+                prior_time = self._max_observed()
+                if now_ms < prior_time:
+                    self._conn.execute("ROLLBACK")
+                    return TransactResult(False, self._count(), "clock_rollback")
+                existing_count = 0
+                all_identical = True
+                for event_id, event_bytes, _kind, _proofs in prepared:
+                    row = self._conn.execute(
+                        "SELECT event_bytes FROM mmf_store_events WHERE event_id=?", (event_id,)
+                    ).fetchone()
+                    if row is not None:
+                        existing_count += 1
+                        if bytes(row[0]) != event_bytes:
+                            all_identical = False
+                if existing_count:
+                    head = self._count()
+                    if existing_count == len(prepared) and all_identical:
+                        self._conn.execute(
+                            "INSERT OR REPLACE INTO mmf_store_meta (key, value) VALUES ('max_observed_ms', ?)",
+                            (max(prior_time, now_ms),),
+                        )
+                        self._conn.execute("COMMIT")
+                        return TransactResult(True, head, "idempotent_redelivery")
+                    self._conn.execute("ROLLBACK")
+                    return TransactResult(False, head, "event_conflict")
+                head = self._count()
+                if expected_position != head:
+                    self._conn.execute("ROLLBACK")
+                    return TransactResult(False, head, "position_conflict")
+                self._conn.execute(
+                    "INSERT OR REPLACE INTO mmf_store_meta (key, value) VALUES ('max_observed_ms', ?)",
+                    (max(prior_time, now_ms),),
+                )
+                snapshot = self._load_events()
+                refusal = authorize(snapshot, now_ms)
+                if refusal is not None:
+                    self._conn.execute("ROLLBACK")
+                    return TransactResult(False, head, refusal)
+                for offset, (event_id, event_bytes, kind, proof_copy) in enumerate(prepared, start=1):
+                    position = head + offset
+                    self._conn.execute(
+                        "INSERT INTO mmf_store_events (position, event_id, kind, event_bytes, applied_at_ms) VALUES (?, ?, ?, ?, ?)",
+                        (position, event_id, kind, event_bytes, now_ms),
+                    )
+                    for role, proof in proof_copy.items():
+                        self._conn.execute(
+                            "INSERT INTO mmf_store_proofs (position, role, proof) VALUES (?, ?, ?)",
+                            (position, role, proof),
+                        )
+                self._conn.execute("COMMIT")
+                return TransactResult(True, head + len(prepared), "committed")
+            except sqlite3.Error:
+                try:
+                    self._conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                raise
+
     def _count(self) -> int:
         return self._conn.execute("SELECT COUNT(*) FROM mmf_store_events").fetchone()[0]

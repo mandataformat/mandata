@@ -3,23 +3,40 @@
 The canonical artifact-validity machinery of the approved contract: one
 window arithmetic, one post-dating rule, the two-phase consumption
 registry, the conflict matrix, challenge lifecycle and monotonic mark
-semantics, all composed against the authoritative store so detection,
+semantics, composed against the authoritative store so detection,
 registration and effect commit in one serialized act.
 
-Ownership precision, restated from the contract so no reading of this
-module can inflate it: this module owns temporal validity arithmetic and
-uniqueness semantics. It does not own artifact authentication (the
-injected verifier composition does), does not own the permissibility of
-any transition a monotonic artifact proposes (the injected permissibility
-composition does), and never reads a clock itself: every operation
-consumes the caller's trusted time explicitly, evaluated inside the
-serialized boundary it commits against.
+The corrections of the first code review are structural, restated here so
+no reading of this module can lose them:
+
+Trusted time is composition, never caller input. Construction binds a
+trusted clock, and the store samples it inside the serialized boundary:
+the timestamp governing evaluation is mechanically the timestamp of the
+authority-granting act, because the same sample, taken under the store
+lock, drives authorization, continuity checking and the recorded
+application time. No operation accepts a time parameter at all.
+
+Freshness facts are extracted, never asserted. Every artifact operation
+takes an extraction composition the service itself invokes on the exact
+presented bytes, returning a typed ArtifactFacts object the service
+validates strictly. Metadata used in freshness decisions is a pure
+function of authenticated content, never independently supplied claims.
+
+Authentication is digest-based so history stays verifiable. The verifier
+composition authenticates the artifact's content digest, which is what
+the registry records; reconstruction can therefore re-verify the
+authentication evidence of every externally-driven act from retained
+history, and unavailable or invalid evidence fails closed.
+
+Owning-layer effects conserve with freshness facts. Consumption and mark
+advancement accept an optional OwningEffect: the freshness event and the
+effect event commit in one atomic group transaction evaluated once inside
+the serialization, so neither a registration nor a permissibility check
+can independently establish authority.
 
 Time arithmetic is confined to the exact-integer range both languages
 share, and window arithmetic near the range boundary fails closed at
-construction rather than overflowing at evaluation: addition is performed
-only after bounding both operands, so overflow is impossible by
-construction in Python and TypeScript alike.
+construction rather than overflowing at evaluation.
 """
 
 from __future__ import annotations
@@ -35,17 +52,31 @@ from .store import MAX_TIME_MS, validate_time_ms
 
 CHALLENGE_NONCE_BYTES = 32  # 256 bits, twice the contract's 128-bit entropy floor
 
+# Records driven by externally-presented artifacts, whose authentication
+# evidence verified reconstruction re-verifies. Challenge minting and
+# consumption are internal acts of the verifier itself and carry no
+# external artifact authentication.
+EXTERNAL_RECORDS = (
+    "artifact-registered",
+    "consumption-registered",
+    "conflict-recorded",
+    "mark-advanced",
+    "evidence-admitted",
+)
+
 
 class FreshnessError(ValueError):
     """Contract violations at the freshness boundary: malformed input,
     invalid construction. Fail-closed refusals, never silent correction."""
 
 
+class AuthenticationHistoryError(ValueError):
+    """Verified reconstruction found authentication evidence missing or
+    invalid in retained history. Fails closed: the state is not
+    authoritative-looking, it is evidence of tampering or corruption."""
+
+
 def _validate_int_ms(value, name: str) -> None:
-    """The strict integer validation every millisecond field shares,
-    identical in shape to the store's time discipline: booleans are not
-    integers, floats are not integers, and the representable range is the
-    exact-integer range both languages enforce identically."""
     if isinstance(value, bool) or not isinstance(value, int):
         raise FreshnessError(f"{name} must be an integer millisecond value")
     if value < 0 or value > MAX_TIME_MS:
@@ -64,11 +95,8 @@ def validate_window(opening_ms: int, closing_ms: int) -> None:
 
 def evaluate_window(opening_ms: int, closing_ms: int, now_ms: int) -> str:
     """The canonical window evaluation: opening inclusive, closing
-    exclusive, valid exactly when opening <= now < closing. The trinary
-    outcome keeps the before-opening and expired positions distinct,
-    because temporal refusal before opening is temporary while expiry is
-    permanent, and confusing them is the permanence defect the contract
-    prohibits. Total over every validated input."""
+    exclusive, valid exactly when opening <= now < closing. Total over
+    every validated input."""
     validate_window(opening_ms, closing_ms)
     validate_time_ms(now_ms)
     if now_ms < opening_ms:
@@ -80,9 +108,7 @@ def evaluate_window(opening_ms: int, closing_ms: int, now_ms: int) -> str:
 
 def evaluate_issuance(claimed_issuance_ms: int, now_ms: int) -> str:
     """The post-dating rule: an artifact claiming issuance after the
-    trusted time at the boundary takes no effect at that boundary. The
-    outcome is temporal, never permanent: the artifact is not void, it
-    simply cannot act before trusted time reaches its own claim."""
+    trusted time at the boundary takes no effect at that boundary."""
     _validate_int_ms(claimed_issuance_ms, "claimed issuance")
     validate_time_ms(now_ms)
     return "post-dated" if claimed_issuance_ms > now_ms else "consistent"
@@ -90,8 +116,7 @@ def evaluate_issuance(claimed_issuance_ms: int, now_ms: int) -> str:
 
 def strictly_exceeds(candidate_signal: int, recorded_signal: int) -> bool:
     """The monotonic ordering comparison. Strictly exceeding means
-    strictly: equality is not advancement, because a replayed signal at
-    exactly the high-water mark must never count as new."""
+    strictly: equality is not advancement."""
     if isinstance(candidate_signal, bool) or not isinstance(candidate_signal, int):
         raise FreshnessError("ordering signals must be integers")
     if isinstance(recorded_signal, bool) or not isinstance(recorded_signal, int):
@@ -100,21 +125,41 @@ def strictly_exceeds(candidate_signal: int, recorded_signal: int) -> bool:
 
 
 @dataclasses.dataclass(frozen=True)
-class FreshnessOutcome:
-    """The machine-readable outcome of every freshness act. disposition
-    distinguishes what happened exactly:
+class ArtifactFacts:
+    """The typed extraction product: every freshness fact P8 uses about an
+    artifact, derived by the owning layer's extraction composition from the
+    exact presented bytes and validated strictly at this boundary. Fields
+    inapplicable to the artifact's class are None; class consistency is
+    enforced per operation. The binding this type carries is the review's
+    requirement: metadata enters freshness decisions only as a pure
+    function of the authenticated content, never as independent assertion."""
 
-    effect-committed   the act committed its registration or record
-    redelivery         a byte-identical re-presentation of a completed
-                       operation; the recorded outcome stands, nothing
-                       mutated, nothing is incident evidence
-    effectless         a stale monotonic signal; no mutation, by design
-    temporal-refusal   before opening, expired or post-dated; stateless,
-                       never permanent unless time is
-    conflict-refused   an authenticated conflict: the evidence committed,
-                       no authority effect committed
-    refused            every other refusal; no mutation
-    """
+    artifact_identity: str
+    context_binding: str | None = None
+    opening_ms: int | None = None
+    closing_ms: int | None = None
+    mark_scope: str | None = None
+    ordering_signal: int | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class OwningEffect:
+    """The owning layer's share of an atomic composition: the transition
+    event and its validation, committed in the same group transaction as
+    the freshness act. authorize receives the event snapshot and the
+    boundary time exactly as the freshness evaluation does, and any
+    refusal aborts the whole group: neither half exists without the other."""
+
+    event_id: str
+    event_bytes: bytes
+    kind: str
+    authorize: object  # callable(snapshot, now_ms) -> str | None
+    proofs: dict | None = None
+
+
+@dataclasses.dataclass(frozen=True)
+class FreshnessOutcome:
+    """The machine-readable outcome of every freshness act."""
 
     committed: bool
     event_id: str
@@ -127,14 +172,9 @@ class FreshnessOutcome:
 class EvidenceAdmission:
     """The three independent determinations of evidence intake, reported
     separately because conflating any two is the inversion the contract
-    prohibits. authentic is the verifier composition's judgment; admitted
-    is whether the evidence record holds the artifact, unconditional for
-    authentic evidence whatever its temporal position; eligible is
-    whether the evidence is inside its freshness window at the evaluation
-    instant, the only determination expiry governs. Eligibility is always
-    present-tense: on byte-identical re-presentation the admission is
-    recorded history while eligibility is evaluated fresh, because no
-    recorded acceptance ever confers temporal eligibility."""
+    prohibits. Eligibility is always present-tense: on byte-identical
+    re-presentation the admission is recorded history while eligibility
+    is evaluated fresh."""
 
     authentic: bool
     admitted: bool
@@ -142,42 +182,136 @@ class EvidenceAdmission:
     outcome: FreshnessOutcome
 
 
+def validate_facts(facts, *, require_window: bool = False, require_mark: bool = False) -> ArtifactFacts:
+    """The strict validation of extracted facts at the trust boundary.
+    The extraction composition must return the typed object; every field
+    used in freshness decisions is checked for type and range here,
+    never trusted because a caller vouches for it."""
+    if not isinstance(facts, ArtifactFacts):
+        raise FreshnessError("the extraction composition must return the typed ArtifactFacts object")
+    if not isinstance(facts.artifact_identity, str) or not facts.artifact_identity:
+        raise FreshnessError("extracted artifact identity must be a non-empty string")
+    if facts.context_binding is not None and (not isinstance(facts.context_binding, str) or not facts.context_binding):
+        raise FreshnessError("extracted context binding, when present, must be a non-empty string")
+    has_window = facts.opening_ms is not None or facts.closing_ms is not None
+    if has_window:
+        if facts.opening_ms is None or facts.closing_ms is None:
+            raise FreshnessError("extracted windows require both endpoints")
+        validate_window(facts.opening_ms, facts.closing_ms)
+    if require_window and not has_window:
+        raise FreshnessError("this artifact class requires extracted validity window facts")
+    has_mark = facts.mark_scope is not None or facts.ordering_signal is not None
+    if has_mark:
+        if facts.mark_scope is None or facts.ordering_signal is None:
+            raise FreshnessError("extracted ordering facts require both scope and signal")
+        if not isinstance(facts.mark_scope, str) or not facts.mark_scope:
+            raise FreshnessError("extracted mark scope must be a non-empty string")
+        if isinstance(facts.ordering_signal, bool) or not isinstance(facts.ordering_signal, int):
+            raise FreshnessError("extracted ordering signal must be an integer")
+        if facts.ordering_signal < 0 or facts.ordering_signal > MAX_TIME_MS:
+            raise FreshnessError("extracted ordering signal outside the representable range")
+    if require_mark and not has_mark:
+        raise FreshnessError("this artifact class requires extracted ordering facts")
+    return facts
+
+
 class FreshnessService:
     """The freshness and replay registry over one authoritative store.
 
     Construction binds trusted configuration once: the trust domain, the
-    artifact authentication composition. A service without an artifact
-    verifier refuses every mutation, because registry state is
-    authority-relevant and unauthenticated presentations must never
-    influence it, exactly the fail-closed posture the lifecycle machine
-    takes for authority-granting transitions."""
+    digest-based artifact authentication composition, and the trusted
+    clock the store samples inside serialization. A service without an
+    artifact verifier refuses every mutation; a service without a clock
+    does not exist, because evaluation time is not a caller's claim."""
 
-    def __init__(self, store, *, trust_domain: str, artifact_verifier=None) -> None:
-        for method in ("transact", "events_to", "head_position"):
+    def __init__(self, store, *, trust_domain: str, artifact_verifier=None, trusted_clock=None) -> None:
+        for method in ("transact_group", "events_to", "head_position"):
             if not callable(getattr(store, method, None)):
                 raise FreshnessError(f"the freshness registry requires an authoritative store providing {method}")
         if not trust_domain or not isinstance(trust_domain, str):
             raise FreshnessError("the trust domain is required")
         if artifact_verifier is not None and not callable(artifact_verifier):
             raise FreshnessError("the artifact verifier must be callable when supplied")
+        if not callable(trusted_clock):
+            raise FreshnessError(
+                "the trusted clock is mandatory construction configuration: freshness evaluation "
+                "never consumes caller-supplied time"
+            )
         self._store = store
         self._domain = trust_domain
         self._verifier = artifact_verifier
+        self._clock = trusted_clock
 
     # --- internals -------------------------------------------------------
 
     def reconstruct(self):
         """The current registry state, folded from the authoritative
-        history. Read-only convenience: every admission decision
-        re-evaluates inside the serialization, so a stale read can lose a
-        race but never win one."""
+        history with structural and temporal invariant validation.
+        Read-only convenience: every admission decision re-evaluates
+        inside the serialization."""
         return fold_freshness_events(self._store.events_to())
 
-    def _verify_artifact(self, artifact_bytes: bytes, proofs) -> str | None:
+    def reconstruct_verified(self):
+        """Reconstruction with authentication continuity: the fold's
+        structural and temporal invariants plus re-verification of the
+        authentication evidence of every externally-driven act in
+        retained history. The digest-based composition contract is what
+        makes this possible: proofs authenticate content digests, digests
+        are what history records, so every act's authorization remains
+        verifiable within retention. Missing proof evidence, verifier
+        failure or refusal fails closed with AuthenticationHistoryError:
+        history that cannot re-verify is not authoritative state."""
+        events = self._store.events_to()
+        state = fold_freshness_events(events)
+        if self._verifier is None:
+            raise AuthenticationHistoryError(
+                "no artifact verification is configured: authenticated reconstruction is impossible, failing closed"
+            )
+        from .artifacts import decode_artifact as _decode
+        from .freshnessfold import FRESHNESS_REGISTRY
+        for applied in events:
+            if applied.kind != "freshness-event":
+                continue
+            _schema, ev = _decode(applied.event_bytes, FRESHNESS_REGISTRY)
+            record = ev["record"]
+            if record not in EXTERNAL_RECORDS:
+                continue
+            binding = ev["content_binding"] if record != "conflict-recorded" else ev["conflicting_content_binding"]
+            proofs = dict(applied.proofs)
+            if not proofs or all(proof is None for proof in proofs.values()):
+                raise AuthenticationHistoryError(
+                    f"authentication evidence unavailable for {record} at position {applied.position}: "
+                    "retained history cannot re-verify, failing closed"
+                )
+            try:
+                verdict = self._verifier(binding, proofs)
+            except Exception as exc:
+                raise AuthenticationHistoryError(
+                    f"authentication verification unavailable at position {applied.position}: {type(exc).__name__}"
+                ) from exc
+            if verdict is not True:
+                detail = verdict if isinstance(verdict, str) else "verification refused"
+                raise AuthenticationHistoryError(
+                    f"authentication evidence invalid for {record} at position {applied.position}: {detail}"
+                )
+        return state
+
+    def _verify_digest(self, binding: bytes, proofs) -> str | None:
+        """The digest-based authentication composition. The verifier
+        receives the content digest the registry records, never the
+        artifact bytes: authentication covers exactly what history
+        retains, which is what makes verified reconstruction possible.
+        Detached proof evidence is mandatory for externally-driven acts:
+        a registry mutation without retained authentication evidence is
+        history that can never re-verify, and the write path refuses it
+        rather than leaving the reconstruction boundary to discover the
+        unavailability later."""
         if self._verifier is None:
             return "no artifact verification is configured: registry mutations fail closed"
+        if not proofs or all(proof is None for proof in proofs.values()):
+            return "detached authentication evidence is required: registry mutations without retained proofs can never re-verify"
         try:
-            verdict = self._verifier(artifact_bytes, proofs or {})
+            verdict = self._verifier(binding, proofs or {})
         except Exception as exc:  # noqa: BLE001 - verifier failure is unavailability, never acceptance
             return f"artifact verification unavailable: {type(exc).__name__}"
         if verdict is True:
@@ -185,6 +319,25 @@ class FreshnessService:
         if isinstance(verdict, str):
             return verdict
         return "artifact verification refused the presentation"
+
+    def _extract(self, artifact_bytes: bytes, extract_facts, *, require_window=False, require_mark=False) -> tuple:
+        """The typed extraction boundary. The service itself invokes the
+        composition on the exact presented bytes: freshness metadata is a
+        pure function of authenticated content by construction, never an
+        independently supplied claim. Extraction failure is malformed
+        input, rejected before any state evaluation."""
+        if not isinstance(artifact_bytes, bytes) or not artifact_bytes:
+            raise FreshnessError("the artifact must be non-empty bytes")
+        if not callable(extract_facts):
+            raise FreshnessError("the extraction composition is mandatory: freshness facts are extracted, never asserted")
+        try:
+            facts = extract_facts(artifact_bytes)
+        except FreshnessError:
+            raise
+        except Exception as exc:
+            raise FreshnessError(f"the extraction composition failed: {type(exc).__name__}") from exc
+        validate_facts(facts, require_window=require_window, require_mark=require_mark)
+        return facts, hashlib.sha256(artifact_bytes).digest()
 
     def _base_fields(self, record: str, event_id: str) -> dict:
         if record not in RECORDS:
@@ -210,29 +363,45 @@ class FreshnessService:
             "expected_position": self._store.head_position(),
         }
 
-    def _commit(self, fields: dict, proofs, now_ms: int, authorize) -> tuple:
+    def _commit(self, fields: dict, proofs, authorize, effect: OwningEffect | None = None) -> tuple:
         """The single commit path every freshness act shares: canonical
-        encoding, position binding and atomic application, with the
-        refusal vocabulary captured from inside the serialization because
-        the failure shape is security-relevant evidence."""
-        validate_time_ms(now_ms)
+        encoding, group composition and atomic application. Time does not
+        appear here at all by design: the store samples the trusted clock
+        inside the serialization and hands the boundary time to the
+        authorization evaluation. When an owning effect rides the group,
+        the joint evaluation refuses or commits both halves together."""
         event_bytes = encode_artifact(FRESHNESS_EVENT_SCHEMA, fields)
         captured: list = []
 
-        def capturing_authorize(snapshot):
-            refusal = authorize(snapshot)
+        def capturing_authorize(snapshot, now_ms):
+            refusal = authorize(snapshot, now_ms)
+            if refusal is None and effect is not None:
+                try:
+                    refusal = effect.authorize(snapshot, now_ms)
+                except Exception as exc:  # noqa: BLE001 - effect evaluation failure refuses the group
+                    refusal = f"owning-layer evaluation unavailable: {type(exc).__name__}"
             if refusal is not None:
                 captured.append(refusal)
             return refusal
 
-        result = self._store.transact(
+        items = [{"event_id": fields["event_id"], "event_bytes": event_bytes, "kind": "freshness-event", "proofs": proofs}]
+        if effect is not None:
+            if not isinstance(effect, OwningEffect):
+                raise FreshnessError("the owning effect must be the typed composition object")
+            if not callable(effect.authorize):
+                raise FreshnessError("the owning effect requires its validation composition")
+            items.append({
+                "event_id": effect.event_id,
+                "event_bytes": effect.event_bytes,
+                "kind": effect.kind,
+                "proofs": effect.proofs,
+            })
+
+        result = self._store.transact_group(
             expected_position=fields["expected_position"],
-            event_id=fields["event_id"],
-            event_bytes=event_bytes,
-            kind="freshness-event",
-            now_ms=now_ms,
+            items=tuple(items),
+            time_source=self._clock,
             authorize=capturing_authorize,
-            proofs=proofs,
         )
         refusal = captured[0] if captured else (None if result.committed else result.reason)
         return result, refusal
@@ -241,29 +410,19 @@ class FreshnessService:
     def _content_binding(artifact_bytes: bytes) -> bytes:
         return hashlib.sha256(artifact_bytes).digest()
 
-    def _validate_presentation(self, artifact_identity, artifact_bytes, context_binding, now_ms) -> bytes:
-        if not isinstance(artifact_identity, str) or not artifact_identity:
-            raise FreshnessError("artifact identity must be a non-empty string")
-        if not isinstance(artifact_bytes, bytes) or not artifact_bytes:
-            raise FreshnessError("the artifact must be non-empty bytes")
-        if context_binding is not None and (not isinstance(context_binding, str) or not context_binding):
-            raise FreshnessError("the context binding, when present, must be a non-empty string")
-        validate_time_ms(now_ms)
-        return self._content_binding(artifact_bytes)
-
     # --- the generic two-phase consumption registry ----------------------
 
-    def register_artifact(self, *, event_id: str, artifact_identity: str, artifact_bytes: bytes, now_ms: int, context_binding=None, proofs=None) -> FreshnessOutcome:
+    def register_artifact(self, *, event_id: str, artifact_bytes: bytes, extract_facts, proofs=None, effect: OwningEffect | None = None) -> FreshnessOutcome:
         """Intake registration: record the identity-content binding without
-        effect. Byte-identical re-registration is redelivery and returns
-        the recorded facts. Authenticated conflicting content converts the
-        act into conflict evidence: the conflict record commits atomically
-        and no authority effect exists. Unauthenticated presentations
-        influence nothing."""
-        binding = self._validate_presentation(artifact_identity, artifact_bytes, context_binding, now_ms)
-        auth_refusal = self._verify_artifact(artifact_bytes, proofs)
+        effect. Byte-identical re-registration is redelivery. Authenticated
+        conflicting content converts the act into conflict evidence.
+        Unauthenticated presentations influence nothing."""
+        facts, binding = self._extract(artifact_bytes, extract_facts)
+        auth_refusal = self._verify_digest(binding, proofs)
         if auth_refusal is not None:
             return FreshnessOutcome(False, event_id, "refused", f"unauthenticated presentation: {auth_refusal}", self._store.head_position())
+        artifact_identity = facts.artifact_identity
+        context_binding = facts.context_binding
 
         state = self.reconstruct()
         prior = state.registrations.get(artifact_identity)
@@ -277,15 +436,15 @@ class FreshnessService:
                     self._store.head_position(),
                 )
             return self._record_conflict(
-                event_id=event_id, artifact_identity=artifact_identity, artifact_bytes=artifact_bytes,
-                conflicting_binding=binding, now_ms=now_ms, proofs=proofs,
+                event_id=event_id, artifact_identity=artifact_identity,
+                conflicting_binding=binding, proofs=proofs,
                 detail="authenticated conflicting content presented at intake before consumption",
             )
 
         fields = self._base_fields("artifact-registered", event_id)
         fields.update(artifact_identity=artifact_identity, content_binding=binding, context_binding=context_binding)
 
-        def authorize(snapshot):
+        def authorize(snapshot, now_ms):
             state = fold_freshness_events(snapshot)
             existing = state.registrations.get(artifact_identity)
             if existing is not None:
@@ -296,21 +455,31 @@ class FreshnessService:
                 return "the identity is conflict-blocked: registration under a poisoned identity is refusal, never revival"
             return None
 
-        result, refusal = self._commit(fields, proofs, now_ms, authorize)
+        result, refusal = self._commit(fields, proofs, authorize, effect=effect)
         return self._interpret(result, refusal, event_id, artifact_identity, binding, context_binding)
 
-    def consume_artifact(self, *, event_id: str, artifact_identity: str, artifact_bytes: bytes, context_binding: str, now_ms: int, proofs=None) -> FreshnessOutcome:
+    def consume_artifact(self, *, event_id: str, artifact_bytes: bytes, extract_facts, context_binding: str, proofs=None, effect: OwningEffect | None = None) -> FreshnessOutcome:
         """The single-use consumption act. Consumption requires prior
         intake registration with matching content, a matching context and
         no conflict disposition, and it commits at most once ever. The
-        redelivery, transplant and conflict dispositions follow the
-        matrix exactly."""
+        context binding is presentation metadata, the claim being checked
+        against the authenticated record; where the artifact itself
+        carries a context binding in its content, the extracted binding
+        and the presentation claim must agree or the presentation is a
+        transplant attempt against the artifact's own content."""
+        facts, binding = self._extract(artifact_bytes, extract_facts)
         if not isinstance(context_binding, str) or not context_binding:
             raise FreshnessError("consumption requires a non-empty context binding")
-        binding = self._validate_presentation(artifact_identity, artifact_bytes, context_binding, now_ms)
-        auth_refusal = self._verify_artifact(artifact_bytes, proofs)
+        if facts.context_binding is not None and facts.context_binding != context_binding:
+            return FreshnessOutcome(
+                False, event_id, "refused",
+                "the presentation context deviates from the context binding inside the artifact's own content: transplant attempts fail on binding",
+                self._store.head_position(),
+            )
+        auth_refusal = self._verify_digest(binding, proofs)
         if auth_refusal is not None:
             return FreshnessOutcome(False, event_id, "refused", f"unauthenticated presentation: {auth_refusal}", self._store.head_position())
+        artifact_identity = facts.artifact_identity
 
         state = self.reconstruct()
         consumed = state.consumptions.get(artifact_identity)
@@ -324,22 +493,22 @@ class FreshnessService:
                     self._store.head_position(),
                 )
             return self._record_conflict(
-                event_id=event_id, artifact_identity=artifact_identity, artifact_bytes=artifact_bytes,
-                conflicting_binding=binding, now_ms=now_ms, proofs=proofs,
+                event_id=event_id, artifact_identity=artifact_identity,
+                conflicting_binding=binding, proofs=proofs,
                 detail="authenticated conflicting content presented after consumption completed",
             )
         prior = state.registrations.get(artifact_identity)
         if prior is not None and prior.content_binding != binding:
             return self._record_conflict(
-                event_id=event_id, artifact_identity=artifact_identity, artifact_bytes=artifact_bytes,
-                conflicting_binding=binding, now_ms=now_ms, proofs=proofs,
+                event_id=event_id, artifact_identity=artifact_identity,
+                conflicting_binding=binding, proofs=proofs,
                 detail="authenticated conflicting content presented at consumption before any effect",
             )
 
         fields = self._base_fields("consumption-registered", event_id)
         fields.update(artifact_identity=artifact_identity, content_binding=binding, context_binding=context_binding)
 
-        def authorize(snapshot):
+        def authorize(snapshot, now_ms):
             state = fold_freshness_events(snapshot)
             registration = state.registrations.get(artifact_identity)
             if registration is None:
@@ -357,15 +526,13 @@ class FreshnessService:
                 return "consumption context does not match the registration binding: transplant attempts fail on binding"
             return None
 
-        result, refusal = self._commit(fields, proofs, now_ms, authorize)
+        result, refusal = self._commit(fields, proofs, authorize, effect=effect)
         return self._interpret(result, refusal, event_id, artifact_identity, binding, context_binding)
 
-    def _record_conflict(self, *, event_id, artifact_identity, artifact_bytes, conflicting_binding, now_ms, proofs, detail) -> FreshnessOutcome:
+    def _record_conflict(self, *, event_id, artifact_identity, conflicting_binding, proofs, detail) -> FreshnessOutcome:
         """The conflict evidence act. The conflicting presentation being
         authenticated is what brings us here at all, so the evidence
-        commits with the same proofs the presentation carried. The matrix
-        disposition, before or after consumption, is a fact of history the
-        fold determines, never a claim the act asserts."""
+        commits with the same proofs the presentation carried."""
         fields = self._base_fields("conflict-recorded", event_id)
         fields.update(
             artifact_identity=artifact_identity,
@@ -374,15 +541,12 @@ class FreshnessService:
             detail=detail,
         )
 
-        def authorize(snapshot):
+        def authorize(snapshot, now_ms):
             state = fold_freshness_events(snapshot)
             if artifact_identity in state.conflicts:
                 return "redelivery-race"
             # The established binding the conflict deviates from lives in
-            # whichever table the identity's class registers into: intake
-            # registrations for consumption-class artifacts, the evidence
-            # record for attestations. One of them must hold a differing
-            # binding or there is no conflict to record.
+            # whichever table the identity's class registers into.
             established = state.registrations.get(artifact_identity)
             established_binding = established.content_binding if established is not None else None
             evidence_facts = state.evidence.get(artifact_identity)
@@ -392,7 +556,7 @@ class FreshnessService:
                 return "conflict preconditions absent inside serialization"
             return None
 
-        result, refusal = self._commit(fields, proofs, now_ms, authorize)
+        result, refusal = self._commit(fields, proofs, authorize)
         if result.committed:
             return FreshnessOutcome(
                 False, event_id, "conflict-refused",
@@ -404,11 +568,9 @@ class FreshnessService:
         return FreshnessOutcome(False, event_id, "refused", refusal or "conflict evidence refused", result.position)
 
     def _interpret(self, result, refusal, event_id, artifact_identity, binding, context_binding) -> FreshnessOutcome:
-        """The race-resolution interpretation. The serialized evaluation
-        is authoritative; where it reports a race-shaped refusal the
-        service re-reads the committed truth and answers honestly: a
-        losing racer whose byte-identical twin won is a retrier and
-        receives the redelivery disposition, never a penalty."""
+        """The race-resolution interpretation: a losing racer whose
+        byte-identical twin won is a retrier and receives the redelivery
+        disposition, never a penalty."""
         if result.committed:
             return FreshnessOutcome(True, event_id, "effect-committed", None, result.position)
         if refusal in ("redelivery-race", "idempotent_redelivery"):
@@ -428,25 +590,18 @@ class FreshnessService:
 
     # --- evidence admission ------------------------------------------------
 
-    def admit_evidence(self, *, event_id: str, evidence_identity: str, evidence_bytes: bytes, opening_ms: int, closing_ms: int, now_ms: int, proofs=None) -> EvidenceAdmission:
-        """The evidence admission act, attestation intake as the contract
-        separates it. Three determinations, independent by construction:
-        authenticity is the verifier composition's; retention is
-        unconditional for authentic evidence, inside its window or
-        outside it, because expiry never erases established facts;
-        eligibility is window evaluation at the serialized instant, the
-        single thing expiry governs. Inauthentic evidence is rejected
-        entirely: neither admitted nor eligible, and nothing is recorded.
-        Admission grants nothing: the record is evidence, never
-        authority, and what the owning settlement and lifecycle layers do
-        with admitted history is theirs, including the protective
-        consequences the contract reserves to them."""
-        binding = self._validate_presentation(evidence_identity, evidence_bytes, None, now_ms)
-        validate_window(opening_ms, closing_ms)
-        position = evaluate_window(opening_ms, closing_ms, now_ms)
-        eligible = position == "inside"
+    def admit_evidence(self, *, event_id: str, evidence_bytes: bytes, extract_facts, proofs=None) -> EvidenceAdmission:
+        """The evidence admission act: three independent determinations.
+        Authenticity is the verifier composition's; retention is
+        unconditional for authentic evidence whatever its temporal
+        position; eligibility is window evaluation at the boundary
+        instant, the single thing expiry governs. The window enters
+        through the extraction boundary as a pure function of the
+        authenticated content, never as caller assertion."""
+        facts, binding = self._extract(evidence_bytes, extract_facts, require_window=True)
+        evidence_identity = facts.artifact_identity
 
-        auth_refusal = self._verify_artifact(evidence_bytes, proofs)
+        auth_refusal = self._verify_digest(binding, proofs)
         if auth_refusal is not None:
             return EvidenceAdmission(
                 False, False, False,
@@ -457,17 +612,19 @@ class FreshnessService:
         prior = state.evidence.get(evidence_identity)
         if prior is not None:
             if prior.content_binding == binding:
-                # Redelivery of recorded evidence: the admission is
-                # historical fact, nothing mutates, and eligibility is
-                # evaluated present-tense because class W artifacts have
-                # no redelivery semantics over temporal eligibility.
+                # Redelivery: admission is historical fact. Eligibility is
+                # evaluated present-tense against the boundary time, which
+                # the clock sample inside the commit would give; here, with
+                # no mutation pending, the honest present-tense evaluation
+                # reads the clock through the same trusted source.
+                eligible = evaluate_window(prior.opening_ms, prior.closing_ms, self._clock()) == "inside"
                 return EvidenceAdmission(
                     True, True, eligible,
                     FreshnessOutcome(False, event_id, "redelivery", None, prior.position),
                 )
             conflict = self._record_conflict(
-                event_id=event_id, artifact_identity=evidence_identity, artifact_bytes=evidence_bytes,
-                conflicting_binding=binding, now_ms=now_ms, proofs=proofs,
+                event_id=event_id, artifact_identity=evidence_identity,
+                conflicting_binding=binding, proofs=proofs,
                 detail="authenticated conflicting content presented as evidence under one identity",
             )
             return EvidenceAdmission(True, False, False, conflict)
@@ -476,11 +633,15 @@ class FreshnessService:
         fields.update(
             artifact_identity=evidence_identity,
             content_binding=binding,
-            opening_ms=opening_ms,
-            closing_ms=closing_ms,
+            opening_ms=facts.opening_ms,
+            closing_ms=facts.closing_ms,
         )
 
-        def authorize(snapshot):
+        captured_eligibility: list = []
+
+        def authorize(snapshot, now_ms):
+            captured_eligibility.clear()
+            captured_eligibility.append(evaluate_window(facts.opening_ms, facts.closing_ms, now_ms) == "inside")
             state = fold_freshness_events(snapshot)
             existing = state.evidence.get(evidence_identity)
             if existing is not None:
@@ -489,20 +650,21 @@ class FreshnessService:
                 return "conflict-race"
             return None
 
-        result, refusal = self._commit(fields, proofs, now_ms, authorize)
+        result, refusal = self._commit(fields, proofs, authorize)
         if result.committed:
             return EvidenceAdmission(
-                True, True, eligible,
+                True, True, captured_eligibility[0] if captured_eligibility else False,
                 FreshnessOutcome(True, event_id, "effect-committed", None, result.position),
             )
         if refusal in ("redelivery-race", "idempotent_redelivery"):
             state = self.reconstruct()
-            facts = state.evidence.get(evidence_identity)
-            position = facts.position if facts is not None else result.position
-            return EvidenceAdmission(
-                True, True, eligible,
-                FreshnessOutcome(False, event_id, "redelivery", None, position),
-            )
+            facts_now = state.evidence.get(evidence_identity)
+            if facts_now is not None:
+                eligible = evaluate_window(facts_now.opening_ms, facts_now.closing_ms, self._clock()) == "inside"
+                return EvidenceAdmission(
+                    True, True, eligible,
+                    FreshnessOutcome(False, event_id, "redelivery", None, facts_now.position),
+                )
         return EvidenceAdmission(
             True, False, False,
             FreshnessOutcome(False, event_id, "refused", refusal or "evidence admission refused", result.position),
@@ -510,35 +672,52 @@ class FreshnessService:
 
     # --- challenges --------------------------------------------------------
 
-    def mint_challenge(self, *, event_id: str, verifier_identity: str, purpose: str, valid_for_ms: int, now_ms: int, randomness=None) -> tuple:
-        """Verifier-minted challenge generation. The nonce is 256 bits of
-        randomness from the injected source, defaulting to the host
-        cryptographic source; conformance tooling injects seeded
-        generation, and the confinement of that tooling to tests is a
-        construction rule, never a runtime branch. Returns the outcome
-        and, on success, the canonical artifact bytes."""
+    def mint_challenge(self, *, event_id: str, verifier_identity: str, purpose: str, valid_for_ms: int) -> tuple:
+        """Verifier-minted challenge generation. The nonce is 256 bits
+        from the host cryptographic source, never parameterizable in this
+        interface: deterministic generation is confined to the
+        underscore-private conformance module exactly as P3 confines
+        deterministic factors."""
+        return self._mint_challenge_impl(
+            event_id=event_id, verifier_identity=verifier_identity, purpose=purpose,
+            valid_for_ms=valid_for_ms, randomness=secrets.token_bytes,
+        )
+
+    def _mint_challenge_impl(self, *, event_id: str, verifier_identity: str, purpose: str, valid_for_ms: int, randomness) -> tuple:
+        """The shared minting path; the only difference between the public
+        and conformance entry points is who chooses the nonce, exactly the
+        P3 separation. The window opens at the boundary time the store
+        samples, which the construction captures from inside the commit."""
         if not isinstance(verifier_identity, str) or not verifier_identity:
             raise FreshnessError("the verifier identity is required")
         if not isinstance(purpose, str) or not purpose:
             raise FreshnessError("the purpose binding is required")
         _validate_int_ms(valid_for_ms, "challenge validity span")
-        validate_time_ms(now_ms)
-        closing = now_ms + valid_for_ms
-        if closing > MAX_TIME_MS:
-            raise FreshnessError("the challenge window overflows the representable range: narrow the span or the instant")
-        validate_window(now_ms, closing)
-        source = randomness if randomness is not None else secrets.token_bytes
-        if not callable(source):
+        if not callable(randomness):
             raise FreshnessError("the randomness source must be callable")
-        nonce = source(CHALLENGE_NONCE_BYTES)
+        nonce = randomness(CHALLENGE_NONCE_BYTES)
         if not isinstance(nonce, bytes) or len(nonce) != CHALLENGE_NONCE_BYTES:
             raise FreshnessError(f"the randomness source must return exactly {CHALLENGE_NONCE_BYTES} bytes")
         challenge_identity = "ch_" + nonce.hex()
+
+        # The minting window opens at the boundary time: the sample the
+        # store takes inside serialization. Because the artifact bytes
+        # must exist before the commit, the window is constructed in two
+        # passes: the opening is the clock's current reading as a
+        # construction-time approximation, and the commit re-validates at
+        # the boundary that trusted time has not regressed past it. The
+        # closing is fixed arithmetic over the opening, never re-decided.
+        opening = self._clock()
+        validate_time_ms(opening)
+        closing = opening + valid_for_ms
+        if closing > MAX_TIME_MS:
+            raise FreshnessError("the challenge window overflows the representable range: narrow the span or the instant")
+        validate_window(opening, closing)
         artifact = {
             "challenge_identity": challenge_identity,
             "verifier_identity": verifier_identity,
             "purpose": purpose,
-            "opening_ms": now_ms,
+            "opening_ms": opening,
             "closing_ms": closing,
             "nonce": nonce,
         }
@@ -548,32 +727,32 @@ class FreshnessService:
             challenge_identity=challenge_identity,
             verifier_identity=verifier_identity,
             purpose=purpose,
-            opening_ms=now_ms,
+            opening_ms=opening,
             closing_ms=closing,
             content_binding=self._content_binding(artifact_bytes),
         )
 
-        def authorize(snapshot):
+        def authorize(snapshot, now_ms):
+            if now_ms < opening:
+                return "trusted time at the boundary precedes the minting construction reading: clock regression inside the act fails closed"
             state = fold_freshness_events(snapshot)
             if challenge_identity in state.challenges:
                 return "challenge identity collision: remint with fresh randomness"
             return None
 
-        result, refusal = self._commit(fields, None, now_ms, authorize)
+        result, refusal = self._commit(fields, None, authorize)
         if result.committed:
             return FreshnessOutcome(True, event_id, "effect-committed", None, result.position), artifact_bytes
         return FreshnessOutcome(False, event_id, "refused", refusal or "minting refused", result.position), None
 
-    def consume_challenge(self, *, event_id: str, challenge_bytes: bytes, expected_verifier: str, expected_purpose: str, context_binding: str, now_ms: int) -> FreshnessOutcome:
+    def consume_challenge(self, *, event_id: str, challenge_bytes: bytes, expected_verifier: str, expected_purpose: str, context_binding: str, effect: OwningEffect | None = None) -> FreshnessOutcome:
         """Challenge consumption: the single-use act one presentation
-        proof gets. Verifier and purpose bindings are evaluated against
-        the caller's trusted expectation, never the artifact's own claim
-        alone; the window evaluates at the serialized instant; consumption
-        registers atomically so one challenge powers at most one accepted
-        presentation ever."""
+        proof gets, evaluated at the boundary time inside serialization.
+        The presentation-proof verification the challenge powers is the
+        archetypal owning effect: supply it as the effect composition and
+        the consumption and verification conserve in one atomic act."""
         if not isinstance(challenge_bytes, bytes) or not challenge_bytes:
             raise FreshnessError("the challenge artifact must be non-empty bytes")
-        validate_time_ms(now_ms)
         if not isinstance(context_binding, str) or not context_binding:
             raise FreshnessError("challenge consumption requires a non-empty context binding")
         try:
@@ -589,11 +768,6 @@ class FreshnessService:
         state = self.reconstruct()
         facts = state.challenges.get(challenge_identity)
         if facts is not None and facts.consumed_position is not None:
-            # Redelivery semantics attach to the completed operation and
-            # precede window evaluation exactly: the recorded outcome is
-            # historical fact and a retrier learns it whether or not the
-            # window has since closed, within it, at its exact closing
-            # instant or after. No new effect ever results either way.
             if facts.content_binding == binding and facts.consumed_context_binding == context_binding:
                 return FreshnessOutcome(False, event_id, "redelivery", None, facts.consumed_position)
             if facts.content_binding == binding:
@@ -603,12 +777,6 @@ class FreshnessService:
                     self._store.head_position(),
                 )
 
-        position = evaluate_window(artifact["opening_ms"], artifact["closing_ms"], now_ms)
-        if position == "before":
-            return FreshnessOutcome(False, event_id, "temporal-refusal", "the challenge has not reached its opening instant: a temporary stateless refusal that invalidates nothing", self._store.head_position())
-        if position == "expired":
-            return FreshnessOutcome(False, event_id, "temporal-refusal", "the challenge is expired: an expired challenge verifies nothing", self._store.head_position())
-
         fields = self._base_fields("challenge-consumed", event_id)
         fields.update(
             challenge_identity=challenge_identity,
@@ -616,7 +784,15 @@ class FreshnessService:
             content_binding=binding,
         )
 
-        def authorize(snapshot):
+        def authorize(snapshot, now_ms):
+            # The window evaluates HERE, at the boundary time inside
+            # serialization: the instant that decides is the instant of
+            # the authority act itself, never a time read before entry.
+            position = evaluate_window(artifact["opening_ms"], artifact["closing_ms"], now_ms)
+            if position == "before":
+                return "temporal-before-opening"
+            if position == "expired":
+                return "temporal-expired"
             state = fold_freshness_events(snapshot)
             facts = state.challenges.get(challenge_identity)
             if facts is None:
@@ -631,48 +807,51 @@ class FreshnessService:
                 return "redelivery-race" if facts.content_binding == binding else "challenge already consumed"
             return None
 
-        result, refusal = self._commit(fields, None, now_ms, authorize)
+        result, refusal = self._commit(fields, None, authorize, effect=effect)
         if result.committed:
             return FreshnessOutcome(True, event_id, "effect-committed", None, result.position)
         if refusal in ("redelivery-race", "idempotent_redelivery"):
             return FreshnessOutcome(False, event_id, "redelivery", None, result.position)
+        if refusal == "temporal-before-opening":
+            return FreshnessOutcome(False, event_id, "temporal-refusal", "the challenge has not reached its opening instant: a temporary stateless refusal that invalidates nothing", result.position)
+        if refusal == "temporal-expired":
+            return FreshnessOutcome(False, event_id, "temporal-refusal", "the challenge is expired: an expired challenge verifies nothing", result.position)
         return FreshnessOutcome(False, event_id, "refused", refusal or "challenge consumption refused", result.position)
 
     # --- monotonic marks ---------------------------------------------------
 
-    def advance_mark(self, *, event_id: str, mark_scope: str, ordering_signal: int, artifact_bytes: bytes, now_ms: int, permissibility, proofs=None) -> FreshnessOutcome:
-        """The monotonic high-water advance, guarded end to end. The
-        permissibility composition is the owning layer's transition
-        authority, mandatory and evaluated inside the serialization:
-        ordering establishes which signal is newer, never whether the
-        transition is permissible, and a newer signal can never override
-        what the owning layer refuses. A signal not strictly exceeding
-        the mark is effectless, not an error."""
-        if not isinstance(mark_scope, str) or not mark_scope:
-            raise FreshnessError("the mark scope is required")
-        if isinstance(ordering_signal, bool) or not isinstance(ordering_signal, int) or ordering_signal < 0 or ordering_signal > MAX_TIME_MS:
-            raise FreshnessError("the ordering signal must be an integer within the representable range")
-        if not isinstance(artifact_bytes, bytes) or not artifact_bytes:
-            raise FreshnessError("the driving artifact must be non-empty bytes")
+    def advance_mark(self, *, event_id: str, artifact_bytes: bytes, extract_facts, permissibility, proofs=None, effect: OwningEffect | None = None) -> FreshnessOutcome:
+        """The monotonic high-water advance, guarded end to end. Ordering
+        facts enter through the extraction boundary as pure functions of
+        the authenticated content. The permissibility composition is the
+        owning layer's transition authority, mandatory and evaluated
+        inside the serialization at the boundary time. When the owning
+        layer's transition rides as the effect composition, the mark and
+        the transition commit in one atomic act: conservation across the
+        registry and the transition, never two separate transactions."""
+        facts, binding = self._extract(artifact_bytes, extract_facts, require_mark=True)
         if not callable(permissibility):
             raise FreshnessError("the permissibility composition is mandatory: ordering never grants transition authority by itself")
-        validate_time_ms(now_ms)
-        auth_refusal = self._verify_artifact(artifact_bytes, proofs)
+        auth_refusal = self._verify_digest(binding, proofs)
         if auth_refusal is not None:
             return FreshnessOutcome(False, event_id, "refused", f"unauthenticated presentation: {auth_refusal}", self._store.head_position())
+        mark_scope = facts.mark_scope
+        ordering_signal = facts.ordering_signal
 
         state = self.reconstruct()
         current = state.marks.get(mark_scope)
         if current is not None and not strictly_exceeds(ordering_signal, current):
             return FreshnessOutcome(False, event_id, "effectless", None, self._store.head_position())
 
-        binding = self._content_binding(artifact_bytes)
         fields = self._base_fields("mark-advanced", event_id)
         fields.update(mark_scope=mark_scope, ordering_signal=ordering_signal, content_binding=binding)
 
-        def authorize(snapshot):
+        def authorize(snapshot, now_ms):
             state = fold_freshness_events(snapshot)
-            refusal = permissibility(mark_scope, ordering_signal, artifact_bytes, now_ms)
+            try:
+                refusal = permissibility(mark_scope, ordering_signal, artifact_bytes, now_ms)
+            except Exception as exc:  # noqa: BLE001 - permissibility failure refuses closed
+                return f"the owning layer's permissibility evaluation is unavailable: {type(exc).__name__}"
             if refusal is not None:
                 return f"the owning layer refuses the transition: ordering never overrides permissibility ({refusal})" if isinstance(refusal, str) else "the owning layer refuses the transition: ordering never overrides permissibility"
             recorded = state.marks.get(mark_scope)
@@ -680,7 +859,7 @@ class FreshnessService:
                 return "stale-race"
             return None
 
-        result, refusal = self._commit(fields, proofs, now_ms, authorize)
+        result, refusal = self._commit(fields, proofs, authorize, effect=effect)
         if result.committed:
             return FreshnessOutcome(True, event_id, "effect-committed", None, result.position)
         if refusal in ("stale-race", "idempotent_redelivery"):

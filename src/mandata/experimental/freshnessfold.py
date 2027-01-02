@@ -25,6 +25,23 @@ import dataclasses
 from .artifacts import ArtifactError, decode_artifact
 from .freshnessschemas import FRESHNESS_EVENT_SCHEMA, RECORDS
 
+
+def _validate_window_shape(opening_ms, closing_ms, pos) -> None:
+    """The fold's own window validation, duplicated small and deliberately
+    rather than imported from the service module: the fold is the read path
+    of record and must not depend on the write path's implementation.
+    Malformed windows in committed history are corruption, failing loud."""
+    if (
+        isinstance(opening_ms, bool)
+        or not isinstance(opening_ms, int)
+        or isinstance(closing_ms, bool)
+        or not isinstance(closing_ms, int)
+        or opening_ms < 0
+        or closing_ms < 0
+        or opening_ms >= closing_ms
+    ):
+        raise FreshnessFoldError(f"malformed validity window in history at position {pos}")
+
 FRESHNESS_REGISTRY = {("freshness-event", 1): FRESHNESS_EVENT_SCHEMA}
 
 
@@ -101,7 +118,17 @@ def fold_freshness_events(events) -> FreshnessState:
     marks: dict = {}
     challenges: dict = {}
     evidence: dict = {}
+    last_applied_ms = 0
     for applied in events:
+        # Application-time continuity across the whole sequence, every
+        # kind: the store enforces non-regression at write time, and
+        # reconstruction re-enforces it because continuity violations in
+        # retained history are tampering evidence, never data.
+        if applied.applied_at_ms < last_applied_ms:
+            raise FreshnessFoldError(
+                f"application-time regression in history at position {applied.position}: clock continuity is a write-time invariant history must preserve"
+            )
+        last_applied_ms = max(last_applied_ms, applied.applied_at_ms)
         if applied.kind != "freshness-event":
             continue
         try:
@@ -146,6 +173,7 @@ def fold_freshness_events(events) -> FreshnessState:
             challenge = ev["challenge_identity"]
             if challenge in challenges:
                 raise FreshnessFoldError(f"second minting of challenge {challenge!r} at position {pos}")
+            _validate_window_shape(ev["opening_ms"], ev["closing_ms"], pos)
             challenges[challenge] = ChallengeFacts(
                 verifier_identity=ev["verifier_identity"],
                 purpose=ev["purpose"],
@@ -164,12 +192,23 @@ def fold_freshness_events(events) -> FreshnessState:
             facts = challenges[challenge]
             if facts.consumed_position is not None:
                 raise FreshnessFoldError(f"second consumption of challenge {challenge!r} at position {pos}: conservation violated in history")
+            # The temporal invariant live evaluation enforces: consumption
+            # inside the window at the boundary instant. History violating
+            # it could not have been produced by the honest act, so it is
+            # corruption or tampering and reconstruction fails loud.
+            applied_at = applied.applied_at_ms
+            if not (facts.opening_ms <= applied_at < facts.closing_ms):
+                raise FreshnessFoldError(
+                    f"challenge consumption outside its window in history at position {pos}: "
+                    "the temporal invariant live evaluation enforces is violated, failing closed"
+                )
             challenges[challenge] = dataclasses.replace(facts, consumed_position=pos, consumed_context_binding=ev["context_binding"])
 
         elif record == "evidence-admitted":
             identity = ev["artifact_identity"]
             if identity in evidence:
                 raise FreshnessFoldError(f"second admission act under evidence identity {identity!r} at position {pos}")
+            _validate_window_shape(ev["opening_ms"], ev["closing_ms"], pos)
             evidence[identity] = EvidenceFacts(ev["content_binding"], ev["opening_ms"], ev["closing_ms"], pos)
 
         elif record == "mark-advanced":

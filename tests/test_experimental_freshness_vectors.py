@@ -22,7 +22,7 @@ VECTORS = json.loads(
 
 
 def test_format_and_inputs_pinned():
-    assert VECTORS["format"] == "experimental-freshness-vectors-v1"
+    assert VECTORS["format"] == "experimental-freshness-vectors-v2"
     assert VECTORS["trust_domain"] == gen.DOMAIN
     assert [bytes.fromhex(n) for n in VECTORS["nonces_hex"]] == gen.NONCES
     assert len(VECTORS["steps"]) == len(VECTORS["records"]) == 18
@@ -49,8 +49,9 @@ def test_vectors_regenerate_byte_identical_file():
     steps = gen.build_scenario()
     records = gen.execute_scenario(steps)
     document = {
-        "format": "experimental-freshness-vectors-v1",
+        "format": "experimental-freshness-vectors-v2",
         "trust_domain": gen.DOMAIN,
+        "authority_seed_hex": gen.AUTHORITY_SEED.hex(),
         "nonces_hex": [n.hex() for n in gen.NONCES],
         "steps": steps,
         "records": records,

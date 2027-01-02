@@ -278,6 +278,109 @@ class AuthoritativeStore:
             self._by_id[event_id] = bytes(event_bytes)
             return TransactResult(True, head + 1, "committed")
 
+    def transact_group(
+        self,
+        expected_position: int,
+        items: tuple,
+        time_source,
+        authorize,
+    ) -> TransactResult:
+        """The multi-event atomic mutation path. One serialized decision
+        commits every item in the group or none of them: this is the
+        composition primitive owning layers use when a transition and its
+        freshness facts must conserve together, because two separate
+        transactions are a check-then-act window however small.
+
+        Time is established INSIDE the serialization: time_source is a
+        trusted clock callable the store samples under the lock, before
+        evaluation, and the single sample governs authorization, continuity
+        checking and the recorded application time of every item alike.
+        A caller-supplied timestamp evaluated outside the boundary cannot
+        diverge from the committed time because it does not exist.
+
+        authorize receives the read-only snapshot and the boundary time:
+        authorize(snapshot, now_ms) returning a refusal string or None.
+        Evaluation of every item's preconditions happens in this one call,
+        so no item's acceptance can outlive another's refusal.
+
+        Idempotent re-delivery of the whole group: every event identity
+        already applied with byte-identical content reports idempotent
+        success without re-evaluation. Partial overlap is impossible for
+        atomic groups honestly constructed, so it refuses as conflict."""
+        self._check_not_authorizing()
+        if isinstance(expected_position, bool) or not isinstance(expected_position, int) or expected_position < 0:
+            raise StoreError("expected position must be a non-negative integer")
+        if not isinstance(items, (tuple, list)) or not items:
+            raise StoreError("a transaction group requires at least one item")
+        if not callable(time_source):
+            raise StoreError("the trusted time source must be callable")
+        if not callable(authorize):
+            raise StoreError("the authorization evaluation must be callable")
+        prepared = []
+        seen_ids = set()
+        for item in items:
+            event_id = item["event_id"]
+            event_bytes = item["event_bytes"]
+            kind = item["kind"]
+            proofs = item.get("proofs")
+            if not isinstance(event_id, str) or not event_id:
+                raise StoreError("events require a non-empty unique event identity")
+            if event_id in seen_ids:
+                raise StoreError("duplicate event identity within a transaction group")
+            seen_ids.add(event_id)
+            if kind not in ("registration-event", "effectiveness-act", "lifecycle-event", "freshness-event"):
+                raise StoreError("unknown event kind: the store admits registry, effectiveness, lifecycle and freshness events only")
+            if not isinstance(event_bytes, bytes):
+                raise TypeError("event bytes must be bytes")
+            proof_copy = {}
+            for role, proof in (proofs or {}).items():
+                if not isinstance(role, str) or not role:
+                    raise StoreError("proof roles must be non-empty strings")
+                if proof is not None and not isinstance(proof, bytes):
+                    raise TypeError("proofs must be bytes or None")
+                proof_copy[role] = bytes(proof) if proof is not None else None
+            prepared.append((event_id, bytes(event_bytes), kind, proof_copy))
+        with self._lock:
+            sample = time_source()
+            validate_time_ms(sample)
+            now_ms = sample
+            if now_ms < self._max_observed_ms:
+                return TransactResult(False, len(self._events), "clock_rollback")
+            priors = [(pid, self._by_id.get(pid)) for pid, _pbytes, _kind, _proofs in prepared]
+            existing = [(pid, prior) for pid, prior in priors if prior is not None]
+            if existing:
+                all_redelivered = len(existing) == len(prepared) and all(
+                    prior == pbytes for (pid, prior), (_pid2, pbytes, _k, _pr) in zip(existing, prepared)
+                )
+                if all_redelivered:
+                    self._max_observed_ms = max(self._max_observed_ms, now_ms)
+                    return TransactResult(True, len(self._events), "idempotent_redelivery")
+                return TransactResult(False, len(self._events), "event_conflict")
+            head = len(self._events)
+            if expected_position != head:
+                return TransactResult(False, head, "position_conflict")
+            self._max_observed_ms = max(self._max_observed_ms, now_ms)
+            self._local.authorizing = True
+            try:
+                refusal = authorize(tuple(self._events), now_ms)
+            finally:
+                self._local.authorizing = False
+            if refusal is not None:
+                return TransactResult(False, head, refusal)
+            for offset, (event_id, event_bytes, kind, proof_copy) in enumerate(prepared, start=1):
+                self._events.append(
+                    AppliedEvent(
+                        position=head + offset,
+                        event_id=event_id,
+                        event_bytes=event_bytes,
+                        kind=kind,
+                        proofs=MappingProxyType(proof_copy),
+                        applied_at_ms=now_ms,
+                    )
+                )
+                self._by_id[event_id] = event_bytes
+            return TransactResult(True, head + len(prepared), "committed")
+
     def events_to(self, position: int | None = None) -> tuple[AppliedEvent, ...]:
         """Immutable event history to a position (default: head). Positions
         are exact: negative values, non-integers and positions beyond the
