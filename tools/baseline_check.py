@@ -104,8 +104,19 @@ expected_states = {
     "fixture-t-claimed": "CLAIMED",
     "fixture-t-fresh": "AUTHORIZED",
 }
+# The fixture is an immutable reference artifact. SQLiteStore sets
+# journal_mode=WAL on open, which rewrites the database header even for
+# read-only inspection, so probing the fixture file directly would mutate
+# the very baseline this gate exists to protect. Every probe runs against
+# a temporary byte-copy; the original is never opened writable.
+import shutil
+import tempfile
+
+_fixture_copy = tempfile.NamedTemporaryFile(prefix="legacy-v050-probe-", suffix=".db", delete=False)
+_fixture_copy.close()
+shutil.copyfile(BASELINE / "fixtures" / "legacy-v050.db", _fixture_copy.name)
 try:
-    store = SQLiteStore(str(BASELINE / "fixtures" / "legacy-v050.db"))
+    store = SQLiteStore(_fixture_copy.name)
     bad = []
     for txid, want in expected_states.items():
         rec = store.get_tx(txid)
