@@ -1,0 +1,113 @@
+/**
+ * Trusted anchoring policies (EXPERIMENTAL).
+ * Mirrors the Python module exactly; see it for the contract narrative.
+ *
+ * Cadence and witness policies: constructed once, validated at
+ * construction, deeply immutable, never decision-time inputs. The format
+ * prescribes no numerical thresholds.
+ */
+
+export class PolicyError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "PolicyError";
+  }
+}
+
+function strictNonNegative(value: unknown, name: string): void {
+  if (!Number.isInteger(value)) {
+    throw new PolicyError(`${name} must be an integer`);
+  }
+  if ((value as number) < 0) {
+    throw new PolicyError(`${name} must be non-negative`);
+  }
+}
+
+export class TrustedCadencePolicy {
+  private readonly maxEvents: number;
+  private readonly maxMs: number;
+
+  constructor(maxUnanchoredEvents: number, maxUnanchoredMs: number) {
+    strictNonNegative(maxUnanchoredEvents, "maxUnanchoredEvents");
+    strictNonNegative(maxUnanchoredMs, "maxUnanchoredMs");
+    if (maxUnanchoredEvents === 0 && maxUnanchoredMs === 0) {
+      throw new PolicyError("a cadence policy with both limits zero forbids all operation: configuration error");
+    }
+    this.maxEvents = maxUnanchoredEvents;
+    this.maxMs = maxUnanchoredMs;
+  }
+
+  get maxUnanchoredEvents(): number {
+    return this.maxEvents;
+  }
+
+  get maxUnanchoredMs(): number {
+    return this.maxMs;
+  }
+}
+
+export class TrustedWitnessPolicy {
+  private readonly witnesses: Map<string, Buffer> = new Map();
+  private readonly quorum: number;
+  private readonly assumptions: readonly string[];
+
+  constructor(witnesses: Readonly<Record<string, Buffer>>, requiredCount: number, independenceAssumptions: readonly string[]) {
+    const entries = Object.entries(witnesses ?? {});
+    for (const [identity, key] of entries) {
+      if (typeof identity !== "string" || identity.length === 0) {
+        throw new PolicyError("witness identities must be non-empty strings");
+      }
+      if (!Buffer.isBuffer(key) || key.length !== 32) {
+        throw new PolicyError("witness verify keys must be 32-byte ed25519 keys");
+      }
+      // Copies at construction: caller buffers are shared storage, and
+      // trusted configuration never shares storage with callers.
+      this.witnesses.set(identity, Buffer.from(key));
+    }
+    if (!Number.isInteger(requiredCount) || requiredCount < 0) {
+      throw new PolicyError("required count must be a non-negative integer");
+    }
+    if (entries.length > 0) {
+      if (requiredCount < 1) {
+        throw new PolicyError("a non-empty witness policy requires a quorum of at least one");
+      }
+      if (requiredCount > entries.length) {
+        throw new PolicyError("the quorum cannot exceed the configured witnesses");
+      }
+    } else if (requiredCount !== 0) {
+      throw new PolicyError("an empty witness policy cannot demand a quorum");
+    }
+    const assumptions = [...(independenceAssumptions ?? [])];
+    for (const assumption of assumptions) {
+      if (typeof assumption !== "string" || assumption.length === 0) {
+        throw new PolicyError("independence assumptions must be non-empty strings");
+      }
+    }
+    if (entries.length > 0 && assumptions.length === 0) {
+      throw new PolicyError(
+        "a non-empty witness policy requires explicit independence assumptions: " +
+          "witnesses without stated independence are assertion without argument",
+      );
+    }
+    this.quorum = requiredCount;
+    this.assumptions = assumptions;
+  }
+
+  verifyKey(witnessIdentity: string): Buffer | null {
+    const key = this.witnesses.get(witnessIdentity);
+    // Copies out as well as in: verification shares nothing mutable.
+    return key === undefined ? null : Buffer.from(key);
+  }
+
+  get requiredCount(): number {
+    return this.quorum;
+  }
+
+  get witnessCount(): number {
+    return this.witnesses.size;
+  }
+
+  get independenceAssumptions(): readonly string[] {
+    return [...this.assumptions];
+  }
+}
