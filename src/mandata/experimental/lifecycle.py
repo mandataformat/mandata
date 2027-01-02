@@ -81,6 +81,17 @@ class FactorCustody:
     recording and never leave it except for in-boundary recomputation;
     no event, log or public representation carries them.
 
+    The durability distinction is explicit because the guarantees differ
+    absolutely. Durable custody binds a persistence backend: material
+    survives process restart, and the ordering contract below is
+    meaningful. Ephemeral custody is memory-only reference custody: its
+    availability guarantees die with the process, nothing it holds is
+    recoverable after restart, and no composition may present enforcement
+    under ephemeral custody as durable recovery capability. Ephemeral
+    custody exists for single-process demonstration and conformance
+    generation, and the durability property says which kind is in use so
+    the distinction is inspectable rather than assumed.
+
     The persistence integration enforces the custody architecture's
     ordering contract: confidential material is persisted before or
     atomically with the authority transition that depends on it, never
@@ -134,6 +145,38 @@ class FactorCustody:
             opening.slot,
             opening.context,
             content_bytes,
+            opening.factor,
+            expected_profile=opening.profile,
+        )
+        return hmac.compare_digest(recomputed, commitment)
+
+    @property
+    def durability(self) -> str:
+        """Which custody class this boundary is: "durable" with a
+        persistence backend bound, "ephemeral" without. The distinction is
+        part of the custody posture the architecture requires deployments
+        to state, and reporting surfaces carry it so ephemeral enforcement
+        is never presented as durable recovery."""
+        return "durable" if self._persistence is not None else "ephemeral"
+
+    def opening_consistent(self, commitment: bytes) -> bool:
+        """The dispatch-enforcement query: is mandatory opening material
+        for this commitment both present AND consistent, where consistent
+        means the retained material recomputes exactly the commitment it
+        is held under. Presence without consistency is corruption or
+        tampering, not availability, and the distinction matters because
+        a custody boundary answering present-but-wrong would authorize
+        dispatch against content that cannot be shown."""
+        opening = self._factors.get(commitment)
+        if opening is None:
+            return False
+        from .commitments import recompute_commitment
+
+        recomputed = recompute_commitment(
+            opening.purpose,
+            opening.slot,
+            opening.context,
+            opening.content,
             opening.factor,
             expected_profile=opening.profile,
         )
@@ -904,11 +947,15 @@ class LifecycleService:
                     )
                 if approval.version_binding != version:
                     return "the approval binds a different version: approval transplant across versions refuses"
-                if approval.valid_until_ms and now_ms > approval.valid_until_ms:
+                if now_ms >= approval.valid_until_ms:
                     # Validity is boundary-dependent, and this boundary is
                     # authorization: the approval must be valid here exactly
                     # as at intake and at claim, per section 4.7. An approval
-                    # valid at intake is not thereby valid forever.
+                    # valid at intake is not thereby valid forever. The
+                    # comparison is the MMF exclusive-expiry rule shared
+                    # across every validity window in the format: valid
+                    # strictly before valid_until_ms, expired at the exact
+                    # instant and after, exactly as intake evaluates it.
                     return "the approval's validity window has lapsed at the authorization boundary"
             lin = state.lineages[lineage]
             if lin.recurring:
@@ -1005,7 +1052,11 @@ class LifecycleService:
                         "the consumption binding is broken: the approval powering this authorization "
                         "was not validly consumed for this specific authorization"
                     )
-                if approval.valid_until_ms and now_ms > approval.valid_until_ms:
+                if now_ms >= approval.valid_until_ms:
+                    # The same exclusive-expiry rule as intake and
+                    # authorization: one validity convention across every
+                    # boundary, because divergent instants are exactly the
+                    # ambiguity a strict format exists to eliminate.
                     return "the approval's own validity window has lapsed"
             lin = auth_state.lineages[attempt.lineage]
             if lin.recurring:
@@ -1014,6 +1065,30 @@ class LifecycleService:
                     return "the occurrence entitlement is not reserved against this attempt"
             elif lin.entitlement != "reserved" or lin.entitlement_holder != transaction:
                 return "the entitlement is not reserved against this attempt"
+            # The custody architecture's dispatch rule is enforced here
+            # because this is the boundary it names: claim is where dispatch
+            # rights are acquired, and before dispatch, unavailable mandatory
+            # opening material blocks dispatch, because authorizing execution
+            # against unrecoverable evidence manufactures exactly the
+            # unaccountable execution the architecture exists to prevent.
+            # Presence is not enough: the material must recompute the very
+            # commitment this attempt executes against, because
+            # present-but-wrong material is corruption, not availability.
+            # After dispatch the temporal table inverts, which is why this
+            # check exists only here: loss after dispatch is an
+            # accountability limitation and never invalidates what executed.
+            if self._custody.opening_for(attempt.version) is None:
+                return (
+                    "mandatory custody material unavailable before dispatch: the version this "
+                    "attempt executes against has no opening material inside the custody boundary, "
+                    "and dispatch against unrecoverable evidence refuses"
+                )
+            if not self._custody.opening_consistent(attempt.version):
+                return (
+                    "custody material inconsistent with the committed version: the retained "
+                    "opening material does not recompute the commitment this attempt executes "
+                    "against, and dispatch against corruption refuses"
+                )
             # The claim precondition of section 4.4 is explicit: the boundary
             # re-verification passes in full INCLUDING the present-tense
             # inputs of section 4.7. Consumption here is as fail-closed as
@@ -1274,16 +1349,38 @@ class LifecycleService:
         version-recording must have its opening material inside the custody
         boundary, because a committed version without recoverable material
         is exactly the arrangement the persistence ordering exists to
-        prevent. Returns the committed count and the missing digests; a
-        deployment verifying recovery treats any missing entry as a
-        custody-consistency failure, detected rather than assumed away."""
+        prevent. Returns the committed count, the missing digests and the
+        custody durability class; a deployment verifying recovery treats
+        any missing entry as a custody-consistency failure, detected rather
+        than assumed away.
+
+        The report is a diagnostic surface, not the enforcement: enforcement
+        is the claim boundary refusing dispatch when mandatory material is
+        unavailable or inconsistent. The durability class is part of the
+        report because the consistency verdict means different things under
+        each class: under durable custody a clean report evidences recovery
+        capability across restart; under ephemeral custody it evidences
+        presence within this process lifetime only, and presenting the
+        latter as the former is exactly the overstatement the custody
+        architecture forbids."""
         state = fold_lifecycle_events(self._store_events())
         missing = [
             version.hex()
             for version in sorted(state.versions)
             if self._custody.opening_for(version) is None
         ]
-        return {"committed_versions": len(state.versions), "missing_custody": missing, "consistent": not missing}
+        inconsistent = [
+            version.hex()
+            for version in sorted(state.versions)
+            if self._custody.opening_for(version) is not None and not self._custody.opening_consistent(version)
+        ]
+        return {
+            "committed_versions": len(state.versions),
+            "missing_custody": missing,
+            "inconsistent_custody": inconsistent,
+            "consistent": not missing and not inconsistent,
+            "custody_durability": self._custody.durability,
+        }
 
     def verify_version_content(self, version: bytes, content_bytes: bytes) -> bool:
         """In-boundary verification of version content against its commitment.

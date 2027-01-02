@@ -262,12 +262,22 @@ def build_scenario():
          "now_ms": BASE_MS + 4000},
         {"op": "correct", "event_id": "evt-006", "lineage": "lineage-1", "content_seed": "l1-v2",
          "factor_index": 1, "now_ms": BASE_MS + 5000},
+        # The exclusive-expiry boundary, pinned in cross-language bytes:
+        # approval-2 expires at BASE_MS + 8001, and BOTH the authorization
+        # consuming it and the claim re-verifying it commit at exactly
+        # valid_until - 1, the last valid instant. The exact instant itself
+        # and the instant after are refusal paths pinned in the mirrored
+        # unit suites of both languages; what the vector corpus proves is
+        # that both implementations accept at the identical final instant
+        # with byte-identical events, because one validity convention
+        # diverging by a single millisecond anywhere would diverge the
+        # state history here.
         {"op": "intake", "event_id": "evt-007", "approval_id": "approval-2",
-         "version_of": {"lineage": "lineage-1"}, "valid_until": BASE_MS + 10 ** 8,
+         "version_of": {"lineage": "lineage-1"}, "valid_until": BASE_MS + 8001,
          "now_ms": BASE_MS + 6000},
         {"op": "authorize", "event_id": "evt-008", "transaction": "tx-2", "lineage": "lineage-1",
          "approval_id": "approval-2", "authorization_id": "authz-tx-2",
-         "now_ms": BASE_MS + 7000},
+         "now_ms": BASE_MS + 8000},
         {"op": "claim", "event_id": "evt-009", "transaction": "tx-2", "claimant": "dispatcher-1",
          "now_ms": BASE_MS + 8000},
         {"op": "observe", "event_id": "evt-010", "transaction": "tx-2", "outcome": "execution",

@@ -9,6 +9,7 @@ import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, type KeyObject } from "node:crypto";
 
 import { decodeArtifact, encodeArtifact } from "../src/experimental/artifacts";
+import { CommitmentOpening } from "../src/experimental/commitments";
 import {
   FactorCustody,
   LifecycleService,
@@ -1593,6 +1594,215 @@ describe("TestCustodyDurability", () => {
     };
     assert.ok(h.correct("lineage-1", "v1").accepted);
     assert.equal(versionsAtWrite, 0);
+  });
+});
+
+describe("TestCustodyDispatchEnforcement", () => {
+  // The custody architecture's dispatch rule, enforced rather than
+  // inspected: before dispatch, unavailable or inconsistent mandatory
+  // opening material refuses dispatch; after dispatch, material loss is
+  // an accountability limitation that never invalidates what executed.
+
+  function corruptCustody(h: AuthorizedHarness, version: Buffer): void {
+    const opening = h.custody.openingFor(version)!;
+    const corrupted = new CommitmentOpening({
+      commitment: version,
+      purpose: opening.purpose,
+      slot: opening.slot,
+      profile: opening.profile,
+      context: opening.context(),
+      content: opening.content(),
+      factor: Buffer.alloc(32),
+    });
+    (h.custody as unknown as { factors: Map<string, unknown> }).factors.set(version.toString("hex"), corrupted);
+  }
+
+  test("claim refuses when custody material unavailable", () => {
+    // Simulated restart with ephemeral custody: the committed version
+    // stands, the material is gone, and dispatch must refuse.
+    const h = new AuthorizedHarness();
+    h.setupAuthorized();
+    (h.custody as unknown as { factors: Map<string, unknown> }).factors.clear();
+    const outcome = h.service.claim({ eventId: h.eid("claim"), transaction: "tx-1", claimant: "d1", nowMs: h.clock });
+    assert.ok(!outcome.accepted);
+    assert.ok((outcome.refusal ?? "").includes("custody"));
+    const state = foldLifecycleEvents(h.store.eventsTo());
+    assert.equal(state.attempts.get("tx-1")!.state, "authorized");
+  });
+
+  test("claim refuses when custody material inconsistent", () => {
+    // Presence is not availability: material that does not recompute the
+    // commitment it is held under is corruption, not availability.
+    const h = new AuthorizedHarness();
+    const version = h.setupAuthorized();
+    corruptCustody(h, version);
+    const outcome = h.service.claim({ eventId: h.eid("claim"), transaction: "tx-1", claimant: "d1", nowMs: h.clock });
+    assert.ok(!outcome.accepted);
+    assert.ok((outcome.refusal ?? "").includes("inconsistent"));
+  });
+
+  test("claim proceeds with present consistent material", () => {
+    const h = new AuthorizedHarness();
+    h.setupAuthorized();
+    const outcome = h.service.claim({ eventId: h.eid("claim"), transaction: "tx-1", claimant: "d1", nowMs: h.clock });
+    assert.ok(outcome.accepted, outcome.refusal ?? "");
+  });
+
+  test("durability classes are explicit", () => {
+    const { mkdtempSync, rmSync } = require("node:fs") as typeof import("node:fs");
+    const { join } = require("node:path") as typeof import("node:path");
+    const { tmpdir } = require("node:os") as typeof import("node:os");
+    assert.equal(new FactorCustody().durability, "ephemeral");
+    const dir = mkdtempSync(join(tmpdir(), "custody-test-"));
+    try {
+      const durable = new FactorCustody(new SqliteFactorPersistence(join(dir, "c.sqlite")));
+      assert.equal(durable.durability, "durable");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("durable custody supports dispatch across restart", () => {
+    // The production-shaped composition: correct() persists before commit,
+    // a fresh process-lifetime's custody recovers the material from the
+    // durable backend, and dispatch proceeds, which ephemeral custody can
+    // never honestly offer.
+    const { mkdtempSync, rmSync } = require("node:fs") as typeof import("node:fs");
+    const { join } = require("node:path") as typeof import("node:path");
+    const { tmpdir } = require("node:os") as typeof import("node:os");
+    const dir = mkdtempSync(join(tmpdir(), "custody-test-"));
+    try {
+      const db = join(dir, "custody.sqlite");
+      const h = new AuthorizedHarness();
+      const custody = new FactorCustody(new SqliteFactorPersistence(db));
+      (h as { custody: FactorCustody }).custody = custody;
+      (h.service as unknown as { custody: FactorCustody }).custody = custody;
+      h.setupAuthorized();
+      const reloaded = new FactorCustody(new SqliteFactorPersistence(db));
+      (h.service as unknown as { custody: FactorCustody }).custody = reloaded;
+      const outcome = h.service.claim({ eventId: h.eid("claim"), transaction: "tx-1", claimant: "d1", nowMs: h.clock });
+      assert.ok(outcome.accepted, outcome.refusal ?? "");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test("report carries durability and detects inconsistency", () => {
+    const h = new AuthorizedHarness();
+    const version = h.setupAuthorized();
+    const report = h.service.custodyConsistencyReport();
+    assert.equal(report.custodyDurability, "ephemeral");
+    assert.ok(report.consistent);
+    assert.deepEqual(report.inconsistentCustody, []);
+    corruptCustody(h, version);
+    const degraded = h.service.custodyConsistencyReport();
+    assert.ok(!degraded.consistent);
+    assert.deepEqual(degraded.missingCustody, []);
+    assert.equal(degraded.inconsistentCustody.length, 1);
+  });
+
+  test("established execution never invalidated by custody loss", () => {
+    // The temporal table's third row: loss AFTER dispatch is an
+    // accountability limitation and nothing more. Execution is
+    // established, every trace of custody material vanishes, and
+    // reconstruction still carries the execution and the consumption.
+    const h = new AuthorizedHarness();
+    h.setupAuthorized();
+    assert.ok(h.service.claim({ eventId: h.eid("claim"), transaction: "tx-1", claimant: "d1", nowMs: h.clock }).accepted);
+    const outcome = h.service.applyExecution({
+      eventId: h.eid("exec"),
+      transaction: "tx-1",
+      reconciliationEvidence: h.reconciliation("tx-1", "execution"),
+      nowMs: h.clock,
+    });
+    assert.ok(outcome.accepted, outcome.refusal ?? "");
+    (h.custody as unknown as { factors: Map<string, unknown> }).factors.clear();
+    const state = foldLifecycleEvents(h.store.eventsTo());
+    assert.equal(state.lineages.get("lineage-1")!.state, "executed");
+    assert.equal(state.lineages.get("lineage-1")!.entitlement, "consumed");
+    assert.equal(state.attempts.get("tx-1")!.state, "resolved");
+  });
+});
+
+describe("TestExclusiveExpiryBoundaries", () => {
+  // One validity convention across every boundary, pinned at the exact
+  // instant: the MMF exclusive-expiry rule is valid_from <= now <
+  // valid_until, so the exact instant valid_until is already expired.
+  // Each boundary is exercised at the instant before, the exact instant
+  // and the instant after. The delta is valid_until - now at evaluation:
+  // +1 is the last valid instant, 0 the exact expiry instant, -1 after.
+
+  function plantVersion(h: AuthorizedHarness): Buffer {
+    assert.ok(h.register({}).accepted);
+    assert.ok(h.lineage("lineage-1").accepted);
+    assert.ok(h.correct("lineage-1", "v1").accepted);
+    return foldLifecycleEvents(h.store.eventsTo()).lineages.get("lineage-1")!.headVersion!;
+  }
+
+  const cases: [number, boolean][] = [[1, true], [0, false], [-1, false]];
+
+  test("intake exact instant", () => {
+    for (const [delta, expected] of cases) {
+      const h = new AuthorizedHarness();
+      const version = plantVersion(h);
+      const artifact = h.approval(version, "approval-1", h.clock + delta);
+      const outcome = h.service.intakeApproval({
+        eventId: h.eid("appr"), approvalBytes: artifact, proofs: null,
+        nowMs: h.clock, sign: h.signAsCustomer,
+      });
+      assert.equal(outcome.accepted, expected, `intake at valid_until ${delta >= 0 ? "+" : ""}${delta}: ${outcome.refusal}`);
+      if (!expected) {
+        assert.ok((outcome.refusal ?? "").includes("expired"));
+      }
+    }
+  });
+
+  test("authorization exact instant", () => {
+    for (const [delta, expected] of cases) {
+      const h = new AuthorizedHarness();
+      const version = plantVersion(h);
+      const artifact = h.approval(version, "approval-1", h.clock + 100 + delta);
+      assert.ok(h.service.intakeApproval({
+        eventId: h.eid("appr"), approvalBytes: artifact, proofs: null,
+        nowMs: h.clock, sign: h.signAsCustomer,
+      }).accepted);
+      h.clock += 100;
+      const outcome = h.service.authorize({
+        eventId: h.eid("authz"), transaction: "tx-1", lineage: "lineage-1",
+        version, approvalIdentity: "approval-1",
+        authorizationIdentity: "authz-1", nowMs: h.clock,
+      });
+      assert.equal(outcome.accepted, expected, `authorization at valid_until ${delta >= 0 ? "+" : ""}${delta}: ${outcome.refusal}`);
+      if (!expected) {
+        assert.ok((outcome.refusal ?? "").includes("validity"));
+      }
+    }
+  });
+
+  test("claim exact instant", () => {
+    for (const [delta, expected] of cases) {
+      const h = new AuthorizedHarness();
+      const version = plantVersion(h);
+      const artifact = h.approval(version, "approval-1", h.clock + 100 + delta);
+      assert.ok(h.service.intakeApproval({
+        eventId: h.eid("appr"), approvalBytes: artifact, proofs: null,
+        nowMs: h.clock, sign: h.signAsCustomer,
+      }).accepted);
+      const authz = h.service.authorize({
+        eventId: h.eid("authz"), transaction: "tx-1", lineage: "lineage-1",
+        version, approvalIdentity: "approval-1",
+        authorizationIdentity: "authz-1", nowMs: h.clock,
+      });
+      assert.ok(authz.accepted, authz.refusal ?? "");
+      h.clock += 100;
+      const outcome = h.service.claim({
+        eventId: h.eid("claim"), transaction: "tx-1", claimant: "d1", nowMs: h.clock,
+      });
+      assert.equal(outcome.accepted, expected, `claim at valid_until ${delta >= 0 ? "+" : ""}${delta}: ${outcome.refusal}`);
+      if (!expected) {
+        assert.ok((outcome.refusal ?? "").includes("validity"));
+      }
+    }
   });
 });
 

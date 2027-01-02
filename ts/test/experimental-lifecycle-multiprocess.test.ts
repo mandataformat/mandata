@@ -48,7 +48,8 @@ describe("TestMultiProcessConservation", () => {
     const tmp = mkdtempSync(join(tmpdir(), "p7-mp-"));
     try {
       const path = join(tmp, "shared.db");
-      await runWorker({ mode: "setup", path });
+      const custodyPath = join(tmp, "custody.db");
+      await runWorker({ mode: "setup", path, custodyPath });
       // plant the claimable authorization directly in this process: the
       // setup worker establishes the lineage, and one deterministic
       // authorization gives the racers a target. authorize is
@@ -79,7 +80,7 @@ describe("TestMultiProcessConservation", () => {
       assert.ok(planted.accepted, planted.refusal ?? "");
       store.close();
 
-      const workers = [0, 1, 2, 3].map((i) => runWorker({ mode: "claim", path, worker: i }));
+      const workers = [0, 1, 2, 3].map((i) => runWorker({ mode: "claim", path, custodyPath, worker: i }));
       const results = await Promise.all(workers);
       const errors = results.filter((r) => r.status === "error");
       assert.deepEqual(errors, [], `worker errors: ${JSON.stringify(errors)}`);
@@ -101,14 +102,15 @@ describe("TestMultiProcessConservation", () => {
     const tmp = mkdtempSync(join(tmpdir(), "p7-mp-"));
     try {
       const path = join(tmp, "shared.db");
-      await runWorker({ mode: "setup", path });
+      const custodyPath = join(tmp, "custody.db");
+      await runWorker({ mode: "setup", path, custodyPath });
       const store = new SqliteAuthoritativeStore(path);
       const state = foldLifecycleEvents(store.eventsTo());
       const versionHex = state.lineages.get("lineage-1")!.headVersion!.toString("hex");
       store.close();
 
       const workers = [0, 1, 2, 3].map((i) =>
-        runWorker({ mode: "authorize", path, worker: i, versionHex }),
+        runWorker({ mode: "authorize", path, custodyPath, worker: i, versionHex }),
       );
       const results = await Promise.all(workers);
       const errors = results.filter((r) => r.status === "error");

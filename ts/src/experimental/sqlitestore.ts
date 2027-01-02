@@ -13,6 +13,7 @@
 
 import { DatabaseSync } from "node:sqlite";
 
+import { openSqliteDatabase } from "./sqliteopen";
 import { AppliedEvent, StoreError, TransactResult, validateTimeMs } from "./store";
 
 const SCHEMA = `
@@ -53,44 +54,10 @@ export class SqliteAuthoritativeStore {
     if (typeof path !== "string" || !path) {
       throw new StoreError("the backing requires a database path");
     }
-    // Locking discipline, established by direct measurement across
-    // processes, not by assumption. Once the connection is open,
-    // busy_timeout is connection-local state that never touches the file,
-    // so installing it as the very first statement covers everything
-    // after: BEGIN IMMEDIATE then waits for contending writers exactly as
-    // the Python backing's connect timeout provides. The open itself is
-    // the one operation no busy timeout can ever cover, because nothing
-    // can be installed before the database is open: a process opening a
-    // WAL database while another connection checkpoints on close can
-    // surface SQLITE_BUSY at open time, however the pragmas are ordered.
-    // SQLite's own guidance for shapes the busy handler cannot cover is
-    // application-layer retry, and open is precisely safe to retry: it is
-    // stateless and idempotent, nothing has happened yet, and the retry
-    // merely waits out the checkpointing closer. The constructor timeout
-    // option repeats the discipline on runtimes implementing it; runtimes
-    // ignoring it lose nothing, because the pragma below is the real
-    // installation.
-    let conn: DatabaseSync | null = null;
-    let lastOpenError: unknown = null;
-    for (let attempt = 0; attempt < 100 && conn === null; attempt++) {
-      try {
-        conn = new DatabaseSync(path, { timeout: 30_000 });
-      } catch (exc) {
-        if (!(exc instanceof Error) || !exc.message.includes("database is locked")) {
-          throw exc;
-        }
-        lastOpenError = exc;
-        // Synchronous backoff: a checkpointing close completes in
-        // microseconds to milliseconds, so short waits converge quickly.
-        const shared = new Int32Array(new SharedArrayBuffer(4));
-        Atomics.wait(shared, 0, 0, 5 + attempt * 5);
-      }
-    }
-    if (conn === null) {
-      throw lastOpenError;
-    }
-    this.conn = conn;
-    this.conn.exec("PRAGMA busy_timeout=30000");
+    // The open discipline lives in the shared helper: retry against the
+    // close-checkpoint race no busy timeout can cover, then busy_timeout
+    // as the first statement so everything after it waits correctly.
+    this.conn = openSqliteDatabase(path);
     this.conn.exec("PRAGMA journal_mode=WAL");
     this.conn.exec("PRAGMA synchronous=NORMAL");
     this.conn.exec(SCHEMA);

@@ -1455,6 +1455,205 @@ class TestCustodyDurability:
         assert observed["versions_at_write"] == 0
 
 
+class TestCustodyDispatchEnforcement:
+    """The custody architecture's dispatch rule, enforced rather than
+    inspected: before dispatch, unavailable or inconsistent mandatory
+    opening material refuses dispatch; after dispatch, material loss is
+    an accountability limitation that never invalidates what executed.
+    The ephemeral/durable distinction is explicit throughout."""
+
+    def setup_claimable(self, h):
+        h.setup_authorized()
+        return fold_lifecycle_events(h.store.events_to()).lineages["lineage-1"].head_version
+
+    def test_claim_refuses_when_custody_material_unavailable(self):
+        # Simulated restart with ephemeral custody: the committed version
+        # stands, the material is gone, and dispatch must refuse because
+        # authorizing execution against unrecoverable evidence manufactures
+        # exactly the unaccountable execution the architecture prevents.
+        h = AuthorizedHarness()
+        self.setup_claimable(h)
+        h.custody._factors.clear()
+        outcome = h.service.claim(event_id=h.eid("claim"), transaction="tx-1", claimant="d1", now_ms=h.clock)
+        assert not outcome.accepted
+        assert "custody" in outcome.refusal
+        # and the attempt is untouched: the refusal changed nothing
+        state = fold_lifecycle_events(h.store.events_to())
+        assert state.attempts["tx-1"].state == "authorized"
+
+    def test_claim_refuses_when_custody_material_inconsistent(self):
+        # Presence is not availability: material that does not recompute
+        # the commitment it is held under is corruption, and dispatch
+        # against corruption refuses exactly as dispatch against absence.
+        h = AuthorizedHarness()
+        version = self.setup_claimable(h)
+        opening = h.custody.opening_for(version)
+        assert opening is not None
+        from mandata.experimental.commitments import CommitmentOpening
+
+        corrupted = CommitmentOpening(
+            commitment=version, purpose=opening.purpose, slot=opening.slot,
+            profile=opening.profile, context=opening.context,
+            content=opening.content, factor=bytes(32),
+        )
+        h.custody._factors[version] = corrupted
+        outcome = h.service.claim(event_id=h.eid("claim"), transaction="tx-1", claimant="d1", now_ms=h.clock)
+        assert not outcome.accepted
+        assert "inconsistent" in outcome.refusal
+
+    def test_claim_proceeds_with_present_consistent_material(self):
+        h = AuthorizedHarness()
+        self.setup_claimable(h)
+        outcome = h.service.claim(event_id=h.eid("claim"), transaction="tx-1", claimant="d1", now_ms=h.clock)
+        assert outcome.accepted, outcome.refusal
+
+    def test_durability_classes_are_explicit(self):
+        import os
+        import tempfile
+
+        from mandata.experimental.lifecycle import SqliteFactorPersistence
+
+        assert FactorCustody().durability == "ephemeral"
+        with tempfile.TemporaryDirectory() as tmp:
+            durable = FactorCustody(persistence=SqliteFactorPersistence(os.path.join(tmp, "c.sqlite")))
+            assert durable.durability == "durable"
+
+    def test_durable_custody_supports_dispatch_across_restart(self):
+        # The production-shaped composition: correct() persists before
+        # commit, a fresh process-lifetime's custody recovers the material
+        # from the durable backend, and dispatch proceeds, which ephemeral
+        # custody can never honestly offer.
+        import os
+        import tempfile
+
+        from mandata.experimental.lifecycle import SqliteFactorPersistence
+
+        with tempfile.TemporaryDirectory() as tmp:
+            db = os.path.join(tmp, "custody.sqlite")
+            h = AuthorizedHarness()
+            custody = FactorCustody(persistence=SqliteFactorPersistence(db))
+            h.custody = custody
+            h.service._custody = custody
+            self.setup_claimable(h)
+
+            # simulated restart: fresh custody over the same backend
+            reloaded = FactorCustody(persistence=SqliteFactorPersistence(db))
+            h.service._custody = reloaded
+            outcome = h.service.claim(event_id=h.eid("claim"), transaction="tx-1", claimant="d1", now_ms=h.clock)
+            assert outcome.accepted, outcome.refusal
+
+    def test_report_carries_durability_and_detects_inconsistency(self):
+        h = AuthorizedHarness()
+        version = self.setup_claimable(h)
+        report = h.service.custody_consistency_report()
+        assert report["custody_durability"] == "ephemeral"
+        assert report["consistent"]
+        assert report["inconsistent_custody"] == []
+        # corrupt the material without removing it: missing-detection does
+        # not fire, inconsistency-detection does
+        opening = h.custody.opening_for(version)
+        from mandata.experimental.commitments import CommitmentOpening
+
+        h.custody._factors[version] = CommitmentOpening(
+            commitment=version, purpose=opening.purpose, slot=opening.slot,
+            profile=opening.profile, context=opening.context,
+            content=opening.content, factor=bytes(32),
+        )
+        report = h.service.custody_consistency_report()
+        assert not report["consistent"]
+        assert report["missing_custody"] == []
+        assert len(report["inconsistent_custody"]) == 1
+
+    def test_established_execution_never_invalidated_by_custody_loss(self):
+        # The temporal table's third row: loss AFTER dispatch is an
+        # accountability limitation and nothing more. Execution is
+        # established, every trace of custody material vanishes, and
+        # reconstruction still carries the execution and the consumption:
+        # nothing invalidates, nothing restores.
+        h = AuthorizedHarness()
+        self.setup_claimable(h)
+        assert h.service.claim(event_id=h.eid("claim"), transaction="tx-1", claimant="d1", now_ms=h.clock).accepted
+        outcome = h.service.apply_execution(
+            event_id=h.eid("exec"), transaction="tx-1",
+            reconciliation_evidence=h.reconciliation("tx-1", "execution"), now_ms=h.clock,
+        )
+        assert outcome.accepted, outcome.refusal
+        h.custody._factors.clear()
+        state = fold_lifecycle_events(h.store.events_to())
+        assert state.lineages["lineage-1"].state == "executed"
+        assert state.lineages["lineage-1"].entitlement == "consumed"
+        assert state.attempts["tx-1"].state == "resolved"
+
+
+class TestExclusiveExpiryBoundaries:
+    """One validity convention across every boundary, pinned at the exact
+    instant: the MMF exclusive-expiry rule is valid_from <= now <
+    valid_until, so the exact instant valid_until is already expired.
+    Each boundary is exercised at the instant before, the exact instant
+    and the instant after."""
+
+    def plant_version(self, h):
+        assert h.register().accepted
+        assert h.lineage().accepted
+        assert h.correct().accepted
+        return fold_lifecycle_events(h.store.events_to()).lineages["lineage-1"].head_version
+
+    def test_intake_exact_instant(self):
+        for delta, expected in ((1, True), (0, False), (-1, False)):
+            h = AuthorizedHarness()
+            version = self.plant_version(h)
+            artifact = h.approval(version=version, valid_until=h.clock + delta)
+            outcome = h.service.intake_approval(
+                event_id=h.eid("appr"), approval_bytes=artifact, proofs=None,
+                now_ms=h.clock, sign=h.sign_as_customer,
+            )
+            assert outcome.accepted is expected, f"intake at valid_until {'+1' if delta == 1 else '+0' if delta == 0 else '-1'}: {outcome.refusal}"
+            if not expected:
+                assert "expired" in outcome.refusal
+
+    def test_authorization_exact_instant(self):
+        for delta, expected in ((1, True), (0, False), (-1, False)):
+            h = AuthorizedHarness()
+            version = self.plant_version(h)
+            artifact = h.approval(version=version, valid_until=h.clock + 100 + delta)
+            assert h.service.intake_approval(
+                event_id=h.eid("appr"), approval_bytes=artifact, proofs=None,
+                now_ms=h.clock, sign=h.sign_as_customer,
+            ).accepted
+            h.clock += 100
+            outcome = h.service.authorize(
+                event_id=h.eid("authz"), transaction="tx-1", lineage="lineage-1",
+                version=version, approval_identity="approval-1",
+                authorization_identity="authz-1", now_ms=h.clock,
+            )
+            assert outcome.accepted is expected, f"authorization at valid_until {'+1' if delta == 1 else '+0' if delta == 0 else '-1'}: {outcome.refusal}"
+            if not expected:
+                assert "validity" in outcome.refusal
+
+    def test_claim_exact_instant(self):
+        for delta, expected in ((1, True), (0, False), (-1, False)):
+            h = AuthorizedHarness()
+            version = self.plant_version(h)
+            artifact = h.approval(version=version, valid_until=h.clock + 100 + delta)
+            assert h.service.intake_approval(
+                event_id=h.eid("appr"), approval_bytes=artifact, proofs=None,
+                now_ms=h.clock, sign=h.sign_as_customer,
+            ).accepted
+            authz = h.service.authorize(
+                event_id=h.eid("authz"), transaction="tx-1", lineage="lineage-1",
+                version=version, approval_identity="approval-1",
+                authorization_identity="authz-1", now_ms=h.clock,
+            )
+            assert authz.accepted, authz.refusal
+            h.clock += 100
+            outcome = h.service.claim(
+                event_id=h.eid("claim"), transaction="tx-1", claimant="d1", now_ms=h.clock,
+            )
+            assert outcome.accepted is expected, f"claim at valid_until {'+1' if delta == 1 else '+0' if delta == 0 else '-1'}: {outcome.refusal}"
+            if not expected:
+                assert "validity" in outcome.refusal
+
+
 class TestTemporalAndRecurrenceConformance:
     """Validity-boundary and authenticated-recurrence conformance: approval
     validity is evaluated at authorization exactly as at intake and claim,

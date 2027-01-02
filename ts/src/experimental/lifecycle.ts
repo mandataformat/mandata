@@ -16,6 +16,8 @@
 
 import { createHash, timingSafeEqual } from "node:crypto";
 
+import { openSqliteDatabase } from "./sqliteopen";
+
 import { decodeArtifact, encodeArtifact } from "./artifacts";
 import { CommitmentOpening, createCommitment, encodeContext, recomputeCommitment, VERSION_CONTEXT_SCHEMA } from "./commitments";
 import {
@@ -61,16 +63,36 @@ export interface CommitmentOpeningLike {
 }
 
 /**
- * The reference in-memory custody boundary for version-commitment blinding
- * factors. Factors enter at version recording and never leave except for
- * in-boundary recomputation; no event, log or representation carries them.
- * Deployment custody is infrastructure; this demonstrates the interface.
+ * The durable persistence backend contract for custody material. Factors
+ * enter at version recording and never leave except for in-boundary
+ * recomputation; no event, log or representation carries them. Deployment
+ * custody is infrastructure; this demonstrates the interface.
  */
 export interface CustodyPersistence {
   persist(commitment: Buffer, opening: CommitmentOpeningLike): void;
   loadAll(): readonly [Buffer, CommitmentOpeningLike][];
 }
 
+/**
+ * The reference custody boundary for version-commitment blinding factors.
+ * Custody is deployment infrastructure: the contract's confidentiality
+ * guarantee holds exactly as far as the custody boundary holds, and this
+ * reference implementation demonstrates the interface, not production-grade
+ * key management. Factors enter custody at version recording and never
+ * leave it except for in-boundary recomputation; no event, log or public
+ * representation carries them.
+ *
+ * The durability distinction is explicit because the guarantees differ
+ * absolutely. Durable custody binds a persistence backend: material
+ * survives process restart, and the ordering contract is meaningful.
+ * Ephemeral custody is memory-only reference custody: its availability
+ * guarantees die with the process, nothing it holds is recoverable after
+ * restart, and no composition may present enforcement under ephemeral
+ * custody as durable recovery capability. Ephemeral custody exists for
+ * single-process demonstration and conformance generation, and the
+ * durability property says which kind is in use so the distinction is
+ * inspectable rather than assumed.
+ */
 export class FactorCustody {
   private readonly factors = new Map<string, CommitmentOpeningLike>();
   private readonly persistence: CustodyPersistence | null;
@@ -125,6 +147,42 @@ export class FactorCustody {
     );
     return timingSafeEqual(recomputed, commitment);
   }
+
+  /**
+   * Which custody class this boundary is: "durable" with a persistence
+   * backend bound, "ephemeral" without. The distinction is part of the
+   * custody posture the architecture requires deployments to state, and
+   * reporting surfaces carry it so ephemeral enforcement is never
+   * presented as durable recovery. Ephemeral custody's availability
+   * guarantees die with the process; nothing it holds is recoverable
+   * after restart.
+   */
+  get durability(): string {
+    return this.persistence !== null ? "durable" : "ephemeral";
+  }
+
+  /**
+   * The dispatch-enforcement query: is mandatory opening material for
+   * this commitment both present AND consistent, where consistent means
+   * the retained material recomputes exactly the commitment it is held
+   * under. Presence without consistency is corruption or tampering, not
+   * availability.
+   */
+  openingConsistent(commitment: Buffer): boolean {
+    const opening = this.factors.get(commitment.toString("hex"));
+    if (opening === undefined) {
+      return false;
+    }
+    const recomputed = recomputeCommitment(
+      opening.purpose,
+      opening.slot,
+      opening.context(),
+      opening.content(),
+      opening.factor(),
+      opening.profile,
+    );
+    return timingSafeEqual(recomputed, commitment);
+  }
 }
 
 /**
@@ -140,9 +198,10 @@ export class SqliteFactorPersistence implements CustodyPersistence {
   private readonly db: import("node:sqlite").DatabaseSync;
 
   constructor(path: string) {
-    // eslint-disable-next-line @typescript-eslint/no-require-imports
-    const { DatabaseSync } = require("node:sqlite") as typeof import("node:sqlite");
-    this.db = new DatabaseSync(path);
+    // The same open discipline as the authoritative store backing: the
+    // custody database is exactly as shared across processes, because the
+    // dispatching processes recover material through it concurrently.
+    this.db = openSqliteDatabase(path);
     this.db.exec("PRAGMA journal_mode=WAL");
     this.db.exec("PRAGMA synchronous=FULL");
     this.db.exec(
@@ -904,7 +963,7 @@ export class LifecycleService {
         if (!approval.versionBinding.equals(args.version)) {
           return "the approval binds a different version: approval transplant across versions refuses";
         }
-        if (approval.validUntilMs && args.nowMs > approval.validUntilMs) {
+        if (args.nowMs >= approval.validUntilMs) {
           // Validity is boundary-dependent, and this boundary is
           // authorization: the approval must be valid here exactly as at
           // intake and at claim, per section 4.7.
@@ -1000,7 +1059,7 @@ export class LifecycleService {
             "was not validly consumed for this specific authorization"
           );
         }
-        if (approval.validUntilMs !== 0 && args.nowMs > approval.validUntilMs) {
+        if (args.nowMs >= approval.validUntilMs) {
           return "the approval's own validity window has lapsed";
         }
       }
@@ -1020,6 +1079,31 @@ export class LifecycleService {
       // re-verification passes in full INCLUDING the present-tense inputs
       // of section 4.7. Consumption here is as fail-closed as at
       // authorization.
+      // The custody architecture's dispatch rule is enforced here because
+      // this is the boundary it names: claim is where dispatch rights are
+      // acquired, and before dispatch, unavailable mandatory opening
+      // material blocks dispatch, because authorizing execution against
+      // unrecoverable evidence manufactures exactly the unaccountable
+      // execution the architecture exists to prevent. Presence is not
+      // enough: the material must recompute the very commitment this
+      // attempt executes against. After dispatch the temporal table
+      // inverts, which is why this check exists only here: loss after
+      // dispatch is an accountability limitation and never invalidates
+      // what executed.
+      if (!this.custody.hasOpening(attempt.version)) {
+        return (
+          "mandatory custody material unavailable before dispatch: the version this " +
+          "attempt executes against has no opening material inside the custody boundary, " +
+          "and dispatch against unrecoverable evidence refuses"
+        );
+      }
+      if (!this.custody.openingConsistent(attempt.version)) {
+        return (
+          "custody material inconsistent with the committed version: the retained " +
+          "opening material does not recompute the commitment this attempt executes " +
+          "against, and dispatch against corruption refuses"
+        );
+      }
       return this.consumePresentTense(state, attempt.lineage, attempt.version, args.transaction, args.nowMs);
     });
   }
@@ -1247,15 +1331,43 @@ export class LifecycleService {
    * treats any missing entry as a custody-consistency failure, detected
    * rather than assumed away.
    */
-  custodyConsistencyReport(): { committedVersions: number; missingCustody: string[]; consistent: boolean } {
+  /**
+   * Recovery consistency between committed versions and mandatory custody
+   * material. The report is a diagnostic surface, not the enforcement:
+   * enforcement is the claim boundary refusing dispatch when mandatory
+   * material is unavailable or inconsistent. The durability class is part
+   * of the report because the consistency verdict means different things
+   * under each class: under durable custody a clean report evidences
+   * recovery capability across restart; under ephemeral custody it
+   * evidences presence within this process lifetime only, and presenting
+   * the latter as the former is exactly the overstatement the custody
+   * architecture forbids.
+   */
+  custodyConsistencyReport(): {
+    committedVersions: number;
+    missingCustody: string[];
+    inconsistentCustody: string[];
+    consistent: boolean;
+    custodyDurability: string;
+  } {
     const state = foldLifecycleEvents(this.storeEvents());
     const missing: string[] = [];
+    const inconsistent: string[] = [];
     for (const key of [...state.versions.keys()].sort()) {
-      if (!this.custody.hasOpening(Buffer.from(key, "hex"))) {
+      const commitment = Buffer.from(key, "hex");
+      if (!this.custody.hasOpening(commitment)) {
         missing.push(key);
+      } else if (!this.custody.openingConsistent(commitment)) {
+        inconsistent.push(key);
       }
     }
-    return { committedVersions: state.versions.size, missingCustody: missing, consistent: missing.length === 0 };
+    return {
+      committedVersions: state.versions.size,
+      missingCustody: missing,
+      inconsistentCustody: inconsistent,
+      consistent: missing.length === 0 && inconsistent.length === 0,
+      custodyDurability: this.custody.durability,
+    };
   }
 
   evaluateExecutability(

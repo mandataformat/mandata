@@ -17,7 +17,7 @@ import tempfile
 
 import pytest
 
-from mandata.experimental.lifecycle import FactorCustody, LifecycleService
+from mandata.experimental.lifecycle import FactorCustody, LifecycleService, SqliteFactorPersistence
 from mandata.experimental.lifecyclefold import fold_lifecycle_events
 from mandata.experimental.sqlitestore import SqliteAuthoritativeStore
 
@@ -72,9 +72,19 @@ class _PassingPresentTense:
         return True
 
 
-def make_service(store):
+def make_service(store, custody_path):
+    """One worker's service composition. Custody is DURABLE and shared
+    across every process through one backend, which is exactly the
+    production-shaped composition the custody architecture describes: the
+    version-recording process persists opening material before its
+    commit, and the dispatching processes recover it through the same
+    durable backend, because the claim boundary now refuses dispatch
+    whose mandatory custody material is unavailable. Ephemeral custody
+    cannot cross a process boundary at all, which is precisely why the
+    enforcement distinguishes it."""
+    custody = FactorCustody(persistence=SqliteFactorPersistence(custody_path))
     return LifecycleService(
-        store, FactorCustody(), trust_domain=DOMAIN, authority_verifier=make_verifier(),
+        store, custody, trust_domain=DOMAIN, authority_verifier=make_verifier(),
         present_tense=_PassingPresentTense(),
     )
 
@@ -83,13 +93,13 @@ def _content(seed: str) -> bytes:
     return f"canonical-instruction:{seed}".encode()
 
 
-def _setup_lineage(path: str) -> bytes:
+def _setup_lineage(path: str, custody_path: str) -> bytes:
     """One process plants the lineage: registration, lineage, one version,
     one approval-free authorization ready to claim. Returns the version."""
     import hashlib
 
     store = SqliteAuthoritativeStore(path)
-    service = make_service(store)
+    service = make_service(store, custody_path)
     commitment = hashlib.sha256(_content("original")).digest()
     assert service.register_origination(
         event_id="reg-1", principal_identity="p", origination_authority="a",
@@ -114,12 +124,12 @@ def _setup_lineage(path: str) -> bytes:
     return version
 
 
-def _claim_worker(path: str, worker: int, result_queue) -> None:
+def _claim_worker(path: str, custody_path: str, worker: int, result_queue) -> None:
     """One worker process attempting exactly one claim. Every worker races
     the same transaction; exactly one may win, ever."""
     try:
         store = SqliteAuthoritativeStore(path)
-        service = make_service(store)
+        service = make_service(store, custody_path)
         outcome = service.claim(
             event_id=f"claim-w{worker}", transaction="tx-1",
             claimant=f"worker-{worker}", now_ms=NOW + 1000,
@@ -130,12 +140,12 @@ def _claim_worker(path: str, worker: int, result_queue) -> None:
         result_queue.put(("error", worker, f"{type(exc).__name__}: {exc}"))
 
 
-def _authorize_worker(path: str, worker: int, version: bytes, result_queue) -> None:
+def _authorize_worker(path: str, custody_path: str, worker: int, version: bytes, result_queue) -> None:
     """One worker process attempting a fresh authorization against the
     same one-shot lineage with no approval requirement."""
     try:
         store = SqliteAuthoritativeStore(path)
-        service = make_service(store)
+        service = make_service(store, custody_path)
         outcome = service.authorize(
             event_id=f"authz-w{worker}", transaction=f"tx-w{worker}", lineage="lineage-1",
             version=version, approval_identity=None,
@@ -159,10 +169,11 @@ class TestMultiProcessConservation:
     def test_parallel_claims_exactly_one_winner_across_processes(self):
         with tempfile.TemporaryDirectory(prefix="p7-mp-") as tmp:
             path = os.path.join(tmp, "shared.db")
-            _setup_lineage(path)
+            custody_path = os.path.join(tmp, "custody.db")
+            _setup_lineage(path, custody_path)
             result_queue = multiprocessing.Queue()
             workers = [
-                multiprocessing.Process(target=_claim_worker, args=(path, i, result_queue))
+                multiprocessing.Process(target=_claim_worker, args=(path, custody_path, i, result_queue))
                 for i in range(4)
             ]
             for w in workers:
@@ -186,12 +197,13 @@ class TestMultiProcessConservation:
     def test_parallel_authorizations_exactly_one_entitlement_across_processes(self):
         with tempfile.TemporaryDirectory(prefix="p7-mp-") as tmp:
             path = os.path.join(tmp, "shared.db")
+            custody_path = os.path.join(tmp, "custody.db")
             # plant registration, lineage and version but NO authorization:
             # the workers race to create the first one
             import hashlib
 
             store = SqliteAuthoritativeStore(path)
-            service = make_service(store)
+            service = make_service(store, custody_path)
             commitment = hashlib.sha256(_content("original")).digest()
             service.register_origination(
                 event_id="reg-1", principal_identity="p", origination_authority="a",
@@ -211,7 +223,7 @@ class TestMultiProcessConservation:
 
             result_queue = multiprocessing.Queue()
             workers = [
-                multiprocessing.Process(target=_authorize_worker, args=(path, i, version, result_queue))
+                multiprocessing.Process(target=_authorize_worker, args=(path, custody_path, i, version, result_queue))
                 for i in range(4)
             ]
             for w in workers:

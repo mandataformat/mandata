@@ -6,7 +6,7 @@
 
 import { createHash } from "node:crypto";
 
-import { FactorCustody, LifecycleService } from "../src/experimental/lifecycle";
+import { FactorCustody, LifecycleService, SqliteFactorPersistence } from "../src/experimental/lifecycle";
 import { PROFILE_ED25519, signPayload, verifyPayload } from "../src/experimental/signatures";
 import { SqliteAuthoritativeStore } from "../src/experimental/sqlitestore";
 import { privateKeyFromSeedHex, publicKeyHex } from "../src/ed25519";
@@ -55,12 +55,21 @@ function sha256(data: Buffer | string): Buffer {
 interface Task {
   mode: "setup" | "claim" | "authorize";
   path: string;
+  custodyPath: string;
   worker?: number;
   versionHex?: string;
 }
 
-function makeService(store: SqliteAuthoritativeStore): LifecycleService {
-  return new LifecycleService(store, new FactorCustody(), {
+function makeService(store: SqliteAuthoritativeStore, custodyPath: string): LifecycleService {
+  // Custody is DURABLE and shared across every process through one
+  // backend, exactly the production-shaped composition the custody
+  // architecture describes: the version-recording process persists
+  // opening material before its commit, and the dispatching processes
+  // recover it through the same durable backend, because the claim
+  // boundary now refuses dispatch whose mandatory custody material is
+  // unavailable. Ephemeral custody cannot cross a process boundary at
+  // all, which is precisely why the enforcement distinguishes it.
+  return new LifecycleService(store, new FactorCustody(new SqliteFactorPersistence(custodyPath)), {
     trustDomain: DOMAIN,
     authorityVerifier: verifier,
     // Each worker process wires its own present-tense composition, exactly
@@ -78,7 +87,7 @@ function makeService(store: SqliteAuthoritativeStore): LifecycleService {
 process.on("message", (task: Task) => {
   try {
     const store = new SqliteAuthoritativeStore(task.path);
-    const service = makeService(store);
+    const service = makeService(store, task.custodyPath);
     if (task.mode === "setup") {
       const reg = service.registerOrigination({
         eventId: "reg-1",
