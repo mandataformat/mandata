@@ -13,6 +13,10 @@ from mandata.experimental.assurance import (
     ROW_INDEPENDENT,
     ROW_INSUFFICIENT,
     ROW_STRUCTURE,
+    TIME_ABSENT,
+    TIME_MEDIUM_AUTHENTICATED,
+    TIME_OPERATOR_UNAUTHENTICATED,
+    TIME_VERIFIER_TRUSTED,
     AssuranceError,
     assess_anchor_assurance,
     encode_witness_material,
@@ -169,7 +173,7 @@ class TestAssuranceRows:
 class TestAssuranceEvaluation:
     def evaluate(self, anchored=5, recorded=1700000000000, head=5, now=1700000000000, events_limit=3, ms_limit=60000, valid=True, consistent=True):
         policy = TrustedCadencePolicy(events_limit, ms_limit)
-        return evaluate_assurance(anchored, recorded, head, now, policy, valid, consistent)
+        return evaluate_assurance(anchored, recorded, head, now, policy, valid, consistent, TIME_MEDIUM_AUTHENTICATED)
 
     def test_all_four_properties_independent(self):
         ok = self.evaluate()
@@ -185,20 +189,20 @@ class TestAssuranceEvaluation:
         assert not inconsistent.consistency and not inconsistent.sufficient
 
     def test_absent_anchor_is_absent_assurance(self):
-        result = evaluate_assurance(None, None, 5, 1700000000000, TrustedCadencePolicy(3, 60000), False, False)
+        result = evaluate_assurance(None, None, 5, 1700000000000, TrustedCadencePolicy(3, 60000), False, False, TIME_MEDIUM_AUTHENTICATED)
         assert not result.availability and not result.sufficient
 
     def test_strict_inputs(self):
         with pytest.raises(AssuranceError):
-            evaluate_assurance(5, 1700000000000, -1, 1700000000000, TrustedCadencePolicy(3, 60000), True, True)
+            evaluate_assurance(5, 1700000000000, -1, 1700000000000, TrustedCadencePolicy(3, 60000), True, True, TIME_MEDIUM_AUTHENTICATED)
         with pytest.raises(AssuranceError):
-            evaluate_assurance(5, 1700000000000, 5, 1700000000000, "not-a-policy", True, True)
+            evaluate_assurance(5, 1700000000000, 5, 1700000000000, "not-a-policy", True, True, TIME_MEDIUM_AUTHENTICATED)
 
     def test_zero_count_limit_requires_exact_coverage(self):
         policy = TrustedCadencePolicy(0, 60000)
-        exact = evaluate_assurance(5, 1700000000000, 5, 1700000000000, policy, True, True)
+        exact = evaluate_assurance(5, 1700000000000, 5, 1700000000000, policy, True, True, TIME_MEDIUM_AUTHENTICATED)
         assert exact.sufficient
-        behind = evaluate_assurance(4, 1700000000000, 5, 1700000000000, policy, True, True)
+        behind = evaluate_assurance(4, 1700000000000, 5, 1700000000000, policy, True, True, TIME_MEDIUM_AUTHENTICATED)
         assert not behind.freshness and not behind.sufficient
 
 
@@ -268,3 +272,58 @@ class TestMechanicalImmutability:
         with pytest.raises(PolicyError):
             policy._witnesses = {}
         assert policy.verify_key("w1") == key
+
+
+BASE = 1700000000000
+
+
+class TestTimeProvenanceTiers:
+    """The contract's tier table, mechanically enforced: an authentic anchor
+    does not necessarily establish authenticated freshness."""
+
+    def evaluate(self, provenance, recorded=BASE + 5000, now=BASE + 6000):
+        return evaluate_assurance(2, recorded, 2, now, TrustedCadencePolicy(3, 60000), True, True, provenance)
+
+    def test_medium_authenticated_permits_freshness(self):
+        evaluation = self.evaluate(TIME_MEDIUM_AUTHENTICATED)
+        assert evaluation.freshness
+        assert evaluation.sufficient
+
+    def test_verifier_trusted_permits_freshness_under_assumptions(self):
+        evaluation = self.evaluate(TIME_VERIFIER_TRUSTED)
+        assert evaluation.freshness
+        assert evaluation.sufficient
+
+    def test_operator_unauthenticated_leaves_freshness_unestablished(self):
+        """Integrity verification stands; freshness is unestablished as a
+        matter of evidence even though the arithmetic would pass."""
+        evaluation = self.evaluate(TIME_OPERATOR_UNAUTHENTICATED)
+        assert evaluation.authenticity  # integrity verification unaffected
+        assert evaluation.consistency
+        assert not evaluation.freshness
+        assert not evaluation.sufficient
+        assert "unestablished" in evaluation.detail
+        assert "count" not in evaluation.detail  # no borrowed arithmetic vocabulary
+
+    def test_absent_time_leaves_freshness_unestablished(self):
+        evaluation = self.evaluate(TIME_ABSENT)
+        assert not evaluation.freshness
+        assert not evaluation.sufficient
+        assert "unestablished" in evaluation.detail
+
+    def test_future_dated_refused_even_with_authentication(self):
+        evaluation = evaluate_assurance(
+            2, BASE + 90000, 2, BASE + 5000, TrustedCadencePolicy(3, 60000), True, True, TIME_MEDIUM_AUTHENTICATED
+        )
+        assert not evaluation.freshness
+        assert "future-dated" in evaluation.detail
+
+    def test_provenance_is_required_not_defaulted(self):
+        """No silent upgrade path: omitting the tier is a programming error,
+        and an unknown tier refuses at the boundary."""
+        import pytest
+
+        with pytest.raises(TypeError):
+            evaluate_assurance(2, BASE, 2, BASE + 1000, TrustedCadencePolicy(3, 60000), True, True)
+        with pytest.raises(AssuranceError, match="provenance"):
+            evaluate_assurance(2, BASE, 2, BASE + 1000, TrustedCadencePolicy(3, 60000), True, True, "trust-me")

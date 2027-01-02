@@ -211,6 +211,25 @@ export interface AssuranceEvaluation {
   detail: string;
 }
 
+/** Time-provenance tiers for freshness assurance. An authentic anchor does
+ * not necessarily establish authenticated freshness: the recording time's
+ * provenance decides what the freshness property may claim. The tier is a
+ * required input to evaluation, never a default, because documentation alone
+ * does not substitute for the distinction in the decision outcome. */
+export const TIME_MEDIUM_AUTHENTICATED = "medium-authenticated";
+export const TIME_VERIFIER_TRUSTED = "verifier-trusted";
+export const TIME_OPERATOR_UNAUTHENTICATED = "operator-unauthenticated";
+export const TIME_ABSENT = "absent";
+
+const TIME_PROVENANCES: readonly string[] = [
+  TIME_MEDIUM_AUTHENTICATED,
+  TIME_VERIFIER_TRUSTED,
+  TIME_OPERATOR_UNAUTHENTICATED,
+  TIME_ABSENT,
+];
+// Freshness arithmetic is permitted only for integrity-protected time.
+const FRESHNESS_PERMITTED: readonly string[] = [TIME_MEDIUM_AUTHENTICATED, TIME_VERIFIER_TRUSTED];
+
 export function evaluateAssurance(
   maxAnchoredPosition: number | null,
   anchorRecordedMs: number | null,
@@ -219,9 +238,16 @@ export function evaluateAssurance(
   policy: TrustedCadencePolicy,
   validationOk: boolean,
   consistencyOk: boolean,
+  timeProvenance: string,
 ): AssuranceEvaluation {
   if (!Number.isInteger(nowMs) || nowMs < 0) {
     throw new AssuranceError("evaluation time must be a non-negative integer millisecond value");
+  }
+  if (!TIME_PROVENANCES.includes(timeProvenance)) {
+    throw new AssuranceError(
+      "time provenance must be declared explicitly as one of the four tiers: " +
+        "the freshness property may never claim more than the recording time's provenance establishes",
+    );
   }
   if (!(policy instanceof TrustedCadencePolicy)) {
     throw new AssuranceError("assurance evaluation requires the trusted cadence policy object");
@@ -272,6 +298,23 @@ export function evaluateAssurance(
       detail:
         `anchor recording time ${anchorRecordedMs}ms is future-dated relative to evaluation time ` +
         `${nowMs}ms: inconsistent, freshness refused`,
+    };
+  }
+  if (!FRESHNESS_PERMITTED.includes(timeProvenance)) {
+    // Unauthenticated or absent recording time: integrity verification
+    // stands on its own, but freshness is unestablished as a matter of
+    // evidence, not of arithmetic. Where the deployment's policy requires
+    // freshness, insufficient time provenance must produce insufficient
+    // assurance: the property reads false because it is unestablished, and
+    // the detail says exactly why rather than borrowing the count or
+    // elapsed-time vocabulary of a measurement never meaningfully taken.
+    return {
+      availability: true,
+      freshness: false,
+      authenticity: validationOk,
+      consistency: consistencyOk,
+      sufficient: false,
+      detail: `time provenance '${timeProvenance}' is insufficient: freshness unestablished (integrity verification unaffected)`,
     };
   }
   const freshness = unanchoredCount <= policy.maxUnanchoredEvents && unanchoredMs <= policy.maxUnanchoredMs;

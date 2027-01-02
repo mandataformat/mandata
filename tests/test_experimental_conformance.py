@@ -11,7 +11,7 @@ from nacl.signing import SigningKey
 
 from mandata.experimental.anchorpolicy import TrustedCadencePolicy
 from mandata.experimental.anchors import create_anchor
-from mandata.experimental.assurance import evaluate_assurance
+from mandata.experimental.assurance import TIME_MEDIUM_AUTHENTICATED, evaluate_assurance
 from mandata.experimental.checkpoints import CheckpointStore
 from mandata.experimental.crosscheck import (
     CONSISTENT,
@@ -195,6 +195,7 @@ class TestFourPropertyIndependence:
             anchored, recorded, head, now,
             TrustedCadencePolicy(3, 60000),
             authenticity, consistency,
+            TIME_MEDIUM_AUTHENTICATED,
         )
 
     def test_availability_alone_fails(self):

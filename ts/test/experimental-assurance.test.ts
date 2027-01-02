@@ -5,6 +5,10 @@ import assert from "node:assert/strict";
 
 import { PolicyError, TrustedCadencePolicy, TrustedWitnessPolicy } from "../src/experimental/anchorpolicy";
 import {
+  TIME_ABSENT,
+  TIME_MEDIUM_AUTHENTICATED,
+  TIME_OPERATOR_UNAUTHENTICATED,
+  TIME_VERIFIER_TRUSTED,
   ROW_EXISTENCE,
   ROW_INDEPENDENT,
   ROW_INSUFFICIENT,
@@ -159,7 +163,7 @@ describe("assurance evaluation", () => {
     valid = true,
     consistent = true,
   ) {
-    return evaluateAssurance(anchored, recorded, head, now, new TrustedCadencePolicy(eventsLimit, msLimit), valid, consistent);
+    return evaluateAssurance(anchored, recorded, head, now, new TrustedCadencePolicy(eventsLimit, msLimit), valid, consistent, TIME_MEDIUM_AUTHENTICATED);
   }
 
   test("all four properties independent", () => {
@@ -180,14 +184,14 @@ describe("assurance evaluation", () => {
   });
 
   test("strict inputs", () => {
-    assert.throws(() => evaluateAssurance(5, 1_700_000_000_000, -1, 1_700_000_000_000, new TrustedCadencePolicy(3, 60000), true, true), AssuranceError);
-    assert.throws(() => evaluateAssurance(5, 1_700_000_000_000, 5, 1_700_000_000_000, "not-a-policy" as never, true, true), AssuranceError);
+    assert.throws(() => evaluateAssurance(5, 1_700_000_000_000, -1, 1_700_000_000_000, new TrustedCadencePolicy(3, 60000), true, true, TIME_MEDIUM_AUTHENTICATED), AssuranceError);
+    assert.throws(() => evaluateAssurance(5, 1_700_000_000_000, 5, 1_700_000_000_000, "not-a-policy" as never, true, true, TIME_MEDIUM_AUTHENTICATED), AssuranceError);
   });
 
   test("zero count limit requires exact coverage", () => {
     const policy = new TrustedCadencePolicy(0, 60000);
-    assert.equal(evaluateAssurance(5, 1_700_000_000_000, 5, 1_700_000_000_000, policy, true, true).sufficient, true);
-    assert.equal(evaluateAssurance(4, 1_700_000_000_000, 5, 1_700_000_000_000, policy, true, true).freshness, false);
+    assert.equal(evaluateAssurance(5, 1_700_000_000_000, 5, 1_700_000_000_000, policy, true, true, TIME_MEDIUM_AUTHENTICATED).sufficient, true);
+    assert.equal(evaluateAssurance(4, 1_700_000_000_000, 5, 1_700_000_000_000, policy, true, true, TIME_MEDIUM_AUTHENTICATED).freshness, false);
   });
 });
 
@@ -249,5 +253,61 @@ describe("frozen witness lookup", () => {
     const out = policy.verifyKey("w1");
     out!.fill(0);
     assert.deepEqual(policy.verifyKey("w1"), key);
+  });
+});
+
+describe("time provenance tiers", () => {
+  const tierBase = 1_700_000_000_000;
+
+  function evaluateTier(provenance: string, recorded = tierBase + 5000, now = tierBase + 6000) {
+    return evaluateAssurance(2, recorded, 2, now, new TrustedCadencePolicy(3, 60000), true, true, provenance);
+  }
+
+  test("medium authenticated permits freshness", () => {
+    const evaluation = evaluateTier(TIME_MEDIUM_AUTHENTICATED);
+    assert.equal(evaluation.freshness, true);
+    assert.equal(evaluation.sufficient, true);
+  });
+
+  test("verifier trusted permits freshness under assumptions", () => {
+    const evaluation = evaluateTier(TIME_VERIFIER_TRUSTED);
+    assert.equal(evaluation.freshness, true);
+    assert.equal(evaluation.sufficient, true);
+  });
+
+  test("operator unauthenticated leaves freshness unestablished", () => {
+    // integrity verification stands; freshness is unestablished as a matter
+    // of evidence even though the arithmetic would pass
+    const evaluation = evaluateTier(TIME_OPERATOR_UNAUTHENTICATED);
+    assert.equal(evaluation.authenticity, true);
+    assert.equal(evaluation.consistency, true);
+    assert.equal(evaluation.freshness, false);
+    assert.equal(evaluation.sufficient, false);
+    assert.ok(evaluation.detail.includes("unestablished"));
+    assert.equal(evaluation.detail.includes("count"), false);
+  });
+
+  test("absent time leaves freshness unestablished", () => {
+    const evaluation = evaluateTier(TIME_ABSENT);
+    assert.equal(evaluation.freshness, false);
+    assert.equal(evaluation.sufficient, false);
+    assert.ok(evaluation.detail.includes("unestablished"));
+  });
+
+  test("future-dated refused even with authentication", () => {
+    const evaluation = evaluateAssurance(
+      2, tierBase + 90000, 2, tierBase + 5000, new TrustedCadencePolicy(3, 60000), true, true, TIME_MEDIUM_AUTHENTICATED,
+    );
+    assert.equal(evaluation.freshness, false);
+    assert.ok(evaluation.detail.includes("future-dated"));
+  });
+
+  test("provenance is required not defaulted", () => {
+    // an unknown tier refuses at the boundary; TypeScript makes omission a
+    // compile error, the runtime check is the second line of defence
+    assert.throws(
+      () => evaluateAssurance(2, tierBase, 2, tierBase + 1000, new TrustedCadencePolicy(3, 60000), true, true, "trust-me"),
+      /provenance/,
+    );
   });
 });

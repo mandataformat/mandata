@@ -377,9 +377,9 @@ class TestFreshnessIntegrity:
         """A recording time ahead of the evaluation clock would trivially
         satisfy every freshness bound through negative elapsed time. Refused
         closed at the evaluation boundary itself."""
-        from mandata.experimental.assurance import evaluate_assurance
+        from mandata.experimental.assurance import TIME_MEDIUM_AUTHENTICATED, evaluate_assurance
 
-        evaluation = evaluate_assurance(2, BASE + 90000, 2, BASE + 5000, TrustedCadencePolicy(3, 60000), True, True)
+        evaluation = evaluate_assurance(2, BASE + 90000, 2, BASE + 5000, TrustedCadencePolicy(3, 60000), True, True, TIME_MEDIUM_AUTHENTICATED)
         assert not evaluation.freshness
         assert not evaluation.sufficient
         assert "future-dated" in evaluation.detail
@@ -482,3 +482,115 @@ class TestAvailabilityIsolation:
         # and the anchor for position 3 landed once the medium returned
         state = service.assurance_state()
         assert state.max_anchored_position == 3
+
+
+class TimelessMedium(InMemoryMedium):
+    """A medium whose proofs authenticate the commitment but carry no
+    authenticated timestamp: the reference medium with time extraction
+    disabled, standing for integrations whose proof format has no time field."""
+
+    def proof_timestamp_ms(self, commitment, proof):
+        return None
+
+
+class TestProvenanceIntegration:
+    """The tier table end to end: provenance decides what the decision
+    outcome may claim, not documentation."""
+
+    def test_timeless_medium_integrity_stands_freshness_unestablished(self):
+        """Anchoring validates, persists and checkpoints (integrity
+        verification permitted), but the decision outcome leaves freshness
+        unestablished even when the arithmetic would pass."""
+        w = make_world()
+        timeless = TimelessMedium("medium-1", SigningKey(bytes([77] * 32)), lambda: w.state["now"])
+        service = service_for(w.store, timeless, w.persistence, w.checkpoints, w.policy)
+        commit(w.store, 1)
+        bind_checkpoints(w.store, w.checkpoints)
+        w.state["now"] = BASE + 5000
+        result = service.anchor_now(w.store.events_to(), 1, BASE + 5000)
+        assert result.outcome == "anchored"  # integrity machinery unaffected
+        state = service.assurance_state()
+        assert state.validation_ok
+        assert state.consistency_ok
+        evaluation = service.evaluate_for_decision(w.store.events_to(), BASE + 6000)
+        assert evaluation.authenticity
+        assert evaluation.consistency
+        assert not evaluation.freshness
+        assert not evaluation.sufficient
+        assert "unestablished" in evaluation.detail
+
+    def test_trusted_time_source_permits_freshness(self):
+        """Tier two: a deployment-configured trusted time source permits
+        freshness evaluation under its documented assumptions."""
+        w = make_world()
+        timeless = TimelessMedium("medium-1", SigningKey(bytes([77] * 32)), lambda: w.state["now"])
+        verifier_clock = {"now": BASE + 5000}
+        service = AnchoringService(
+            DOMAIN, timeless, w.persistence, w.checkpoints, w.policy,
+            trusted_time_source=lambda: verifier_clock["now"],
+        )
+        commit(w.store, 1)
+        bind_checkpoints(w.store, w.checkpoints)
+        service.anchor_now(w.store.events_to(), 1, BASE + 5000)
+        evaluation = service.evaluate_for_decision(w.store.events_to(), BASE + 6000)
+        assert evaluation.freshness
+        assert evaluation.sufficient
+
+    def test_recovery_degrades_non_proof_time_to_unauthenticated(self):
+        """Only medium-authenticated time survives restart with provenance
+        intact. A verifier-trusted recording time degrades to operator-
+        unauthenticated across recovery, because the metadata carrying it is
+        not integrity-protected."""
+        w = make_world()
+        timeless = TimelessMedium("medium-1", SigningKey(bytes([77] * 32)), lambda: w.state["now"])
+        verifier_clock = {"now": BASE + 5000}
+        service = AnchoringService(
+            DOMAIN, timeless, w.persistence, w.checkpoints, w.policy,
+            trusted_time_source=lambda: verifier_clock["now"],
+        )
+        commit(w.store, 1)
+        bind_checkpoints(w.store, w.checkpoints)
+        service.anchor_now(w.store.events_to(), 1, BASE + 5000)
+        restarted = AnchoringService(
+            DOMAIN, timeless, w.persistence, w.checkpoints, w.policy,
+            trusted_time_source=lambda: verifier_clock["now"],
+        )
+        restarted.recover(w.store.events_to(), BASE + 6000)
+        evaluation = restarted.evaluate_for_decision(w.store.events_to(), BASE + 7000)
+        assert not evaluation.freshness
+        assert "unestablished" in evaluation.detail
+
+
+class TestRestartClockContinuity:
+    """Clock continuity spans restart through the persisted high-water mark."""
+
+    def test_restart_does_not_reset_clock_continuity(self):
+        import pytest
+
+        w = make_world()
+        commit(w.store, 1)
+        service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
+        bind_checkpoints(w.store, w.checkpoints)
+        anchor_at(service, w, w.store.events_to(), 1, BASE + 5000)
+        service.evaluate_for_decision(w.store.events_to(), BASE + 9000)
+        # a fresh service over the same persistence still refuses regression
+        restarted = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
+        with pytest.raises(OrchestratorError, match="clock regressed"):
+            restarted.evaluate_for_decision(w.store.events_to(), BASE + 8000)
+
+    def test_continuity_honesty_absent_mark_degrades_to_lifetime(self):
+        """When no high-water mark persists, enforcement covers the service
+        lifetime only: documented, never hidden."""
+        import pytest
+
+        w = make_world()
+        commit(w.store, 1)
+        service = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
+        bind_checkpoints(w.store, w.checkpoints)
+        anchor_at(service, w, w.store.events_to(), 1, BASE + 5000)
+        # never evaluated before restart: no mark exists
+        restarted = service_for(w.store, w.medium, w.persistence, w.checkpoints, w.policy)
+        # an early time is accepted in the new lifetime, then regression refused
+        restarted.evaluate_for_decision(w.store.events_to(), BASE + 1000)
+        with pytest.raises(OrchestratorError, match="clock regressed"):
+            restarted.evaluate_for_decision(w.store.events_to(), BASE + 999)

@@ -4,7 +4,7 @@ import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 
 import { createAnchor } from "../src/experimental/anchors";
-import { evaluateAssurance } from "../src/experimental/assurance";
+import { TIME_MEDIUM_AUTHENTICATED, evaluateAssurance } from "../src/experimental/assurance";
 import { TrustedCadencePolicy } from "../src/experimental/anchorpolicy";
 import { CheckpointStore } from "../src/experimental/checkpoints";
 import {
@@ -149,6 +149,7 @@ describe("four property independence", () => {
       new TrustedCadencePolicy(3, 60000),
       authenticity,
       consistency,
+      TIME_MEDIUM_AUTHENTICATED,
     );
   }
 

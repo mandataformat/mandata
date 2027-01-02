@@ -17,11 +17,20 @@
  * separation of paths is the same mechanical property: evaluateForDecision
  * performs pure local computation over retained state and presented
  * content, and no code path from evaluation reaches the medium.
+ *
+ * Time provenance: an authentic anchor does not necessarily establish
+ * authenticated freshness. The recording time's tier decides what the
+ * freshness property may claim, and only medium-authenticated time
+ * survives restart with provenance intact. Clock continuity spans restart
+ * through the persisted high-water mark and is exactly as strong as that
+ * persistence and the configured time source; deployments requiring
+ * stronger guarantees must inject a trusted clock provider. The
+ * implementation claims no more than that.
  */
 
 import { AnchorError, createAnchor, validateAnchor, type AnchorContextValues } from "./anchors";
 import { TrustedCadencePolicy } from "./anchorpolicy";
-import { evaluateAssurance, type AssuranceEvaluation } from "./assurance";
+import { TIME_MEDIUM_AUTHENTICATED, TIME_OPERATOR_UNAUTHENTICATED, TIME_VERIFIER_TRUSTED, evaluateAssurance, type AssuranceEvaluation } from "./assurance";
 import { CheckpointStore } from "./checkpoints";
 import { CONSISTENT, type Commitment } from "./crosscheck";
 import { MediumUnavailable, type AnchorMedium } from "./medium";
@@ -45,8 +54,25 @@ export interface AssuranceState {
 
 export class InMemoryAnchorPersistence {
   private entries: Array<[Buffer, number]> = [];
+  private clockHighwater: number | null = null;
   failNextStore = false;
   corruptNextRead = false;
+
+  /** Persist the evaluation-clock high-water mark: continuity across
+   * restart reads it back. Monotonic by construction. */
+  storeClockHighwater(nowMs: number): void {
+    if (!Number.isInteger(nowMs) || nowMs < 0) {
+      throw new OrchestratorError("the clock high-water mark must be a non-negative integer millisecond value");
+    }
+    this.clockHighwater = this.clockHighwater === null ? nowMs : Math.max(nowMs, this.clockHighwater);
+  }
+
+  /** The persisted high-water mark, or null when none exists. Absence
+   * degrades continuity enforcement to the service lifetime, documented
+   * rather than hidden. */
+  loadClockHighwater(): number | null {
+    return this.clockHighwater;
+  }
 
   storeArtifact(artifact: Buffer, recordedAtMs: number): void {
     if (this.failNextStore) {
@@ -85,6 +111,8 @@ export class AnchoringService {
   private sequenceIdentity: Buffer | null = null;
   private anchoredChainHead: Buffer | null = null;
   private lastEvaluationMs: number | null = null;
+  private timeProvenance: string | null = null;
+  private trustedTimeSource: (() => number) | null = null;
 
   constructor(
     trustDomain: string,
@@ -92,6 +120,7 @@ export class AnchoringService {
     persistence: InMemoryAnchorPersistence,
     checkpoints: CheckpointStore,
     cadencePolicy: TrustedCadencePolicy,
+    trustedTimeSource?: () => number,
   ) {
     if (typeof trustDomain !== "string" || trustDomain.length === 0) {
       throw new OrchestratorError("the anchoring service binds one non-empty trust domain");
@@ -107,6 +136,19 @@ export class AnchoringService {
     this.persistence = persistence;
     this.checkpoints = checkpoints;
     this.policy = cadencePolicy;
+    // Optional injected trusted time source for media whose proofs carry no
+    // authenticated timestamp. Its contract is the deployment's documented
+    // trust assumption; the reference implementation claims nothing about it.
+    if (trustedTimeSource !== undefined && typeof trustedTimeSource !== "function") {
+      throw new OrchestratorError("a trusted time source must be a callable producing strict integer milliseconds");
+    }
+    this.trustedTimeSource = trustedTimeSource ?? null;
+    // Restart-spanning clock continuity: the high-water mark of evaluation
+    // times, restored from persistence when available.
+    const restoredMark = this.persistence.loadClockHighwater();
+    if (restoredMark !== null) {
+      this.lastEvaluationMs = restoredMark;
+    }
   }
 
   anchorNow(events: readonly ChainEventLike[], position: number, nowMs: number): AnchorCycleResult {
@@ -145,12 +187,29 @@ export class AnchoringService {
     position: number,
     fresh: boolean,
   ): AnchorCycleResult {
-    // The recording time is the medium-authenticated proof timestamp
-    // whenever the proof carries one: it sits inside the medium-signed
-    // bytes, so the operator cannot rewrite it without invalidating the
-    // proof that gives the anchor its force. Persisted metadata is at most
-    // a cross-check, never the source of truth.
-    const recordedMs = proofTimestampMs !== null && proofTimestampMs !== undefined ? proofTimestampMs : operatorMs;
+    // Time provenance resolution, exactly the contract's tier table:
+    // medium-authenticated proof time permits freshness evaluation; an
+    // injected trusted verifier source permits it under the deployment's
+    // documented assumptions; the unauthenticated operator argument never
+    // does. On recovery there is no legitimate second tier: operator-side
+    // persisted metadata is not integrity-protected, so anything without
+    // proof authentication degrades to unauthenticated.
+    let recordedMs: number;
+    let provenance: string;
+    if (proofTimestampMs !== null && proofTimestampMs !== undefined) {
+      recordedMs = proofTimestampMs;
+      provenance = TIME_MEDIUM_AUTHENTICATED;
+    } else if (fresh && this.trustedTimeSource !== null) {
+      const reading = this.trustedTimeSource();
+      if (!Number.isInteger(reading) || reading < 0) {
+        throw new OrchestratorError("the trusted time source must produce non-negative integer milliseconds");
+      }
+      recordedMs = reading;
+      provenance = TIME_VERIFIER_TRUSTED;
+    } else {
+      recordedMs = operatorMs;
+      provenance = TIME_OPERATOR_UNAUTHENTICATED;
+    }
     const commitment: Commitment = {
       trust_domain: context.trust_domain,
       sequence_identity: context.sequence_identity,
@@ -173,6 +232,7 @@ export class AnchoringService {
     if (consistent) {
       this.maxAnchored = commitment.position;
       this.anchorRecorded = recordedMs;
+      this.timeProvenance = provenance;
       this.validationOk = true;
       this.consistencyOk = true;
       this.sequenceIdentity = Buffer.from(commitment.sequence_identity);
@@ -210,6 +270,10 @@ export class AnchoringService {
       );
     }
     this.lastEvaluationMs = nowMs;
+    // The high-water mark persists across restart, so continuity is a
+    // deployment property rather than a process-lifetime accident. The
+    // guarantee is exactly as strong as the persistence of the mark.
+    this.persistence.storeClockHighwater(nowMs);
     const state = {
       maxAnchored: this.maxAnchored,
       recorded: this.anchorRecorded,
@@ -217,6 +281,7 @@ export class AnchoringService {
       consistencyOk: this.consistencyOk,
       identity: this.sequenceIdentity,
       head: this.anchoredChainHead,
+      provenance: this.timeProvenance,
     };
     let consistent = state.consistencyOk;
     if (state.maxAnchored !== null) {
@@ -249,6 +314,7 @@ export class AnchoringService {
       this.policy,
       state.validationOk,
       consistent,
+      state.provenance ?? TIME_OPERATOR_UNAUTHENTICATED,
     );
   }
 

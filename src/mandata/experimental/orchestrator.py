@@ -23,10 +23,30 @@ consequences, each mechanically enforced:
 - Decision-time binding. Retained assurance binds the actual authoritative
   sequence state: the stable sequence identity AND the chain-head content
   commitment at the anchored position, never position alone. Evaluation
-  recomputes the binding against the presented sequence (cached against
-  mutation, sound because positions within one sequence identity are
-  immutable) and fails closed on any mismatch: assurance established for
-  one sequence incarnation is never consumed by another.
+  recomputes the binding against the presented sequence at every call, with
+  no memoisation: sequence identity pins the genesis, not the immutability
+  of subsequently presented content, and detecting unauthorised changes to
+  that content is the reason P6 exists. Evaluation fails closed on any
+  mismatch: assurance established for one sequence incarnation is never
+  consumed by another.
+- Time provenance. An authentic anchor does not necessarily establish
+  authenticated freshness. The recording time's tier decides what the
+  freshness property may claim: medium-authenticated proof time permits
+  freshness evaluation; an injected trusted time source permits it under
+  the deployment's documented trust assumptions; unauthenticated operator
+  time and absent time leave freshness unestablished, and the evaluation
+  outcome says so rather than borrowing arithmetic vocabulary. Only
+  medium-authenticated time survives restart with provenance intact:
+  recovered timestamps without proof authentication degrade to
+  operator-unauthenticated, because operator-side metadata is not
+  integrity-protected.
+- Clock continuity. Evaluation times must be non-decreasing, enforced
+  within the service lifetime and across restart through a persisted
+  high-water mark. This guards against broken or accidental clock
+  regression; it is exactly as strong as the persistence of the mark and
+  the honesty of the configured time source, and deployments requiring
+  stronger guarantees must inject a trusted clock provider. The
+  implementation claims no more than that.
 
 Availability isolation is mechanical: medium interaction happens outside
 every lock the evaluation path touches. Anchor operations serialize among
@@ -42,7 +62,13 @@ import threading
 
 from .anchorpolicy import TrustedCadencePolicy
 from .anchors import AnchorError, create_anchor, validate_anchor
-from .assurance import AssuranceEvaluation, evaluate_assurance
+from .assurance import (
+    TIME_MEDIUM_AUTHENTICATED,
+    TIME_OPERATOR_UNAUTHENTICATED,
+    TIME_VERIFIER_TRUSTED,
+    AssuranceEvaluation,
+    evaluate_assurance,
+)
 from .checkpoints import CheckpointStore
 from .crosscheck import CONSISTENT, Commitment, commitment_from_anchor_context
 from .medium import MediumUnavailable
@@ -67,21 +93,41 @@ class AssuranceState:
     consistency_ok: bool
     sequence_identity: bytes | None
     chain_head: bytes | None
+    # The recording time's provenance tier: what the freshness property may
+    # claim. None until anything validated is retained.
+    time_provenance: str | None = None
 
 
 class InMemoryAnchorPersistence:
-    """Reference persistence for anchor artifacts and their trusted recording
+    """Reference persistence for anchor artifacts and their recording
     times. Deployment infrastructure substitutes real durable storage; the
     semantics required are exactly what the fault matrix tests: atomic
     visibility (a persisted artifact is either fully stored or absent), and
     the recording time persisted with the bytes, because freshness must
-    survive restart. The recording time is verifier-side trusted time at
-    the moment the validated artifact was persisted."""
+    survive restart. The persisted time is operator-side metadata: the
+    authoritative recording time is always recomputed from the artifact's
+    authenticated proof at recovery, and disagreement is tamper evidence.
+    The evaluation-clock high-water mark persisted here extends clock
+    continuity across restarts; it is exactly as strong as this
+    persistence, and the implementation claims no more."""
 
     def __init__(self) -> None:
         self.entries: list[tuple[bytes, int]] = []
+        self.clock_highwater: int | None = None
         self.fail_next_store = False  # fault-injection hook
         self.corrupt_next_read = False  # fault-injection hook
+
+    def store_clock_highwater(self, now_ms: int) -> None:
+        """Persist the evaluation-clock high-water mark: continuity across
+        restart reads it back. Monotonic by construction."""
+        validate_time_ms(now_ms)
+        self.clock_highwater = now_ms if self.clock_highwater is None else max(now_ms, self.clock_highwater)
+
+    def load_clock_highwater(self):
+        """The persisted high-water mark, or None when none exists. Absence
+        degrades continuity enforcement to the service lifetime, documented
+        rather than hidden."""
+        return self.clock_highwater
 
     def store_artifact(self, artifact: bytes, recorded_at_ms: int) -> None:
         if self.fail_next_store:
@@ -115,7 +161,7 @@ class AnchoringService:
     anchoring operations but cannot block authority evaluation, which is
     the availability-isolation requirement made mechanical."""
 
-    def __init__(self, trust_domain: str, medium, persistence, checkpoints: CheckpointStore, cadence_policy: TrustedCadencePolicy) -> None:
+    def __init__(self, trust_domain: str, medium, persistence, checkpoints: CheckpointStore, cadence_policy: TrustedCadencePolicy, trusted_time_source=None) -> None:
         if not isinstance(trust_domain, str) or not trust_domain:
             raise OrchestratorError("the anchoring service binds one non-empty trust domain")
         if not isinstance(cadence_policy, TrustedCadencePolicy):
@@ -135,7 +181,20 @@ class AnchoringService:
         self._consistency_ok = False
         self._sequence_identity: bytes | None = None
         self._anchored_chain_head: bytes | None = None
+        self._time_provenance: str | None = None
         self._last_evaluation_ms: int | None = None
+        # Optional injected trusted time source for media whose proofs carry
+        # no authenticated timestamp. Its contract is the deployment's
+        # documented trust assumption; the reference implementation itself
+        # claims nothing about it.
+        if trusted_time_source is not None and not callable(trusted_time_source):
+            raise OrchestratorError("a trusted time source must be a callable producing strict integer milliseconds")
+        self._trusted_time_source = trusted_time_source
+        # Restart-spanning clock continuity: the high-water mark of
+        # evaluation times, restored from persistence when available.
+        restored_mark = self._persistence.load_clock_highwater()
+        if restored_mark is not None:
+            self._last_evaluation_ms = restored_mark
 
     def anchor_now(self, events, position: int, now_ms: int) -> AnchorCycleResult:
         """One anchoring cycle: compute, submit, validate, persist, record.
@@ -162,6 +221,17 @@ class AnchoringService:
                 return AnchorCycleResult("validation_failed", position, validation.reason)
             return self._accept_validated_artifact(artifact, validation, events, now_ms, position, fresh=True)
 
+    def _read_trusted_time(self) -> int:
+        """A strict reading from the injected trusted time source. The
+        deployment's trust assumptions are documented at configuration;
+        malformed readings are configuration failures, never silently
+        degraded to operator time, because silent degradation is how
+        provenance claims inflate."""
+        value = self._trusted_time_source()
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise OrchestratorError("the trusted time source must produce non-negative integer milliseconds")
+        return value
+
     def _accept_validated_artifact(self, artifact, validation, events, operator_ms: int, position: int, fresh: bool) -> AnchorCycleResult:
         """The shared acceptance path for normal anchoring and recovery:
         persist (normal path only), record through the independently retained
@@ -177,7 +247,22 @@ class AnchoringService:
         medium authenticates no time does the operator-supplied value apply,
         documented honestly as lacking that protection."""
         commitment: Commitment = commitment_from_anchor_context(validation.anchor.context)
-        recorded_ms = validation.proof_timestamp_ms if validation.proof_timestamp_ms is not None else operator_ms
+        # Time provenance resolution, exactly the contract's tier table:
+        # medium-authenticated proof time permits freshness evaluation; an
+        # injected trusted verifier source permits it under the deployment's
+        # documented assumptions; the unauthenticated operator argument never
+        # does. On recovery (fresh=False) there is no legitimate second tier:
+        # operator-side persisted metadata is not integrity-protected, so
+        # anything without proof authentication degrades to unauthenticated.
+        if validation.proof_timestamp_ms is not None:
+            recorded_ms = validation.proof_timestamp_ms
+            provenance = TIME_MEDIUM_AUTHENTICATED
+        elif fresh and self._trusted_time_source is not None:
+            recorded_ms = self._read_trusted_time()
+            provenance = TIME_VERIFIER_TRUSTED
+        else:
+            recorded_ms = operator_ms
+            provenance = TIME_OPERATOR_UNAUTHENTICATED
         if fresh:
             try:
                 self._persistence.store_artifact(artifact, recorded_ms)
@@ -192,6 +277,7 @@ class AnchoringService:
             if consistent:
                 self._max_anchored_position = commitment.position
                 self._anchor_recorded_ms = recorded_ms
+                self._time_provenance = provenance
                 self._validation_ok = True
                 self._consistency_ok = True
                 self._sequence_identity = commitment.sequence_identity
@@ -215,6 +301,7 @@ class AnchoringService:
                 self._consistency_ok,
                 self._sequence_identity,
                 self._anchored_chain_head,
+                self._time_provenance,
             )
 
     def evaluate_for_decision(self, events, now_ms: int) -> AssuranceEvaluation:
@@ -243,6 +330,10 @@ class AnchoringService:
                     f"evaluation clock regressed from {last}ms to {now_ms}ms: trusted clock continuity violated, refusing rather than evaluating on a broken time base"
                 )
             self._last_evaluation_ms = now_ms
+        # The high-water mark persists across restart, so continuity is a
+        # deployment property rather than a process-lifetime accident. The
+        # guarantee is exactly as strong as the persistence of the mark.
+        self._persistence.store_clock_highwater(now_ms)
         state = self.assurance_state()
         consistent = state.consistency_ok
         if state.max_anchored_position is not None:
@@ -271,6 +362,7 @@ class AnchoringService:
             self._policy,
             state.validation_ok,
             consistent,
+            state.time_provenance if state.time_provenance is not None else TIME_OPERATOR_UNAUTHENTICATED,
         )
 
     def recover(self, events, now_ms: int) -> tuple:

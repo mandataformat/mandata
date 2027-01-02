@@ -38,6 +38,24 @@ ROW_EXISTENCE = "existence"
 ROW_INSUFFICIENT = "insufficient"
 
 
+"""Time-provenance tiers for freshness assurance. An authentic anchor does
+not necessarily establish authenticated freshness: the recording time's
+provenance decides what the freshness property may claim. The tier is a
+required input to evaluation, never a default, because documentation alone
+does not substitute for the distinction in the decision outcome."""
+
+TIME_MEDIUM_AUTHENTICATED = "medium-authenticated"
+TIME_VERIFIER_TRUSTED = "verifier-trusted"
+TIME_OPERATOR_UNAUTHENTICATED = "operator-unauthenticated"
+TIME_ABSENT = "absent"
+
+TIME_PROVENANCES = frozenset(
+    (TIME_MEDIUM_AUTHENTICATED, TIME_VERIFIER_TRUSTED, TIME_OPERATOR_UNAUTHENTICATED, TIME_ABSENT)
+)
+# Freshness arithmetic is permitted only for integrity-protected time.
+_FRESHNESS_PERMITTED = frozenset((TIME_MEDIUM_AUTHENTICATED, TIME_VERIFIER_TRUSTED))
+
+
 class AssuranceError(ValueError):
     """Malformed witness material or evaluation inputs."""
 
@@ -240,6 +258,7 @@ def evaluate_assurance(
     policy: TrustedCadencePolicy,
     validation_ok: bool,
     consistency_ok: bool,
+    time_provenance: str,
 ) -> AssuranceEvaluation:
     """Pure evaluation of retained assurance inside authoritative decisions.
 
@@ -256,6 +275,11 @@ def evaluate_assurance(
     No network, no clock reads, no external state: strict integer trusted
     time comes in as a parameter, exactly as the store's own discipline."""
     validate_time_ms(now_ms)
+    if time_provenance not in TIME_PROVENANCES:
+        raise AssuranceError(
+            "time provenance must be declared explicitly as one of the four tiers: "
+            "the freshness property may never claim more than the recording time's provenance establishes"
+        )
     if not isinstance(policy, TrustedCadencePolicy):
         raise AssuranceError("assurance evaluation requires the trusted cadence policy object")
     if isinstance(current_head, bool) or not isinstance(current_head, int) or current_head < 0:
@@ -285,6 +309,24 @@ def evaluate_assurance(
         return AssuranceEvaluation(
             True, False, bool(validation_ok), bool(consistency_ok), False,
             f"anchor recording time {anchor_recorded_ms}ms is future-dated relative to evaluation time {now_ms}ms: inconsistent, freshness refused",
+        )
+    if time_provenance not in _FRESHNESS_PERMITTED:
+        # Unauthenticated or absent recording time: integrity verification
+        # stands on its own, but freshness is unestablished as a matter of
+        # evidence, not of arithmetic. Where the deployment's policy requires
+        # freshness, insufficient time provenance must produce insufficient
+        # assurance: the property reads false because it is unestablished,
+        # and the detail says exactly why rather than borrowing the count or
+        # elapsed-time vocabulary of a measurement that was never meaningfully
+        # taken.
+        return AssuranceEvaluation(
+            availability,
+            False,
+            authenticity,
+            consistency,
+            False,
+            f"time provenance {time_provenance!r} is insufficient: freshness unestablished "
+            "(integrity verification unaffected)",
         )
     freshness = unanchored_count <= policy.max_unanchored_events and unanchored_ms <= policy.max_unanchored_ms
     sufficient = availability and freshness and authenticity and consistency

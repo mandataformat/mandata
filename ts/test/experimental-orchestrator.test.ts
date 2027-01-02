@@ -4,7 +4,7 @@ import { test, describe } from "node:test";
 import assert from "node:assert/strict";
 
 import { createAnchor, validateAnchor } from "../src/experimental/anchors";
-import { evaluateAssurance } from "../src/experimental/assurance";
+import { TIME_MEDIUM_AUTHENTICATED, evaluateAssurance } from "../src/experimental/assurance";
 import { TrustedCadencePolicy } from "../src/experimental/anchorpolicy";
 import { CheckpointStore } from "../src/experimental/checkpoints";
 import { InMemoryMedium } from "../src/experimental/medium";
@@ -327,7 +327,7 @@ describe("fault matrix parity", () => {
 
 describe("freshness integrity", () => {
   test("future-dated recording refuses freshness", () => {
-    const evaluation = evaluateAssurance(2, BASE + 90000, 2, BASE + 5000, new TrustedCadencePolicy(3, 60000), true, true);
+    const evaluation = evaluateAssurance(2, BASE + 90000, 2, BASE + 5000, new TrustedCadencePolicy(3, 60000), true, true, TIME_MEDIUM_AUTHENTICATED);
     assert.equal(evaluation.freshness, false);
     assert.equal(evaluation.sufficient, false);
     assert.ok(evaluation.detail.includes("future-dated"));
@@ -371,5 +371,95 @@ describe("freshness integrity", () => {
     world.state.now = BASE + 5000;
     service.anchorNow(store.eventsTo(), 1, BASE + 10 ** 9); // operator claims far future
     assert.equal(service.assuranceState().anchorRecordedMs, BASE + 5000);
+  });
+});
+
+describe("provenance integration", () => {
+  // a medium whose proofs authenticate the commitment but carry no
+  // authenticated timestamp: extraction disabled, standing for integrations
+  // whose proof format has no time field
+  class TimelessMedium extends InMemoryMedium {
+    proofTimestampMs(): number | null {
+      return null;
+    }
+  }
+
+  test("timeless medium integrity stands freshness unestablished", () => {
+    const world = makeWorld();
+    const { persistence, store, checkpoints, policy } = world;
+    const timeless = new TimelessMedium("medium-1", seed(77), () => world.state.now);
+    const service = new AnchoringService(DOMAIN, timeless, persistence, checkpoints, policy);
+    commit(store, 1);
+    bindCheckpoints(store, checkpoints);
+    world.state.now = BASE + 5000;
+    assert.equal(service.anchorNow(store.eventsTo(), 1, BASE + 5000).outcome, "anchored");
+    const state = service.assuranceState();
+    assert.equal(state.validationOk, true);
+    assert.equal(state.consistencyOk, true);
+    const evaluation = service.evaluateForDecision(store.eventsTo(), BASE + 6000);
+    assert.equal(evaluation.authenticity, true);
+    assert.equal(evaluation.consistency, true);
+    assert.equal(evaluation.freshness, false);
+    assert.equal(evaluation.sufficient, false);
+    assert.ok(evaluation.detail.includes("unestablished"));
+  });
+
+  test("trusted time source permits freshness", () => {
+    const world = makeWorld();
+    const { persistence, store, checkpoints, policy } = world;
+    const timeless = new TimelessMedium("medium-1", seed(77), () => world.state.now);
+    const verifierClock = { now: BASE + 5000 };
+    const service = new AnchoringService(DOMAIN, timeless, persistence, checkpoints, policy, () => verifierClock.now);
+    commit(store, 1);
+    bindCheckpoints(store, checkpoints);
+    service.anchorNow(store.eventsTo(), 1, BASE + 5000);
+    const evaluation = service.evaluateForDecision(store.eventsTo(), BASE + 6000);
+    assert.equal(evaluation.freshness, true);
+    assert.equal(evaluation.sufficient, true);
+  });
+
+  test("recovery degrades non-proof time to unauthenticated", () => {
+    // only medium-authenticated time survives restart with provenance intact
+    const world = makeWorld();
+    const { persistence, store, checkpoints, policy } = world;
+    const timeless = new TimelessMedium("medium-1", seed(77), () => world.state.now);
+    const verifierClock = { now: BASE + 5000 };
+    const service = new AnchoringService(DOMAIN, timeless, persistence, checkpoints, policy, () => verifierClock.now);
+    commit(store, 1);
+    bindCheckpoints(store, checkpoints);
+    service.anchorNow(store.eventsTo(), 1, BASE + 5000);
+    const restarted = new AnchoringService(DOMAIN, timeless, persistence, checkpoints, policy, () => verifierClock.now);
+    restarted.recover(store.eventsTo(), BASE + 6000);
+    const evaluation = restarted.evaluateForDecision(store.eventsTo(), BASE + 7000);
+    assert.equal(evaluation.freshness, false);
+    assert.ok(evaluation.detail.includes("unestablished"));
+  });
+});
+
+describe("restart clock continuity", () => {
+  test("restart does not reset clock continuity", () => {
+    const world = makeWorld();
+    const { medium, persistence, store, checkpoints, policy } = world;
+    const service = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
+    commit(store, 1);
+    bindCheckpoints(store, checkpoints);
+    anchorAt(service, world, store.eventsTo(), 1, BASE + 5000);
+    service.evaluateForDecision(store.eventsTo(), BASE + 9000);
+    // a fresh service over the same persistence still refuses regression
+    const restarted = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
+    assert.throws(() => restarted.evaluateForDecision(store.eventsTo(), BASE + 8000), /clock regressed/);
+  });
+
+  test("continuity honesty absent mark degrades to lifetime", () => {
+    const world = makeWorld();
+    const { medium, persistence, store, checkpoints, policy } = world;
+    const service = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
+    commit(store, 1);
+    bindCheckpoints(store, checkpoints);
+    anchorAt(service, world, store.eventsTo(), 1, BASE + 5000);
+    // never evaluated before restart: no mark exists
+    const restarted = new AnchoringService(DOMAIN, medium, persistence, checkpoints, policy);
+    restarted.evaluateForDecision(store.eventsTo(), BASE + 1000);
+    assert.throws(() => restarted.evaluateForDecision(store.eventsTo(), BASE + 999), /clock regressed/);
   });
 });
