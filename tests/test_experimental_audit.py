@@ -281,3 +281,85 @@ class TestSequenceIntegrity:
         report = audit_events(truncated, config=world.genesis_config(), checkpoints=checkpoints)
         assert report.sequence_integrity.outcome == INCOMPLETE
         assert "beyond the presented sequence" in report.sequence_integrity.detail
+
+
+class TestHistoricalPolicyTimeBinding:
+    """Section 9: events valid under historical policy but non-compliant
+    under current policy reported correctly in both directions."""
+
+    def test_no_retroactive_tightening(self):
+        """Direction one: a classically-signed registration valid under the
+        lenient policy in force at its position reconstructs as verified,
+        even though a strict hybrid-required policy governs later positions.
+        Audit must apply the policy in force AT the position, never the
+        current one retroactively."""
+        from mandata.experimental.rolepolicy import TrustedRoleProfilePolicy
+        from mandata.experimental.signatures import PROFILE_HYBRID
+
+        world = World()
+        world.build_full()
+        events = world.store.events_to()
+        strict = TrustedRoleProfilePolicy({"registrar": PROFILE_HYBRID})
+
+        # accurate history: lenient throughout, exactly as the world ran
+        accurate = audit_sequence(
+            events, DOMAIN,
+            policy_resolver=lambda position: NO_POLICY,
+            genesis_resolver=lambda: world.genesis_config(),
+            checkpoints=fresh_checkpoints(world),
+        )
+        assert accurate.overall == VERIFIED, accurate.detail
+
+        # counterfactual strict-at-every-position: the identical evidence
+        # refutes, demonstrating the verdict tracks the policy in force at
+        # the position rather than being a property of the evidence alone
+        counterfactual = audit_sequence(
+            events, DOMAIN,
+            policy_resolver=lambda position: strict,
+            genesis_resolver=lambda: world.genesis_config(),
+            checkpoints=fresh_checkpoints(world),
+        )
+        assert counterfactual.overall == REFUTED
+        refuted_positions = [ea for ea in counterfactual.events if ea.overall == REFUTED]
+        assert any(
+            "registrar_profile_policy_violation" in d.detail
+            for ea in refuted_positions for d in ea.determinations
+        ), counterfactual.detail
+
+    def test_no_retroactive_loosening(self):
+        """Direction two: an event violating the strict policy in force at
+        its position can never be laundered by a lenient policy arriving
+        later. The classical signatures here are genuine; the ceremony is
+        non-compliant under the strict policy, and audit says so even though
+        the current policy would accept it."""
+        from mandata.experimental.rolepolicy import TrustedRoleProfilePolicy
+        from mandata.experimental.signatures import PROFILE_HYBRID
+
+        world = World()
+        world.build_full()
+        events = world.store.events_to()
+        strict = TrustedRoleProfilePolicy({"registrar": PROFILE_HYBRID})
+
+        # historical reconstruction: strict during the registration era,
+        # lenient from the first revocation onward (positions 4+)
+        def resolver(position):
+            return strict if position <= 3 else NO_POLICY
+
+        report = audit_sequence(
+            events, DOMAIN,
+            policy_resolver=resolver,
+            genesis_resolver=lambda: world.genesis_config(),
+            checkpoints=fresh_checkpoints(world),
+        )
+        assert report.overall == REFUTED
+        # the first strict-era registration refutes under its era's policy
+        # even though the current lenient policy would accept it; downstream
+        # positions are honestly cascade-incomplete
+        refuted = [ea for ea in report.events if ea.overall == REFUTED]
+        assert refuted, report.detail
+        assert any(
+            "registrar_profile_policy_violation" in ea.determinations[3].detail
+            for ea in refuted
+        ), [ea.detail for ea in report.events]
+        cascaded = [ea for ea in report.events if ea.overall == INCOMPLETE]
+        assert any("depends on unresolved position" in ea.detail for ea in cascaded)
