@@ -326,7 +326,7 @@ export class SqliteAuthoritativeStore {
             .prepare("INSERT OR REPLACE INTO mmf_store_meta (key, value) VALUES ('max_observed_ms', ?)")
             .run(Math.max(priorTime, nowMs));
           this.conn.exec("COMMIT");
-          return { committed: true, position: head, reason: "idempotent_redelivery" };
+          return { committed: false, position: head, reason: "group_redelivery" };
         }
         this.conn.exec("ROLLBACK");
         return { committed: false, position: head, reason: "event_conflict" };

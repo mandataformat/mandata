@@ -40,6 +40,16 @@ export function proofsFor(artifactBytes: Buffer): Record<string, Buffer> {
   };
 }
 
+function mpEffect(eventId: string) {
+  return {
+    eventId: eventId + "-effect",
+    eventBytes: Buffer.from("mp-transition-" + eventId),
+    kind: "lifecycle-event",
+    authorize: () => null,
+    proofs: null,
+  };
+}
+
 export function extractor(artifactBytes: Buffer): ArtifactFacts {
   const parts: Record<string, string> = {};
   for (const segment of artifactBytes.toString().split("|")) {
@@ -72,12 +82,14 @@ function main() {
     outcome = service.consumeArtifact({
       eventId: `conflict-${workerIndex}`, artifactBytes: conflicting,
       extractFacts: extractor, contextBinding: context, proofs: proofsFor(conflicting),
+      effect: mpEffect(`conflict-${workerIndex}`),
     });
   } else {
     const useContext = mode === "context" ? (workerIndex % 2 === 0 ? "right" : "wrong-transplant-attempt") : context;
     outcome = service.consumeArtifact({
       eventId: `consume-${workerIndex}`, artifactBytes: artifact,
       extractFacts: extractor, contextBinding: useContext, proofs: proofsFor(artifact),
+      effect: mpEffect(`consume-${workerIndex}`),
     });
   }
   process.stdout.write(JSON.stringify({ worker: workerIndex, committed: outcome.committed, disposition: outcome.disposition }) + "\n");

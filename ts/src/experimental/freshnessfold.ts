@@ -10,6 +10,7 @@
  * authoritative-looking state.
  */
 
+import { createHash } from "crypto";
 import { decodeArtifact, ArtifactError, ArtifactSchema } from "./artifacts";
 import { FRESHNESS_EVENT_SCHEMA, RECORDS } from "./freshnessschemas";
 import { AppliedEvent } from "./store";
@@ -47,6 +48,12 @@ export interface ConsumptionFacts {
   contentBinding: Buffer;
   contextBinding: string;
   position: number;
+  authorityBearing: boolean;
+}
+
+export interface MarkFacts {
+  signal: number;
+  authorityBearing: boolean;
 }
 
 export interface ConflictFacts {
@@ -77,7 +84,7 @@ export interface FreshnessState {
   registrations: ReadonlyMap<string, RegistrationFacts>;
   consumptions: ReadonlyMap<string, ConsumptionFacts>;
   conflicts: ReadonlyMap<string, ConflictFacts>;
-  marks: ReadonlyMap<string, number>;
+  marks: ReadonlyMap<string, MarkFacts>;
   challenges: ReadonlyMap<string, ChallengeFacts>;
   evidence: ReadonlyMap<string, EvidenceFacts>;
 }
@@ -86,11 +93,41 @@ export function consumptionBlocked(state: FreshnessState, artifactIdentity: stri
   return state.conflicts.has(artifactIdentity);
 }
 
+function validatePairing(
+  events: readonly AppliedEvent[],
+  pos: number,
+  applied: AppliedEvent,
+  ev: Record<string, unknown>,
+  label: string,
+): void {
+  // The content-bound group identity: positional arrangement and digest
+  // equality together, because arrangement shows how events lie in
+  // history while the binding proves they belong together.
+  const pairedBinding = ev["paired_effect_binding"] as Buffer | null;
+  if (pairedBinding === null || pairedBinding === undefined) {
+    throw new FreshnessFoldError(
+      `authority-bearing ${label} without its content-bound group identity at position ${pos}: failing closed`,
+    );
+  }
+  const following = pos < events.length ? events[pos] : undefined;
+  if (
+    following === undefined ||
+    following.kind === "freshness-event" ||
+    following.appliedAtMs !== applied.appliedAtMs ||
+    following.position !== pos + 1 ||
+    !createHash("sha256").update(following.eventBytes).digest().equals(pairedBinding)
+  ) {
+    throw new FreshnessFoldError(
+      `authority-bearing ${label} unpaired with its owning-layer effect at position ${pos}: the content-bound group identity does not verify against retained history, failing closed`,
+    );
+  }
+}
+
 export function foldFreshnessEvents(events: readonly AppliedEvent[]): FreshnessState {
   const registrations = new Map<string, RegistrationFacts>();
   const consumptions = new Map<string, ConsumptionFacts>();
   const conflicts = new Map<string, ConflictFacts>();
-  const marks = new Map<string, number>();
+  const marks = new Map<string, MarkFacts>();
   const challenges = new Map<string, ChallengeFacts>();
   const evidence = new Map<string, EvidenceFacts>();
   let lastAppliedMs = 0;
@@ -132,7 +169,7 @@ export function foldFreshnessEvents(events: readonly AppliedEvent[]): FreshnessS
         contextBinding: ev["context_binding"] as string | null,
         position: pos,
       });
-    } else if (record === "consumption-registered") {
+    } else if (record === "consumption-registered" || record === "consumption-maintained") {
       const identity = ev["artifact_identity"] as string;
       if (!registrations.has(identity)) {
         throw new FreshnessFoldError(`consumption without intake registration under ${identity} at position ${pos}`);
@@ -143,10 +180,14 @@ export function foldFreshnessEvents(events: readonly AppliedEvent[]): FreshnessS
       if (!registrations.get(identity)!.contentBinding.equals(ev["content_binding"] as Buffer)) {
         throw new FreshnessFoldError(`consumption content deviates from registration under ${identity} at position ${pos}`);
       }
+      if (record === "consumption-registered") {
+        validatePairing(events, pos, applied, ev, "consumption");
+      }
       consumptions.set(identity, {
         contentBinding: ev["content_binding"] as Buffer,
         contextBinding: ev["context_binding"] as string,
         position: pos,
+        authorityBearing: record === "consumption-registered",
       });
     } else if (record === "conflict-recorded") {
       const identity = ev["artifact_identity"] as string;
@@ -204,13 +245,16 @@ export function foldFreshnessEvents(events: readonly AppliedEvent[]): FreshnessS
         closingMs: ev["closing_ms"] as number,
         position: pos,
       });
-    } else if (record === "mark-advanced") {
+    } else if (record === "mark-advanced" || record === "mark-maintained") {
       const scope = ev["mark_scope"] as string;
       const signal = ev["ordering_signal"] as number;
-      if (marks.has(scope) && signal <= marks.get(scope)!) {
+      if (marks.has(scope) && signal <= marks.get(scope)!.signal) {
         throw new FreshnessFoldError(`non-advancing mark in history for scope ${scope} at position ${pos}: rewind violated in history`);
       }
-      marks.set(scope, signal);
+      if (record === "mark-advanced") {
+        validatePairing(events, pos, applied, ev, "mark advancement");
+      }
+      marks.set(scope, { signal, authorityBearing: record === "mark-advanced" });
     }
   }
 

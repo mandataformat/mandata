@@ -25,7 +25,7 @@ from mandata.experimental.freshness import (
     strictly_exceeds,
     validate_window,
 )
-from mandata.experimental.freshnessfold import fold_freshness_events
+from mandata.experimental.freshnessfold import FreshnessFoldError, fold_freshness_events
 from mandata.experimental.freshnessschemas import CHALLENGE_ARTIFACT_SCHEMA
 from mandata.experimental.sqlitestore import SqliteAuthoritativeStore
 from mandata.experimental.store import MAX_TIME_MS, AuthoritativeStore, StoreError
@@ -79,21 +79,6 @@ def sign_digest(binding: bytes) -> dict:
 
 def proofs_for(artifact_bytes: bytes) -> dict:
     return sign_digest(digest_of(artifact_bytes))
-
-
-def passing_effect(event_id: str = None) -> OwningEffect:
-    """The mandatory owning-layer composition of the harness: a transition
-    that validates and commits, standing in for the owning layer's real
-    authority-bearing effect."""
-    counter = {"n": 0}
-
-    def authorize(snapshot, now_ms):
-        return None
-
-    def make(eid: str) -> OwningEffect:
-        return OwningEffect(event_id=eid, event_bytes=b"owning-transition-" + eid.encode(), kind="lifecycle-event", authorize=authorize, proofs=None)
-
-    return make(event_id) if event_id is not None else make
 
 
 def fx(event_id: str) -> OwningEffect:
@@ -1150,12 +1135,8 @@ class TestGroupIdentityBinding:
             svc2 = FreshnessService(store2, trust_domain=DOMAIN, artifact_verifier=signing_verifier(), trusted_clock=clock)
             # positions no longer contiguous: consumption at position 2,
             # nothing follows. reconstruction must fail closed
-            try:
+            with pytest.raises(FreshnessFoldError, match="unpaired"):
                 svc2.reconstruct()
-                raised = None
-            except Exception as exc:
-                raised = exc
-            assert raised is not None and "unpaired" in str(raised)
             store2.close()
 
     def test_wrong_effect_digest_fails_reconstruction(self):
@@ -1179,12 +1160,9 @@ class TestGroupIdentityBinding:
             conn.close()
             store2 = SqliteAuthoritativeStore(path_db)
             svc2 = FreshnessService(store2, trust_domain=DOMAIN, artifact_verifier=signing_verifier(), trusted_clock=clock)
-            try:
+            # positional arrangement without digest equality must never satisfy pairing
+            with pytest.raises(FreshnessFoldError, match="unpaired"):
                 svc2.reconstruct()
-                raised = None
-            except Exception as exc:
-                raised = exc
-            assert raised is not None and "unpaired" in str(raised), "positional arrangement without digest equality must never satisfy pairing"
             store2.close()
 
 

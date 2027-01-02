@@ -15,7 +15,7 @@ import * as path from "path";
 import * as fs from "fs";
 import { FreshnessService, FreshnessError, AuthenticationHistoryError, ArtifactFacts, evaluateWindow, evaluateIssuance, validateWindow, strictlyExceeds, OwningEffect, CHALLENGE_NONCE_BYTES } from "../src/experimental/freshness";
 import { foldFreshnessEvents } from "../src/experimental/freshnessfold";
-import { CHALLENGE_ARTIFACT_SCHEMA } from "../src/experimental/freshnessschemas";
+import { CHALLENGE_ARTIFACT_SCHEMA, FRESHNESS_EVENT_SCHEMA } from "../src/experimental/freshnessschemas";
 import { decodeArtifact } from "../src/experimental/artifacts";
 import { AuthoritativeStore, MAX_TIME_MS } from "../src/experimental/store";
 import { SqliteAuthoritativeStore } from "../src/experimental/sqlitestore";
@@ -121,6 +121,16 @@ function proofsFor(artifactBytes: Buffer): Record<string, Buffer> {
   return signDigest(digestOf(artifactBytes));
 }
 
+function fx(eventId: string): OwningEffect {
+  return {
+    eventId,
+    eventBytes: Buffer.from("owning-transition-" + eventId),
+    kind: "lifecycle-event",
+    authorize: () => null,
+    proofs: null,
+  };
+}
+
 function makeArtifact(identity: string, opts: { ctx?: string; opening?: number; closing?: number; scope?: string; signal?: number } = {}): Buffer {
   const parts = [`id:${identity}`];
   if (opts.ctx !== undefined) parts.push(`ctx:${opts.ctx}`);
@@ -145,6 +155,7 @@ function extractor(artifactBytes: Buffer): ArtifactFacts {
     closingMs: parts["close"] ? parseInt(parts["close"], 10) : null,
     markScope: parts["scope"] || null,
     orderingSignal: parts["sig"] ? parseInt(parts["sig"], 10) : null,
+    retainedContent: artifactBytes,
   };
 }
 
@@ -257,7 +268,7 @@ describe("extraction boundary", () => {
   test("missing mark facts rejected for marks", () => {
     const { svc } = makeService();
     const artifact = makeArtifact("sig-artifact");
-    expect(() => svc.advanceMark({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(artifact) })).toThrow(FreshnessError);
+    expect(() => svc.advanceMark({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(artifact) , effect: fx("fx-e1") })).toThrow(FreshnessError);
   });
 });
 
@@ -273,7 +284,7 @@ describe("two-phase registry", () => {
   test("consumption requires registration", () => {
     const { svc } = makeService();
     const artifact = makeArtifact("a1");
-    const out = svc.consumeArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifact) });
+    const out = svc.consumeArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifact) , effect: fx("fx-e1") });
     expect(out.committed).toBe(false);
     expect(out.refusal).toContain("two-phase");
   });
@@ -282,10 +293,10 @@ describe("two-phase registry", () => {
     const artifact = makeArtifact("a1");
     svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
     clock.set(1_000_100);
-    const first = svc.consumeArtifact({ eventId: "e2", artifactBytes: artifact, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifact) });
+    const first = svc.consumeArtifact({ eventId: "e2", artifactBytes: artifact, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifact) , effect: fx("fx-e2") });
     expect(first.committed).toBe(true);
     clock.set(1_000_200);
-    const second = svc.consumeArtifact({ eventId: "e3", artifactBytes: artifact, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifact) });
+    const second = svc.consumeArtifact({ eventId: "e3", artifactBytes: artifact, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifact) , effect: fx("fx-e3") });
     expect(second.disposition).toBe("redelivery");
     expect(second.committed).toBe(false);
   });
@@ -294,7 +305,7 @@ describe("two-phase registry", () => {
     const artifact = makeArtifact("a1", { ctx: "x" });
     svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
     clock.set(1_000_100);
-    const out = svc.consumeArtifact({ eventId: "e2", artifactBytes: artifact, extractFacts: extractor, contextBinding: "y", proofs: proofsFor(artifact) });
+    const out = svc.consumeArtifact({ eventId: "e2", artifactBytes: artifact, extractFacts: extractor, contextBinding: "y", proofs: proofsFor(artifact) , effect: fx("fx-e2") });
     expect(out.disposition).toBe("refused");
     expect(out.refusal).toContain("transplant");
   });
@@ -339,7 +350,7 @@ describe("conflict matrix", () => {
     expect(state.conflicts.has("a1")).toBe(true);
     expect(state.conflicts.get("a1")!.consumptionPreceded).toBe(false);
     clock.set(1_000_200);
-    const blocked = svc.consumeArtifact({ eventId: "e3", artifactBytes: artifactA, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifactA) });
+    const blocked = svc.consumeArtifact({ eventId: "e3", artifactBytes: artifactA, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifactA) , effect: fx("fx-e3") });
     expect(blocked.committed).toBe(false);
     expect(blocked.refusal).toContain("conflict-blocked");
   });
@@ -349,10 +360,10 @@ describe("conflict matrix", () => {
     const artifactB = Buffer.concat([artifactA, Buffer.from("|extra:different")]);
     svc.registerArtifact({ eventId: "e1", artifactBytes: artifactA, extractFacts: extractor, proofs: proofsFor(artifactA) });
     clock.set(1_000_100);
-    svc.consumeArtifact({ eventId: "e2", artifactBytes: artifactA, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifactA) });
+    svc.consumeArtifact({ eventId: "e2", artifactBytes: artifactA, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifactA) , effect: fx("fx-e2") });
     const position = svc.reconstruct().consumptions.get("a1")!.position;
     clock.set(1_000_200);
-    const out = svc.consumeArtifact({ eventId: "e3", artifactBytes: artifactB, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifactB) });
+    const out = svc.consumeArtifact({ eventId: "e3", artifactBytes: artifactB, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifactB) , effect: fx("fx-e3") });
     expect(out.disposition).toBe("conflict-refused");
     const state = svc.reconstruct();
     expect(state.consumptions.get("a1")!.position).toBe(position);
@@ -368,7 +379,7 @@ describe("conflict matrix", () => {
     expect(out.disposition).toBe("refused");
     expect(svc.reconstruct().conflicts.has("a1")).toBe(false);
     clock.set(1_000_200);
-    const ok = svc.consumeArtifact({ eventId: "e3", artifactBytes: artifactA, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifactA) });
+    const ok = svc.consumeArtifact({ eventId: "e3", artifactBytes: artifactA, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifactA) , effect: fx("fx-e3") });
     expect(ok.committed).toBe(true);
   });
 });
@@ -448,18 +459,18 @@ describe("monotonic marks", () => {
   test("advance commits and persists", () => {
     const { svc } = makeService();
     const artifact = makeArtifact("s1", { scope: "revalidation:mandate-1", signal: 100 });
-    const out = svc.advanceMark({ eventId: "m1", artifactBytes: artifact, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(artifact) });
+    const out = svc.advanceMark({ eventId: "m1", artifactBytes: artifact, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(artifact) , effect: fx("fx-m1") });
     expect(out.committed).toBe(true);
-    expect(svc.reconstruct().marks.get("revalidation:mandate-1")).toBe(100);
+    expect(svc.reconstruct().marks.get("revalidation:mandate-1")!.signal).toBe(100);
   });
   test("stale signal effectless no mutation", () => {
     const { svc, store, clock } = makeService();
     const a100 = makeArtifact("s100", { scope: "s", signal: 100 });
     const a50 = makeArtifact("s50", { scope: "s", signal: 50 });
-    svc.advanceMark({ eventId: "m1", artifactBytes: a100, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(a100) });
+    svc.advanceMark({ eventId: "m1", artifactBytes: a100, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(a100) , effect: fx("fx-m1") });
     const headBefore = store.headPosition();
     clock.set(1_000_100);
-    const out = svc.advanceMark({ eventId: "m2", artifactBytes: a50, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(a50) });
+    const out = svc.advanceMark({ eventId: "m2", artifactBytes: a50, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(a50) , effect: fx("fx-m2") });
     expect(out.disposition).toBe("effectless");
     expect(store.headPosition()).toBe(headBefore);
   });
@@ -469,8 +480,7 @@ describe("monotonic marks", () => {
     const out = svc.advanceMark({
       eventId: "m1", artifactBytes: artifact, extractFacts: extractor,
       permissibility: () => "the transition is irreversible in this state",
-      proofs: proofsFor(artifact),
-    });
+      proofs: proofsFor(artifact), effect: fx("fx-m1") });
     expect(out.committed).toBe(false);
     expect(out.refusal).toContain("ordering never overrides");
     expect(store.headPosition()).toBe(0);
@@ -543,7 +553,7 @@ describe("verified reconstruction", () => {
     const artifact = makeArtifact("a1");
     harness.svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
     harness.clock.set(1_000_100);
-    harness.svc.consumeArtifact({ eventId: "e2", artifactBytes: artifact, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifact) });
+    harness.svc.consumeArtifact({ eventId: "e2", artifactBytes: artifact, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifact) , effect: fx("fx-e2") });
     return { ...harness, artifact };
   }
 
@@ -659,14 +669,14 @@ describe("C2 independent layers", () => {
     const a1 = makeArtifact("s1", { scope: "credential-revalidation", signal: 100 });
     const a2 = makeArtifact("s2", { scope: "dispatch-revalidation", signal: 50 });
     const a3 = makeArtifact("s3", { scope: "credential-revalidation", signal: 200 });
-    svc.advanceMark({ eventId: "m1", artifactBytes: a1, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(a1) });
+    svc.advanceMark({ eventId: "m1", artifactBytes: a1, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(a1) , effect: fx("fx-m1") });
     clock.set(1_000_100);
-    svc.advanceMark({ eventId: "m2", artifactBytes: a2, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(a2) });
+    svc.advanceMark({ eventId: "m2", artifactBytes: a2, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(a2) , effect: fx("fx-m2") });
     clock.set(1_000_200);
-    svc.advanceMark({ eventId: "m3", artifactBytes: a3, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(a3) });
+    svc.advanceMark({ eventId: "m3", artifactBytes: a3, extractFacts: extractor, permissibility: () => null, proofs: proofsFor(a3) , effect: fx("fx-m3") });
     const state = svc.reconstruct();
-    expect(state.marks.get("credential-revalidation")).toBe(200);
-    expect(state.marks.get("dispatch-revalidation")).toBe(50);
+    expect(state.marks.get("credential-revalidation")!.signal).toBe(200);
+    expect(state.marks.get("dispatch-revalidation")!.signal).toBe(50);
     expect(state.registrations.size).toBe(0);
     expect(state.challenges.size).toBe(0);
   });
@@ -712,6 +722,133 @@ describe("P2 composition", () => {
     expect(out.disposition).toBe("refused");
     expect(out.refusal).toContain("unauthenticated");
     expect(store.headPosition()).toBe(0);
+  });
+});
+
+describe("confidentiality retention", () => {
+  test("non-confidential retention enables independent recovery", () => {
+    const { svc, store } = makeService();
+    const artifact = makeArtifact("a1");
+    svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+    const events = store.eventsTo();
+    const ev = decodeArtifact(events[events.length - 1].eventBytes, new Map([["freshness-event\x001", FRESHNESS_EVENT_SCHEMA]]))[1] as Record<string, unknown>;
+    expect((ev["artifact_bytes"] as Buffer).equals(artifact)).toBe(true);
+  });
+  test("confidential extraction retains nothing and still verifies", () => {
+    const confidentialExtractor = (artifactBytes: Buffer): ArtifactFacts => {
+      const facts = extractor(artifactBytes);
+      return { ...facts, retainedContent: null };
+    };
+    const { svc, store } = makeService();
+    const artifact = makeArtifact("confidential-1");
+    const out = svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: confidentialExtractor, proofs: proofsFor(artifact) });
+    expect(out.committed).toBe(true);
+    const events = store.eventsTo();
+    const ev = decodeArtifact(events[events.length - 1].eventBytes, new Map([["freshness-event\x001", FRESHNESS_EVENT_SCHEMA]]))[1] as Record<string, unknown>;
+    expect(ev["artifact_bytes"] === null || ev["artifact_bytes"] === undefined).toBe(true);
+    svc.reconstructVerified();
+  });
+  test("partial retention rejected", () => {
+    const partialExtractor = (artifactBytes: Buffer): ArtifactFacts => {
+      const facts = extractor(artifactBytes);
+      return { ...facts, retainedContent: artifactBytes.subarray(0, artifactBytes.length - 1) };
+    };
+    const { svc } = makeService();
+    const artifact = makeArtifact("a1");
+    expect(() => svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: partialExtractor, proofs: proofsFor(artifact) })).toThrow(FreshnessError);
+  });
+});
+
+describe("group identity binding", () => {
+  test("consumption event carries the effect digest", () => {
+    const { svc, store, clock } = makeService();
+    const artifact = makeArtifact("a1");
+    svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+    clock.set(1_000_100);
+    svc.consumeArtifact({ eventId: "e2", artifactBytes: artifact, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifact), effect: fx("fx-e2") });
+    const events = store.eventsTo();
+    const consumptionEvent = events[events.length - 2];
+    const effectEvent = events[events.length - 1];
+    const ev = decodeArtifact(consumptionEvent.eventBytes, new Map([["freshness-event\x001", FRESHNESS_EVENT_SCHEMA]]))[1] as Record<string, unknown>;
+    const expected = createHash("sha256").update(effectEvent.eventBytes).digest();
+    expect((ev["paired_effect_binding"] as Buffer).equals(expected)).toBe(true);
+  });
+  test("wrong effect digest fails reconstruction even with positions aligned", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "fresh-ts-"));
+    const dbPath = path.join(tmp, "store.db");
+    const clock = new TestClock();
+    const store = new SqliteAuthoritativeStore(dbPath);
+    const svc = new FreshnessService(store, { trustDomain: DOMAIN, artifactVerifier: signingVerifier(), trustedClock: clock.read });
+    const artifact = makeArtifact("a1");
+    svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+    clock.set(1_000_100);
+    svc.consumeArtifact({ eventId: "e2", artifactBytes: artifact, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifact), effect: fx("fx-e2") });
+    store.close();
+    const { DatabaseSync } = require("node:sqlite");
+    const conn = new DatabaseSync(dbPath);
+    conn.prepare("UPDATE mmf_store_events SET event_bytes=? WHERE position=3").run(new Uint8Array(Buffer.from("substituted-effect")));
+    conn.close();
+    const store2 = new SqliteAuthoritativeStore(dbPath);
+    const svc2 = new FreshnessService(store2, { trustDomain: DOMAIN, artifactVerifier: signingVerifier(), trustedClock: clock.read });
+    let raised: Error | null = null;
+    try {
+      svc2.reconstruct();
+    } catch (exc) {
+      raised = exc as Error;
+    }
+    expect(raised !== null && raised.message.includes("unpaired")).toBe(true);
+    store2.close();
+    fs.rmSync(tmp, { recursive: true, force: true });
+  });
+});
+
+describe("maintenance invariants", () => {
+  test("maintenance distinct in history and outcome", () => {
+    const { svc, store, clock } = makeService();
+    const artifact = makeArtifact("a1");
+    svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+    clock.set(1_000_100);
+    const out = svc.maintainConsumption({ eventId: "m1", artifactBytes: artifact, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifact) });
+    expect(out.committed).toBe(true);
+    expect(out.disposition).toBe("maintenance-committed");
+    expect(svc.reconstruct().consumptions.get("a1")!.authorityBearing).toBe(false);
+    expect(store.eventsTo().some((e) => e.kind === "lifecycle-event")).toBe(false);
+  });
+  test("maintenance never revives conflicted identity", () => {
+    const { svc, clock } = makeService();
+    const artifactA = makeArtifact("a1");
+    const artifactB = Buffer.concat([artifactA, Buffer.from("|extra:different")]);
+    svc.registerArtifact({ eventId: "e1", artifactBytes: artifactA, extractFacts: extractor, proofs: proofsFor(artifactA) });
+    clock.set(1_000_100);
+    svc.registerArtifact({ eventId: "e2", artifactBytes: artifactB, extractFacts: extractor, proofs: proofsFor(artifactB) });
+    clock.set(1_000_200);
+    const out = svc.maintainConsumption({ eventId: "m1", artifactBytes: artifactA, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifactA) });
+    expect(out.committed).toBe(false);
+    expect(out.refusal).toContain("conflict-blocked");
+  });
+  test("maintenance never double-consumes and authority cannot follow it", () => {
+    const { svc, clock } = makeService();
+    const artifact = makeArtifact("a1");
+    svc.registerArtifact({ eventId: "e1", artifactBytes: artifact, extractFacts: extractor, proofs: proofsFor(artifact) });
+    clock.set(1_000_100);
+    svc.maintainConsumption({ eventId: "m1", artifactBytes: artifact, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifact) });
+    clock.set(1_000_200);
+    const again = svc.maintainConsumption({ eventId: "m2", artifactBytes: artifact, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifact) });
+    expect(again.committed).toBe(false);
+    clock.set(1_000_300);
+    const authoritative = svc.consumeArtifact({ eventId: "m3", artifactBytes: artifact, extractFacts: extractor, contextBinding: "x", proofs: proofsFor(artifact), effect: fx("fx-m3") });
+    expect(["redelivery", "refused"].includes(authoritative.disposition)).toBe(true);
+  });
+  test("maintenance marks never rewind", () => {
+    const { svc, clock } = makeService();
+    const a100 = makeArtifact("s100", { scope: "s", signal: 100 });
+    const a50 = makeArtifact("s50", { scope: "s", signal: 50 });
+    svc.maintainMark({ eventId: "m1", artifactBytes: a100, extractFacts: extractor, proofs: proofsFor(a100) });
+    clock.set(1_000_100);
+    const out = svc.maintainMark({ eventId: "m2", artifactBytes: a50, extractFacts: extractor, proofs: proofsFor(a50) });
+    expect(out.disposition).toBe("effectless");
+    expect(svc.reconstruct().marks.get("s")!.signal).toBe(100);
+    expect(svc.reconstruct().marks.get("s")!.authorityBearing).toBe(false);
   });
 });
 

@@ -286,7 +286,7 @@ export class AuthoritativeStore {
       const allRedelivered = existing.length === prepared.length && existing.every((item) => this.byId.get(item.eventId)!.equals(item.eventBytes));
       if (allRedelivered) {
         this.maxObservedMs = Math.max(this.maxObservedMs, nowMs);
-        return { committed: true, position: this.events.length, reason: "idempotent_redelivery" };
+        return { committed: false, position: this.events.length, reason: "group_redelivery" };
       }
       return { committed: false, position: this.events.length, reason: "event_conflict" };
     }

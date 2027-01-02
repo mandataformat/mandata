@@ -83,6 +83,7 @@ function extractor(artifactBytes: Buffer): ArtifactFacts {
     closingMs: parts["close"] ? parseInt(parts["close"], 10) : null,
     markScope: parts["scope"] || null,
     orderingSignal: parts["sig"] ? parseInt(parts["sig"], 10) : null,
+    retainedContent: artifactBytes,
   };
 }
 
@@ -92,12 +93,12 @@ function stateDigest(state: FreshnessState): string {
     .map(([identity, f]) => [identity, { content_binding: hx(f.contentBinding), context_binding: f.contextBinding, position: f.position }])
     .sort();
   const consumptions = [...state.consumptions.entries()]
-    .map(([identity, f]) => [identity, { content_binding: hx(f.contentBinding), context_binding: f.contextBinding, position: f.position }])
+    .map(([identity, f]) => [identity, { content_binding: hx(f.contentBinding), context_binding: f.contextBinding, position: f.position, authority_bearing: f.authorityBearing }])
     .sort();
   const conflicts = [...state.conflicts.entries()]
     .map(([identity, f]) => [identity, { conflicting_content_binding: hx(f.conflictingContentBinding), position: f.position, consumption_preceded: f.consumptionPreceded }])
     .sort();
-  const marks = [...state.marks.entries()].sort();
+  const marks = [...state.marks.entries()].map(([scope, f]) => [scope, { signal: f.signal, authority_bearing: f.authorityBearing }]).sort();
   const challenges = [...state.challenges.entries()]
     .map(([identity, f]) => [
       identity,
@@ -162,7 +163,16 @@ test("every vector record regenerates byte-identically in TypeScript", () => {
     } else if (op === "consume" || op === "consume-variant") {
       let artifact = vectorArtifact(step.artifact_identity);
       if (op === "consume-variant") artifact = Buffer.concat([artifact, Buffer.from("|extra:conflicting-content")]);
-      service.consumeArtifact({ eventId: step.event_id, artifactBytes: artifact, extractFacts: extractor, contextBinding: step.context, proofs: signDigest(digestOf(artifact)) });
+      service.consumeArtifact({
+        eventId: step.event_id, artifactBytes: artifact, extractFacts: extractor, contextBinding: step.context, proofs: signDigest(digestOf(artifact)),
+        effect: {
+          eventId: step.event_id + "-effect",
+          eventBytes: Buffer.from("vector-owning-transition-" + step.event_id),
+          kind: "lifecycle-event",
+          authorize: () => null,
+          proofs: null,
+        },
+      });
     } else if (op === "mint") {
       const { artifactBytes } = mintChallengeForVectors(service, {
         eventId: step.event_id,
@@ -187,17 +197,33 @@ test("every vector record regenerates byte-identically in TypeScript", () => {
       service.admitEvidence({ eventId: step.event_id, evidenceBytes: artifact, extractFacts: extractor, proofs: signDigest(digestOf(artifact)) });
     } else if (op === "mark") {
       const artifact = vectorArtifact(`signal-${step.signal}`, { scope: step.scope, signal: step.signal });
-      service.advanceMark({ eventId: step.event_id, artifactBytes: artifact, extractFacts: extractor, permissibility: () => null, proofs: signDigest(digestOf(artifact)) });
+      service.advanceMark({
+        eventId: step.event_id, artifactBytes: artifact, extractFacts: extractor, permissibility: () => null, proofs: signDigest(digestOf(artifact)),
+        effect: {
+          eventId: step.event_id + "-effect",
+          eventBytes: Buffer.from("vector-owning-transition-" + step.event_id),
+          kind: "lifecycle-event",
+          authorize: () => null,
+          proofs: null,
+        },
+      });
     } else {
       throw new Error(`unknown scenario op ${op}`);
     }
 
     const events = store.eventsTo();
-    const applied = events[events.length - 1];
     const record = records[index];
-    assert.equal(applied.position, record.position, `position divergence at step ${step.event_id}`);
-    assert.equal(applied.eventBytes.toString("hex"), record.event_bytes_hex, `event bytes divergence at step ${step.event_id}: cross-language canonical encoding must be byte-identical`);
-    assert.equal(applied.appliedAtMs, record.applied_at_ms, `application time divergence at step ${step.event_id}`);
+    const priorCount = records.slice(0, index).reduce((sum: number, r: { events: unknown[] }) => sum + r.events.length, 0);
+    const group = events.slice(priorCount);
+    assert.equal(group.length, record.events.length, `group size divergence at step ${step.event_id}`);
+    for (let eventIndex = 0; eventIndex < group.length; eventIndex++) {
+      const expectedEvent = record.events[eventIndex];
+      const applied = group[eventIndex];
+      assert.equal(applied.position, expectedEvent.position, `position divergence at step ${step.event_id}`);
+      assert.equal(applied.kind, expectedEvent.kind, `kind divergence at step ${step.event_id}`);
+      assert.equal(applied.eventBytes.toString("hex"), expectedEvent.event_bytes_hex, `event bytes divergence at step ${step.event_id}: cross-language canonical encoding must be byte-identical`);
+      assert.equal(applied.appliedAtMs, expectedEvent.applied_at_ms, `application time divergence at step ${step.event_id}`);
+    }
     const state = foldFreshnessEvents(store.eventsTo());
     assert.equal(stateDigest(state), record.state_digest, `state digest divergence at step ${step.event_id}: reconstruction must be identical across languages`);
   }

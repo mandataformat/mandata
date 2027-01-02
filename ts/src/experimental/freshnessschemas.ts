@@ -13,7 +13,11 @@ export const RECORDS = [
   "challenge-consumed",
   "mark-advanced",
   "evidence-admitted",
+  "consumption-maintained",
+  "mark-maintained",
 ] as const;
+
+export const MAINTENANCE_RECORDS = ["consumption-maintained", "mark-maintained"] as const;
 
 export const CHALLENGE_ARTIFACT_SCHEMA = makeSchema("challenge-artifact", 1, [
   ["challenge_identity", "string"],
@@ -40,5 +44,7 @@ export const FRESHNESS_EVENT_SCHEMA = makeSchema("freshness-event", 1, [
   ["mark_scope", "string?"],
   ["ordering_signal", "int?"],
   ["detail", "string?"],
+  ["artifact_bytes", "bytes?"],
+  ["paired_effect_binding", "bytes?"],
   ["expected_position", "int"],
 ]);
